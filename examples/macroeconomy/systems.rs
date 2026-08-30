@@ -1770,7 +1770,7 @@ fn housing_preclear_system(
                         household_id: household.id,
                         owner_household_id: property.owner_household_id,
                         property_id: property.id,
-                        annual_rent: property.rent,
+                        quarterly_rent: property.rent,
                     },
                 )?;
             }
@@ -2331,7 +2331,7 @@ fn housing_completion_system(
                 let old_residence = households[idx].residence_property_id;
                 households[idx].residence_property_id = rental.property_id;
                 households[idx].owns_residence = false;
-                households[idx].deposits -= rental.annual_rent / 4.0;
+                households[idx].deposits -= rental.quarterly_rent;
                 vacate_old_residence(
                     old_residence,
                     rental.household_id,
@@ -2343,7 +2343,7 @@ fn housing_completion_system(
                 .iter()
                 .position(|h| h.id == rental.owner_household_id)
             {
-                households[idx].deposits += rental.annual_rent / 4.0;
+                households[idx].deposits += rental.quarterly_rent;
             }
             properties[property_idx].occupant_household_id = rental.household_id;
             properties[property_idx].market_status = PROPERTY_RENTAL;
@@ -4786,7 +4786,8 @@ fn update_government_accounts(
                     && property.owner_household_id != NOT_LINKED
                     && property.owner_household_id != property.occupant_household_id
             })
-            .map(|property| property.rent / 4.0)
+            // C7: `property.rent` is quarterly; A.98 taxes it undivided.
+            .map(|property| property.rent)
             .sum::<f64>()
             * account.income_tax_rate;
         let vat = total_consumption * account.vat_rate;

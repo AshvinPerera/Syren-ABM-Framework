@@ -133,7 +133,10 @@ pub struct TentativeRental {
     pub household_id: u32,
     pub owner_household_id: u32,
     pub property_id: u32,
-    pub annual_rent: f64,
+    /// `property.rent` is a **quarterly** rent (A.108 annualises it as
+    /// `4(1+μ^PS)r̄`); the tenancy transfer and A.98 rental-income tax use it
+    /// undivided, matching A.103/A.104.
+    pub quarterly_rent: f64,
 }
 impl Message for TentativeRental {}
 impl BruteForceMessage for TentativeRental {}
