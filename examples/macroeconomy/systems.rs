@@ -1830,7 +1830,7 @@ fn credit_market_system(
         for bank in &mut banks {
             bank.deposit_rate = policy_rate;
             bank.household_overdraft_rate = bank.household_rate;
-            bank.firm_overdraft_rate = bank.short_firm_rate;
+            bank.firm_overdraft_rate = mean_firm_rate(&bank.short_firm_rate);
         }
         let mut applications: Vec<CreditApplication> =
             buffers.brute_force(messages.credit_application)?.collect();
@@ -1940,18 +1940,18 @@ fn credit_market_system(
                 rng.shuffle(&mut bank_order);
                 bank_order.truncate(visits.min(bank_order.len()));
                 bank_order.sort_by(|&a, &b| {
-                    offered_rate(&banks[a], app.loan_class)
-                        .total_cmp(&offered_rate(&banks[b], app.loan_class))
+                    offered_rate(&banks[a], app.loan_class, app.sector)
+                        .total_cmp(&offered_rate(&banks[b], app.loan_class, app.sector))
                 });
                 if !bank_order.windows(2).all(|window| {
-                    offered_rate(&banks[window[0]], app.loan_class)
-                        <= offered_rate(&banks[window[1]], app.loan_class)
+                    offered_rate(&banks[window[0]], app.loan_class, app.sector)
+                        <= offered_rate(&banks[window[1]], app.loan_class, app.sector)
                 }) {
                     state.audit.credit_visits_ordered_by_rate = false;
                 }
                 let mut granted = None;
                 for bank_idx in bank_order {
-                    let rate = offered_rate(&banks[bank_idx], app.loan_class);
+                    let rate = offered_rate(&banks[bank_idx], app.loan_class, app.sector);
                     let allowed = borrower_credit_cap(
                         &state,
                         &firms,
@@ -2865,7 +2865,7 @@ fn realised_accounting_system(
                 .map(|firm| {
                     bank_rate
                         .get(firm.bank_id)
-                        .map(|p| banks[p].short_firm_rate)
+                        .map(|p| banks[p].short_firm_rate[firm.sector as usize])
                         .unwrap_or(policy_rate)
                 })
                 .collect::<Vec<f64>>()
@@ -3512,9 +3512,21 @@ fn realised_accounting_system(
         };
         // A.24 reads `Δν = ν(t) - ν(t-1)`. `state.npl` still holds ν(t-1) here;
         // it is rotated after the bank loop.
-        let npl_firm_delta = new_npl.firm_mean() - state.npl.firm_mean();
         let npl_consumption_delta = new_npl.consumption - state.npl.consumption;
         let npl_mortgage_delta = new_npl.mortgage - state.npl.mortgage;
+        // C4: A.24 carries `Δπ^PPI` -- the change in the inflation *rate*, not
+        // in the price level. Taken from the recorded history (lagged, like the
+        // Taylor rule -- this quarter's realised series is pushed after this
+        // loop): `[π^PPI(t-1) - π^PPI(t-2)]`.
+        let ppi_inflation_delta = {
+            let h = &state.history.ppi;
+            let n = h.len();
+            if n >= 3 {
+                log_growth(h[n - 1], h[n - 2]) - log_growth(h[n - 2], h[n - 3])
+            } else {
+                0.0
+            }
+        };
 
         let previous_policy_rate = central_banks
             .first()
@@ -3571,7 +3583,6 @@ fn realised_accounting_system(
             // carries. That is a synthetic-data deviation, not an equation
             // change.
             let policy_delta = policy_rate - previous_policy_rate;
-            let ppi_delta = state.aggregates.ppi - state.previous_aggregates.ppi;
             let params = &state.params;
             // A.24 carries `Σ δ_j Δν(t-j)`: the change in the *NPL ratio*, not
             // its level. `new_npl` / `state.npl` (still ν(t-1) here) give `Δν`.
@@ -3585,7 +3596,7 @@ fn realised_accounting_system(
                     alpha: &[],
                     lagged_policy_rate_deltas: &[policy_delta],
                     beta: &[params.ardl_policy_beta],
-                    lagged_ppi_inflation_deltas: &[ppi_delta],
+                    lagged_ppi_inflation_deltas: &[ppi_inflation_delta],
                     gamma: &[params.ardl_inflation_gamma],
                     lagged_npl_ratio_deltas: &[npl_delta],
                     delta: &[params.ardl_npl_delta],
@@ -3593,8 +3604,13 @@ fn realised_accounting_system(
                 };
                 (rate + ardl_error_correction_delta_rate(&input)).clamp(0.0, 1.0)
             };
-            bank.short_firm_rate = ardl_step(bank.short_firm_rate, npl_firm_delta);
-            bank.long_firm_rate = ardl_step(bank.long_firm_rate, npl_firm_delta);
+            // C4: `ν^F_s` enters the rate for sector `s`, not a cross-sector
+            // mean into both firm rates.
+            for s in 0..SECTORS {
+                let npl_delta_s = new_npl.firm_by_sector[s] - state.npl.firm_by_sector[s];
+                bank.short_firm_rate[s] = ardl_step(bank.short_firm_rate[s], npl_delta_s);
+                bank.long_firm_rate[s] = ardl_step(bank.long_firm_rate[s], npl_delta_s);
+            }
             bank.household_rate = ardl_step(bank.household_rate, npl_consumption_delta);
             bank.mortgage_rate = ardl_step(bank.mortgage_rate, npl_mortgage_delta);
             // A.12-A.14: publish this quarter's ratios so next quarter's credit
@@ -3607,7 +3623,7 @@ fn realised_accounting_system(
             // overdraft rate equals the short-term firm-loan rate.
             bank.deposit_rate = policy_rate;
             bank.household_overdraft_rate = bank.household_rate;
-            bank.firm_overdraft_rate = bank.short_firm_rate;
+            bank.firm_overdraft_rate = mean_firm_rate(&bank.short_firm_rate);
             let positive_reserve_income = positive_part(bank.reserves) * policy_rate;
             // A.40: negative reserves are borrowed from the central bank at the
             // *policy* rate `r(t)`, not the bank's own short-firm lending rate.
@@ -3734,7 +3750,7 @@ fn realised_accounting_system(
         state.audit.bank_deposits_total = banks.iter().map(|b| b.deposits).sum();
         let bank_count_f = banks.len().max(1) as f64;
         state.audit.mean_short_firm_rate =
-            banks.iter().map(|b| b.short_firm_rate).sum::<f64>() / bank_count_f;
+            banks.iter().map(|b| mean_firm_rate(&b.short_firm_rate)).sum::<f64>() / bank_count_f;
         state.audit.mean_mortgage_rate =
             banks.iter().map(|b| b.mortgage_rate).sum::<f64>() / bank_count_f;
         state.audit.household_consumption_total = state.aggregates.household_consumption;
@@ -4950,14 +4966,21 @@ fn lookup_amount(items: &[f64], id: u32) -> f64 {
     items.get(id as usize).copied().unwrap_or_default()
 }
 
-fn offered_rate(bank: &Bank, loan_class: u8) -> f64 {
+fn offered_rate(bank: &Bank, loan_class: u8, sector: u8) -> f64 {
+    let s = (sector as usize).min(SECTORS - 1);
     match loan_class {
-        LOAN_FIRM_SHORT => bank.short_firm_rate,
-        LOAN_FIRM_LONG => bank.long_firm_rate,
+        LOAN_FIRM_SHORT => bank.short_firm_rate[s],
+        LOAN_FIRM_LONG => bank.long_firm_rate[s],
         LOAN_HOUSEHOLD_CONSUMPTION => bank.household_rate,
         LOAN_MORTGAGE => bank.mortgage_rate,
         _ => bank.household_rate,
     }
+}
+
+/// Cross-sector mean of a bank's firm loan rate, for the A.3.3 firm overdraft
+/// rate and reporting.
+fn mean_firm_rate(rates: &[f64; SECTORS]) -> f64 {
+    rates.iter().sum::<f64>() / SECTORS as f64
 }
 
 /// A.32: the bank's total credit envelope, `E_b(t-1)/rho^CAR - sum_l V_l`.

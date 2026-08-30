@@ -416,8 +416,10 @@ pub struct Bank {
     pub initial_consumption_loan_volume: f64,
     pub initial_mortgage_volume: f64,
     pub credit_supply_max: f64,
-    pub short_firm_rate: f64,
-    pub long_firm_rate: f64,
+    /// A.24 firm loan rates, one per sector: `ν^F_s` enters the rate for loans
+    /// to sector `s`.
+    pub short_firm_rate: [f64; SECTORS],
+    pub long_firm_rate: [f64; SECTORS],
     pub household_rate: f64,
     pub mortgage_rate: f64,
     pub deposit_rate: f64,
@@ -451,8 +453,8 @@ impl Default for Bank {
             // it to 0.0 meant any bank not explicitly given a value lent
             // nothing at all, silently.
             credit_supply_max: f64::INFINITY,
-            short_firm_rate: 0.02,
-            long_firm_rate: 0.03,
+            short_firm_rate: [0.02; SECTORS],
+            long_firm_rate: [0.03; SECTORS],
             household_rate: 0.04,
             mortgage_rate: 0.035,
             deposit_rate: 0.01,
