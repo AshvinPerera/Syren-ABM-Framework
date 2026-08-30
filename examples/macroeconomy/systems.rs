@@ -5079,11 +5079,20 @@ fn borrower_credit_cap(
                 // - r^{F-O} overdraft` obligation, not as part of `L_f`.
                 let debt = firm.short_debt + firm.long_debt;
                 let overdraft = negative_abs(firm.deposits);
-                // A.3.3: the firm overdraft rate equals the short-term firm-loan
-                // rate, which is the rate on offer here. Interest is approximated
-                // as `rate * L_f` (per-loan rates live in the loan book; C5
-                // refines this).
-                let interest = rate * debt;
+                // A.25's `Σ_{l∈L_f} r_l V_l` preserves each loan's own rate --
+                // summed from the loan book, which is populated before this
+                // screen runs.
+                let interest: f64 = state
+                    .loan_book
+                    .loans
+                    .iter()
+                    .filter(|loan| {
+                        loan.borrower_kind == BUYER_FIRM
+                            && loan.borrower_id == app.borrower_id
+                            && matches!(loan.loan_class, LOAN_FIRM_SHORT | LOAN_FIRM_LONG)
+                    })
+                    .map(|loan| loan.rate * loan.outstanding)
+                    .sum();
                 // A.25, debt-to-equity (economically coherent reading -- see
                 // errata.md): an overdraft is debt and its interest is an
                 // obligation, so both reduce borrowing capacity.
