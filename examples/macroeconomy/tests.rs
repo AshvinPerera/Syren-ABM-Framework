@@ -745,8 +745,11 @@ fn phi_m_is_one_and_stock_flow_gap_is_small() {
             s.aggregates.production
         );
         if quarter >= 10 {
+            // With phi^M = 1 and no invented budget constraint (C8) the
+            // excess-demand hole that never cleared before is now a fraction
+            // of a percent of production.
             assert!(
-                s.audit.goods_excess_demand < 0.1 * s.aggregates.production,
+                s.audit.goods_excess_demand < 0.03 * s.aggregates.production,
                 "quarter {quarter}: excess demand {} vs production {}",
                 s.audit.goods_excess_demand,
                 s.aggregates.production

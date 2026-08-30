@@ -1176,7 +1176,6 @@ fn planning_and_production_system(
                     purpose: GOODS_GOVERNMENT,
                     sector: government.sector,
                     quantity: real_quantity.max(0.0),
-                    max_spend: government.target_consumption * 1.5,
                 },
             )?;
         }
@@ -1226,7 +1225,6 @@ fn planning_and_production_system(
                             purpose: GOODS_EXPORT,
                             sector: s as u8,
                             quantity: export_quantity,
-                            max_spend: export_quantity * row.sector_prices[s],
                         },
                     )?;
                 }
@@ -2136,7 +2134,6 @@ fn credit_market_system(
                             purpose: GOODS_INTERMEDIATE,
                             sector: s as u8,
                             quantity: targets.target_intermediate[s],
-                            max_spend: firm.deposits.max(0.0),
                         },
                     )?;
                 }
@@ -2149,7 +2146,6 @@ fn credit_market_system(
                             purpose: GOODS_CAPITAL,
                             sector: s as u8,
                             quantity: targets.target_capital[s],
-                            max_spend: firm.deposits.max(0.0),
                         },
                     )?;
                 }
@@ -2176,7 +2172,6 @@ fn credit_market_system(
                             purpose: GOODS_CONSUMPTION,
                             sector: s as u8,
                             quantity: consumption_real,
-                            max_spend: household.deposits.max(0.0),
                         },
                     )?;
                 }
@@ -2189,7 +2184,6 @@ fn credit_market_system(
                             purpose: GOODS_CAPITAL,
                             sector: s as u8,
                             quantity: investment_real,
-                            max_spend: household.deposits.max(0.0),
                         },
                     )?;
                 }
@@ -2587,14 +2581,9 @@ fn goods_market_system(
                 None
             };
             let mut remaining = demand.quantity;
-            let mut remaining_budget = demand.max_spend;
-            // Sellers this buyer has already found unusable this round --
-            // either sold out or too dear for the budget left. Without it the
-            // `quantity <= 1e-9` arm below re-entered the loop having changed
-            // nothing and spun forever, which is reachable as soon as a firm's
-            // price exceeds the buyer's remaining budget by a factor of 1e9.
-            // Per-buyer give-ups are restored; a firm that genuinely sold out
-            // stays at zero because its sellable stock is now nil.
+            // Sellers this buyer has already found unusable this round (sold
+            // out). Each `quantity <= 1e-9` arm below either moves goods or
+            // retires a seller, so the loop terminates.
             for idx in touched.drain(..) {
                 let sellable = positive_part(
                     firms[idx].production + firms[idx].inventory - firms[idx].sales_quantity,
@@ -2607,7 +2596,7 @@ fn goods_market_system(
                 };
                 samplers[sector_of].set(position_in_sector[idx], weight);
             }
-            while remaining > 1e-9 && remaining_budget > 1e-9 {
+            while remaining > 1e-9 {
                 // Candidates come straight from the sector membership. The
                 // outer `sellers` filter applied the same availability test one
                 // extra time per buyer, for 5.0 s of an 11.9 s system.
@@ -2622,8 +2611,7 @@ fn goods_market_system(
                     // world fill the remainder, at its own posted price.
                     if row_supply_real[sector] > 1e-9 {
                         let price = row_sector_price[sector].max(1e-9);
-                        let affordable = remaining_budget / price;
-                        let quantity = remaining.min(row_supply_real[sector]).min(affordable);
+                        let quantity = remaining.min(row_supply_real[sector]);
                         if quantity <= 1e-9 {
                             break;
                         }
@@ -2657,7 +2645,6 @@ fn goods_market_system(
                             },
                         )?;
                         remaining -= quantity;
-                        remaining_budget -= payment;
                         continue;
                     }
                     break;
@@ -2667,8 +2654,7 @@ fn goods_market_system(
                     firms[firm_idx].production + firms[firm_idx].inventory
                         - firms[firm_idx].sales_quantity,
                 );
-                let affordable = remaining_budget / firms[firm_idx].price.max(1e-9);
-                let quantity = remaining.min(available).min(affordable);
+                let quantity = remaining.min(available);
                 if quantity <= 1e-9 {
                     // Unusable seller for this buyer: retire it and try the
                     // rest. Each pass either moves goods or shrinks the
@@ -2713,7 +2699,6 @@ fn goods_market_system(
                     },
                 )?;
                 remaining -= quantity;
-                remaining_budget -= payment;
             }
             if remaining > 1e-9 {
                 state.audit.goods_excess_demand += remaining;

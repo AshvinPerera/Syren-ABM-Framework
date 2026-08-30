@@ -41,8 +41,11 @@ pub struct GoodsDemand {
     pub buyer_id: u32,
     pub purpose: u8,
     pub sector: u8,
+    /// Real quantity demanded. There is no budget field: Wiese's A.83/A.84
+    /// already adjust requested quantities for financing frictions (and
+    /// phi^FM = phi^FK = 0), and the A.1/A.140 clearing rules carry no budget
+    /// constraint.
     pub quantity: f64,
-    pub max_spend: f64,
 }
 impl Message for GoodsDemand {}
 impl BruteForceMessage for GoodsDemand {}
