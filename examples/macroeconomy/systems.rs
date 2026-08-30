@@ -3039,7 +3039,38 @@ fn realised_accounting_system(
         // Retire the loans of failed borrowers. Without this the loan book kept
         // debiting deposits and crediting bank interest for borrowers that no
         // longer exist -- forever, since nothing else ever removed an entry.
+        //
+        // A.41: the bank "loses all the loan". Decrement the lending bank's
+        // outstanding volume for that loan's class/sector by what is still owed
+        // before the entry is dropped -- otherwise A.32's envelope and A.43's
+        // reserves carry dead loans forever.
         if !write_offs.is_empty() {
+            let bank_positions = RowIndex::build(&banks, |bank| bank.id);
+            for loan in &state.loan_book.loans {
+                let failed = write_offs.iter().any(|debt| {
+                    debt.borrower_kind == loan.borrower_kind && debt.borrower_id == loan.borrower_id
+                });
+                if !failed {
+                    continue;
+                }
+                if let Some(bank) = bank_positions.get(loan.bank_id).map(|p| &mut banks[p]) {
+                    match loan.loan_class {
+                        LOAN_FIRM_SHORT | LOAN_FIRM_LONG => {
+                            let slot = &mut bank.firm_loan_volume_by_sector[loan.sector as usize];
+                            *slot = positive_part(*slot - loan.outstanding);
+                        }
+                        LOAN_HOUSEHOLD_CONSUMPTION => {
+                            bank.consumption_loan_volume =
+                                positive_part(bank.consumption_loan_volume - loan.outstanding);
+                        }
+                        LOAN_MORTGAGE => {
+                            bank.mortgage_volume =
+                                positive_part(bank.mortgage_volume - loan.outstanding);
+                        }
+                        _ => {}
+                    }
+                }
+            }
             state.loan_book.loans.retain(|loan| {
                 !write_offs.iter().any(|debt| {
                     debt.borrower_kind == loan.borrower_kind && debt.borrower_id == loan.borrower_id

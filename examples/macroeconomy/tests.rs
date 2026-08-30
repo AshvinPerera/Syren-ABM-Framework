@@ -479,6 +479,31 @@ fn npl_ratios_track_bankruptcies_and_move_lending_rates() {
     );
 }
 
+/// A.41: written-off loans leave the bank's outstanding volume, so the sum of
+/// bank loan volumes tracks the loan book every quarter -- including after a
+/// bankruptcy write-off. `wiese_exact` produces write-offs from quarter 1.
+#[test]
+fn bank_loan_volumes_track_the_loan_book_through_writeoffs() {
+    let config = MacroeconomyConfig {
+        scenario: Some("wiese_exact".to_owned()),
+        config_path: Some(PathBuf::from("examples/macroeconomy/config.yaml")),
+        firms_per_sector: 33,
+        ticks: 8,
+        ..MacroeconomyConfig::default()
+    };
+    let mut example = build_macroeconomy_model(config, FixtureDataProvider).unwrap();
+    for quarter in 1..=8 {
+        example.model.tick().unwrap();
+        let s = macro_state(&example.model).unwrap();
+        let book: f64 = s.loan_book.loans.iter().map(|l| l.outstanding).sum();
+        let volumes = s.aggregates.total_loans;
+        assert!(
+            (book - volumes).abs() <= 1e-6 * book.max(1.0),
+            "quarter {quarter}: loan book {book} vs bank volumes {volumes}"
+        );
+    }
+}
+
 #[test]
 fn named_equation_helpers_match_paper_arithmetic() {
     assert!((firm_target_demand_a60(0.1, 0.5, 0.2, 100.0) - 121.0).abs() < 1e-9);
