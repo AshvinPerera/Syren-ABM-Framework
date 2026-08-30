@@ -2026,6 +2026,16 @@ fn credit_market_system(
                         app.loan_class,
                         app.sector,
                     );
+                    // A.13: a mortgage is all-or-nothing -- "the purchase does
+                    // not go ahead if the household fails to obtain a mortgage".
+                    // A partial mortgage has no meaning: it was booked into the
+                    // loan book and deposits, then the purchase was rejected and
+                    // nothing unwound it. Skip a bank that cannot fund the whole
+                    // amount and try the next; refuse if none can.
+                    let headroom = allowed.min(supply);
+                    if app.loan_class == LOAN_MORTGAGE && headroom + 1e-9 < app.amount {
+                        continue;
+                    }
                     let amount = app.amount.min(allowed).min(supply);
                     if amount > 1e-9 {
                         apply_loan(
@@ -2048,6 +2058,9 @@ fn credit_market_system(
                         );
                         if app.borrower_kind == BUYER_FIRM {
                             state.audit.firm_credit_granted += amount;
+                        }
+                        if app.loan_class == LOAN_MORTGAGE && amount + 1e-6 < app.amount {
+                            state.audit.partial_mortgage_booked = true;
                         }
                         granted = Some(CreditGrant {
                             borrower_kind: app.borrower_kind,
@@ -2219,12 +2232,13 @@ fn housing_completion_system(
         let property_index = RowIndex::build(&properties, |property| property.id);
         let household_index = RowIndex::build(&households, |household| household.id);
         for purchase in purchases {
+            // A.13: mortgages are all-or-nothing in the credit market, so a
+            // grant existing is a grant for the full amount required.
             let has_mortgage = purchase.mortgage_required <= 1e-9
                 || grants.iter().any(|grant| {
                     grant.borrower_kind == BUYER_HOUSEHOLD
                         && grant.borrower_id == purchase.household_id
                         && grant.loan_class == LOAN_MORTGAGE
-                        && grant.amount + 1e-9 >= purchase.mortgage_required
                 });
             // A household cannot transact with itself.
             if purchase.seller_household_id == purchase.household_id {

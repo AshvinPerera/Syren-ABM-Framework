@@ -653,6 +653,9 @@ pub struct MarketAudit {
     pub credit_clearing_order: Vec<u8>,
     pub credit_visits_ordered_by_rate: bool,
     pub mortgage_blocked_purchases: u32,
+    /// A.13: set if the credit market ever booked a mortgage for less than the
+    /// amount required. Must stay false -- mortgages are all-or-nothing.
+    pub partial_mortgage_booked: bool,
     pub lower_price_seller_priority_seen: bool,
     /// Quantity of demand left unserved after clearing, summed over the
     /// buyers of **this quarter**. Reset by the goods market each tick.
@@ -843,6 +846,7 @@ impl Default for MarketAudit {
             credit_clearing_order: Vec::new(),
             credit_visits_ordered_by_rate: true,
             mortgage_blocked_purchases: 0,
+            partial_mortgage_booked: false,
             lower_price_seller_priority_seen: false,
             goods_excess_demand: 0.0,
             last_expectation_fit_observations: 0,

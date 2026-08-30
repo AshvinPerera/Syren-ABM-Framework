@@ -778,6 +778,31 @@ fn bank_profit_carries_overdraft_income() {
     );
 }
 
+/// A.13: mortgages are all-or-nothing. No partial mortgage is ever booked, in
+/// a healthy run or under a low-LTV squeeze that refuses many applications.
+#[test]
+fn mortgages_are_all_or_nothing() {
+    for scenario in [None, Some("low_ltv_squeeze")] {
+        let config = MacroeconomyConfig {
+            scenario: scenario.map(str::to_owned),
+            config_path: scenario
+                .map(|_| PathBuf::from("examples/macroeconomy/config.yaml")),
+            firms_per_sector: 20,
+            ticks: 20,
+            ..MacroeconomyConfig::default()
+        };
+        let mut example = build_macroeconomy_model(config, FixtureDataProvider).unwrap();
+        for quarter in 1..=20 {
+            example.model.tick().unwrap();
+            let s = macro_state(&example.model).unwrap();
+            assert!(
+                !s.audit.partial_mortgage_booked,
+                "{scenario:?} quarter {quarter}: a partial mortgage was booked"
+            );
+        }
+    }
+}
+
 #[test]
 fn named_equation_helpers_match_paper_arithmetic() {
     assert!((firm_target_demand_a60(0.1, 0.5, 0.2, 100.0) - 121.0).abs() < 1e-9);

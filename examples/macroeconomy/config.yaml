@@ -47,6 +47,12 @@ scenarios:
   roa_quarterly:
     return_on_assets: 0.0125
 
+  # Very low mortgage loan-to-value: most applications cannot be funded in full,
+  # so the credit market must refuse them outright rather than booking a partial
+  # loan (A.13 all-or-nothing).
+  low_ltv_squeeze:
+    mortgage_ltv: 0.25
+
   # Forces household insolvency: consumption is pinned at three times the
   # smoothed history and the financial-asset return is a heavy drain, so
   # deposits go negative and net wealth follows. Used to exercise the A.7.3
