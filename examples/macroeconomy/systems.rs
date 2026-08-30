@@ -2955,6 +2955,9 @@ fn realised_accounting_system(
         ), _>(firm_query, |(firm, stocks, baseline, realised)| {
             let sector = firm.sector as usize;
             let previous_inventory = firm.inventory;
+            // C12: A.3/A.5 weight on S_f(t-1); snapshot it before this quarter's
+            // inventory is closed.
+            firm.opening_inventory = firm.inventory;
             let previous_production = firm.production;
             firm.inventory = positive_part(firm.inventory + firm.production - firm.sales_quantity);
             // C2: the actual change in intermediate stocks, valued at P_s, for
@@ -4414,11 +4417,11 @@ fn compute_aggregates(
     }
     let firm_quantity = firms
         .iter()
-        .map(|firm| firm.production + firm.previous_inventory)
+        .map(|firm| firm.production + firm.opening_inventory)
         .sum::<f64>();
     let firm_value = firms
         .iter()
-        .map(|firm| firm.price * (firm.production + firm.previous_inventory))
+        .map(|firm| firm.price * (firm.production + firm.opening_inventory))
         .sum::<f64>();
     aggregate.imports_nominal = rows
         .iter()
@@ -4439,12 +4442,12 @@ fn compute_aggregates(
         let firm_quantity = firms
             .iter()
             .filter(|firm| firm.sector as usize == sector)
-            .map(|firm| firm.production + firm.previous_inventory)
+            .map(|firm| firm.production + firm.opening_inventory)
             .sum::<f64>();
         let firm_value = firms
             .iter()
             .filter(|firm| firm.sector as usize == sector)
-            .map(|firm| firm.price * (firm.production + firm.previous_inventory))
+            .map(|firm| firm.price * (firm.production + firm.opening_inventory))
             .sum::<f64>();
         let imports_nominal = rows
             .iter()
@@ -4548,29 +4551,18 @@ fn lagged_cpi_inflation(state: &MacroEnvironment) -> f64 {
 /// world) rather than randomised, so a run is reproducible; A.10.2 only
 /// prescribes precedence for firms.
 fn order_demands_firms_first(demands: Vec<GoodsDemand>, rng: &mut MacroRng) -> Vec<GoodsDemand> {
-    let mut ordered = Vec::with_capacity(demands.len());
-    for kind in [BUYER_FIRM, BUYER_HOUSEHOLD, BUYER_GOVERNMENT, BUYER_ROW] {
-        let mut block: Vec<GoodsDemand> = demands
-            .iter()
-            .copied()
-            .filter(|demand| demand.buyer_kind == kind)
-            .collect();
-        rng.shuffle(&mut block);
-        ordered.append(&mut block);
-    }
-    // Anything with an unrecognised buyer kind still has to clear.
-    let mut rest: Vec<GoodsDemand> = demands
+    // A.10.2 prescribes precedence for firms only; the rest -- households,
+    // government, the rest of the world -- are allocated "proportional to their
+    // total demand", so they are shuffled together in one block rather than in
+    // a fixed household -> government -> export order that let households
+    // systematically crowd out government and exports under scarcity.
+    let (mut firm_block, mut other_block): (Vec<GoodsDemand>, Vec<GoodsDemand>) = demands
         .into_iter()
-        .filter(|demand| {
-            !matches!(
-                demand.buyer_kind,
-                BUYER_FIRM | BUYER_HOUSEHOLD | BUYER_GOVERNMENT | BUYER_ROW
-            )
-        })
-        .collect();
-    rng.shuffle(&mut rest);
-    ordered.append(&mut rest);
-    ordered
+        .partition(|demand| demand.buyer_kind == BUYER_FIRM);
+    rng.shuffle(&mut firm_block);
+    rng.shuffle(&mut other_block);
+    firm_block.extend(other_block);
+    firm_block
 }
 
 /// `w_f(t)`: the firm's **total** wage bill.

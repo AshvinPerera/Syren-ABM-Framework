@@ -625,6 +625,7 @@ pub fn synthetic_population(
             previous_price: price,
             inventory,
             previous_inventory: inventory,
+            opening_inventory: inventory,
             inventory_two_periods_ago: inventory,
             initial_inventory: inventory,
             unit_cost,

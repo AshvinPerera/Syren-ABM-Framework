@@ -56,6 +56,9 @@ pub struct Firm {
     pub previous_price: f64,
     pub inventory: f64,
     pub previous_inventory: f64,
+    /// `S_f(t-1)` snapshotted at the start of `realised_accounting`, before the
+    /// quarter's inventory is closed. A.3/A.5 weight on `Y_f(t) + S_f(t-1)`.
+    pub opening_inventory: f64,
     pub inventory_two_periods_ago: f64,
     pub initial_inventory: f64,
     pub target_short_loan: f64,
@@ -263,6 +266,7 @@ impl Default for Firm {
             previous_price: 1.0,
             inventory: 0.0,
             previous_inventory: 0.0,
+            opening_inventory: 0.0,
             inventory_two_periods_ago: 0.0,
             initial_inventory: 0.0,
             target_short_loan: 0.0,
