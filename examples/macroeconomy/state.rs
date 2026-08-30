@@ -792,6 +792,9 @@ pub struct MarketAudit {
     /// it. Equity falling while nothing is being lent has to show up in one of
     /// these.
     pub bank_loan_interest: f64,
+    /// A.40 `r^{F-O}Σ[D_f]^- + r^{H-O}Σ[D_h]^-`: interest the bank earns on the
+    /// overdrafts it extends (was omitted entirely).
+    pub bank_overdraft_income: f64,
     pub bank_reserve_income: f64,
     pub bank_reserve_cost: f64,
     pub bank_deposit_interest: f64,
@@ -914,6 +917,7 @@ impl Default for MarketAudit {
             repossessed_properties: 0,
             repossessed_value: 0.0,
             bank_loan_interest: 0.0,
+            bank_overdraft_income: 0.0,
             bank_reserve_income: 0.0,
             bank_reserve_cost: 0.0,
             bank_deposit_interest: 0.0,

@@ -749,6 +749,35 @@ fn firm_costs_carry_deposit_and_overdraft_interest() {
     );
 }
 
+/// A.40: bank profit carries interest earned on the overdrafts it extends, and
+/// negative reserves are charged at the policy rate, not the bank's own lending
+/// rate. `wiese_exact` drives firms into overdraft.
+#[test]
+fn bank_profit_carries_overdraft_income() {
+    let config = MacroeconomyConfig {
+        scenario: Some("wiese_exact".to_owned()),
+        config_path: Some(PathBuf::from("examples/macroeconomy/config.yaml")),
+        firms_per_sector: 12,
+        ticks: 18,
+        ..MacroeconomyConfig::default()
+    };
+    let mut example = build_macroeconomy_model(config, FixtureDataProvider).unwrap();
+    let mut saw_overdraft_income = false;
+    for _ in 0..18 {
+        example.model.tick().unwrap();
+        let s = macro_state(&example.model).unwrap();
+        assert!(s.audit.bank_overdraft_income.is_finite());
+        assert!(s.audit.bank_overdraft_income >= 0.0);
+        if s.audit.bank_overdraft_income > 1e-6 {
+            saw_overdraft_income = true;
+        }
+    }
+    assert!(
+        saw_overdraft_income,
+        "banks earned nothing on the overdrafts they extend"
+    );
+}
+
 #[test]
 fn named_equation_helpers_match_paper_arithmetic() {
     assert!((firm_target_demand_a60(0.1, 0.5, 0.2, 100.0) - 121.0).abs() < 1e-9);

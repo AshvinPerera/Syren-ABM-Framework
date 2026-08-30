@@ -2872,6 +2872,7 @@ fn realised_accounting_system(
         state.audit.cost_production_tax = 0.0;
         state.audit.cost_interest = 0.0;
         state.audit.bank_loan_interest = 0.0;
+        state.audit.bank_overdraft_income = 0.0;
         state.audit.bank_reserve_income = 0.0;
         state.audit.bank_reserve_cost = 0.0;
         state.audit.bank_deposit_interest = 0.0;
@@ -3488,6 +3489,17 @@ fn realised_accounting_system(
                 .filter(|household| household.bank_id == bank.id)
                 .map(|household| positive_part(household.deposits))
                 .sum::<f64>();
+            // A.40 overdraft-income bases: Σ_{f∈F_b}[D_f]^- and Σ_{h∈H_b}[D_h]^-.
+            let firm_overdrafts = firms
+                .iter()
+                .filter(|firm| firm.bank_id == bank.id)
+                .map(|firm| negative_abs(firm.deposits))
+                .sum::<f64>();
+            let household_overdrafts = households
+                .iter()
+                .filter(|household| household.bank_id == bank.id)
+                .map(|household| negative_abs(household.deposits))
+                .sum::<f64>();
             bank.deposits = positive_firm_deposits + positive_household_deposits;
             // A.24: bank lending rates follow a single-equation error-correction
             // model derived from an ARDL, one per loan type.
@@ -3544,8 +3556,17 @@ fn realised_accounting_system(
             bank.household_overdraft_rate = bank.household_rate;
             bank.firm_overdraft_rate = bank.short_firm_rate;
             let positive_reserve_income = positive_part(bank.reserves) * policy_rate;
-            let negative_reserve_cost = negative_abs(bank.reserves) * bank.short_firm_rate;
-            bank.profit = loan_settlement.bank_interest(bank.id) + positive_reserve_income
+            // A.40: negative reserves are borrowed from the central bank at the
+            // *policy* rate `r(t)`, not the bank's own short-firm lending rate.
+            let negative_reserve_cost = negative_abs(bank.reserves) * policy_rate;
+            // A.40 overdraft income: r^{F-O}[D_f]^- + r^{H-O}[D_h]^-. Both terms
+            // were missing, so a bank earned nothing on the overdrafts it
+            // extends.
+            let overdraft_income = bank.firm_overdraft_rate * firm_overdrafts
+                + bank.household_overdraft_rate * household_overdrafts;
+            bank.profit = loan_settlement.bank_interest(bank.id)
+                + overdraft_income
+                + positive_reserve_income
                 - negative_reserve_cost
                 - bank.deposit_rate * bank.deposits;
             // A.41 in full: previous equity, plus profit net of corporate tax,
@@ -3567,6 +3588,7 @@ fn realised_accounting_system(
                 .sum();
             let bank_tax = account.corporate_tax_rate * positive_part(bank.profit);
             state.audit.bank_loan_interest += loan_settlement.bank_interest(bank.id);
+            state.audit.bank_overdraft_income += overdraft_income;
             state.audit.bank_reserve_income += positive_reserve_income;
             state.audit.bank_reserve_cost += negative_reserve_cost;
             state.audit.bank_deposit_interest += bank.deposit_rate * bank.deposits;
