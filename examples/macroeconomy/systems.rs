@@ -849,9 +849,11 @@ fn planning_and_production_system(
             // production, so the two are always equal here and realised growth
             // would read a constant zero.
             //
-            // The central bank sets the rate before this quarter's production
-            // exists, so the freshest realised growth available is t-1 over
-            // t-2 -- which is what A.46's estimating equation is fitted on.
+            // DEVIATION (docs/deviations.md item 6): A.45 as printed uses
+            // *contemporaneous* pi^CPI(t) and gamma(t). The central bank sets
+            // the rate before this quarter's production exists, so the freshest
+            // realised values are t-1 over t-2 -- which is also what A.46's
+            // estimating equation is fitted on. Kept lagged and declared.
             let realised_cpi_inflation = last_two_growth(&state.history.cpi);
             let realised_growth = last_two_growth(&state.history.production);
             central_bank.predicted_policy_rate = positive_part(

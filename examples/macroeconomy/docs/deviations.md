@@ -79,6 +79,21 @@ synthetic population does not reproduce. Highest stable value measured is ~0.5;
 held at the pre-existing 0.25 rather than tuned. Override with
 `firm_capital_adjustment` in a config file.
 
+## 6. A.45 Taylor rule — lagged inflation and growth
+
+**A.45 printed:** `r̄(t) = [ρ r̄(t−1) + (1−ρ)(r* + π* + ξ^π(π^CPI(t) − π*)
++ ξ^γ γ(t))]^+` — **contemporaneous** realised CPI inflation and growth.
+
+The central bank sets the rate in `planning_and_production` (priority 50),
+before this quarter's production and prices exist, so `π^CPI(t)` and `γ(t)` are
+not available. The implementation uses `t−1` over `t−2` growth of the recorded
+CPI and production series instead — which is also what A.46's estimating
+equation is fitted on.
+
+Moving the central-bank update to the start of the following tick would make the
+contemporaneous values available but risks desynchronising it from A.46. Kept
+lagged and declared. `systems.rs::planning_and_production`.
+
 ## Scenarios
 
 `config.yaml` carries each as a named block:
