@@ -334,6 +334,13 @@ pub fn price_or_rent_reduction_a113_a115(previous: f64, epsilon: f64) -> f64 {
     previous * (1.0 - reduction_fraction)
 }
 
+/// A.140: a seller's price component in the goods-market priority weight,
+/// `exp(-phi^GM P_f)`. Monotone decreasing in price, so a cheaper seller always
+/// ranks above a dearer one (the full weight also carries relative production).
+pub fn seller_priority_weight_a140(phi_gm: f64, price: f64) -> f64 {
+    (-phi_gm * price).exp()
+}
+
 // A.42
 pub fn bank_liabilities_a42(
     equity: f64,

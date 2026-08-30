@@ -50,8 +50,24 @@ fn market_audits_record_required_ordering_and_priority_rules() {
             LOAN_MORTGAGE,
         ]
     );
-    assert!(state.audit.lower_price_seller_priority_seen);
     assert!(state.audit.credit_visits_ordered_by_rate);
+}
+
+/// A.140: a cheaper seller always outranks a dearer one. Tested on the weight
+/// function directly, since A.52 sets every firm's price to 1 at t=0 (footnote
+/// 26 depends on it) so the population carries no price dispersion.
+#[test]
+fn a140_ranks_a_cheaper_seller_above_a_dearer_one() {
+    let phi_gm = 2.0;
+    let cheap = seller_priority_weight_a140(phi_gm, 1.0);
+    let dear = seller_priority_weight_a140(phi_gm, 1.15);
+    assert!(cheap > dear, "A.140 weight not monotone decreasing in price");
+    assert!(seller_priority_weight_a140(phi_gm, 1.0) > seller_priority_weight_a140(phi_gm, 2.0));
+    // Equal prices tie.
+    assert_eq!(
+        seller_priority_weight_a140(phi_gm, 1.0),
+        seller_priority_weight_a140(phi_gm, 1.0)
+    );
 }
 
 #[test]

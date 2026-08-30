@@ -386,9 +386,8 @@ pub fn synthetic_population(
     let firm_count = scale.firm_count();
     let mut firm_sector = Vec::with_capacity(firm_count as usize);
     for slot in 0..firm_count {
-        // One extra firm doubled into sector 0 so at least one sector has two
-        // sellers posting different prices -- A.140 seller priority is only
-        // observable where it does.
+        // One extra firm doubled into sector 0 so at least one sector always
+        // has two sellers, even at `firms_per_sector = 1`.
         let sector = if slot == firm_count - 1 {
             0
         } else {
@@ -584,12 +583,10 @@ pub fn synthetic_population(
             .sum();
         // A.77 at P = 1, which is the accounting quantity A.58 needs.
         let unit_cost = LABOUR_SHARE + io_row + capital_row + production_tax;
-        // A.140 needs at least one sector with genuine price dispersion.
-        let price = if i == firm_count as usize - 1 {
-            1.15
-        } else {
-            1.0
-        };
+        // A.52: initial prices are 1 for every firm. Footnote 26 (P^PPI read as
+        // a price index) depends on it. A.140 seller ranking is tested directly
+        // on the weight function instead of on the t=0 population.
+        let price = 1.0;
         let inventory = CALIBRATION_PHI_ST_Y * output;
         let work_effort = productivity[sector];
 
