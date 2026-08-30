@@ -2934,6 +2934,10 @@ fn realised_accounting_system(
         let sum_dividend_pool = ParallelSumF64::new();
         let sum_intermediate_stock_change = ParallelSumF64::new();
         let sum_inventory_change = ParallelSumF64::new();
+        // C6: A.98 corporate tax is `Sum_f [Pi_f]^+`, not `[Sum_f Pi_f]^+` --
+        // one firm's loss must not shelter another's taxable profit. Summed
+        // per firm here and passed to the government accounts.
+        let sum_corporate_tax = ParallelSumF64::new();
         let write_offs = Mutex::new(write_offs);
         let params = state.params.clone();
         let firm_query = ecs
@@ -3074,6 +3078,7 @@ fn realised_accounting_system(
             // are a real asset, not a deposit. Separately, corporate tax was
             // collected into government revenue but never left any firm.
             let corporate_tax = account.corporate_tax_rate * positive_part(firm.profits);
+            sum_corporate_tax.add(corporate_tax);
             // Poledna A.33's `- theta^DIV (1 - tau^FIRM) max(0, Pi_i)`.
             // Wiese's A.80 omits this term; it is restored by default at
             // Poledna's Austrian value. Without it firm profits pile up in
@@ -3839,6 +3844,7 @@ fn realised_accounting_system(
                 });
             }
         }
+        let firm_corporate_tax_paid = sum_corporate_tax.total();
         update_government_accounts(
             &mut accounts,
             &individuals,
@@ -3848,12 +3854,13 @@ fn realised_accounting_system(
             &rows,
             &receipts,
             total_wages,
-            total_profits,
+            firm_corporate_tax_paid,
             total_consumption,
             total_gov,
             policy_rate,
             state.aggregates.cpi,
         );
+        state.audit.firm_corporate_tax_paid = firm_corporate_tax_paid;
         if let Some(updated) = accounts.first() {
             state.audit.government_revenue = updated.revenue;
             state.audit.government_deficit = updated.deficit;
@@ -4742,7 +4749,7 @@ fn update_government_accounts(
     rows: &[RestOfWorld],
     receipts: &[GoodsReceipt],
     total_wages: f64,
-    total_profits: f64,
+    firm_corporate_tax_paid: f64,
     total_consumption: f64,
     total_gov: f64,
     policy_rate: f64,
@@ -4799,12 +4806,16 @@ fn update_government_accounts(
                     * firm.production
             })
             .sum::<f64>();
+        // C6: A.98 taxes `Sum_f [Pi_f]^+ + Sum_b [Pi_b]^+`. The firm part is the
+        // sum of the per-firm corporate tax the accounting pass already charged
+        // (so government receipts equal firm payments exactly); the bank part is
+        // already per-bank.
         let bank_positive_profits = banks
             .iter()
             .map(|bank| positive_part(bank.profit))
             .sum::<f64>();
         let corporate_tax =
-            (total_profits.max(0.0) + bank_positive_profits) * account.corporate_tax_rate;
+            firm_corporate_tax_paid + bank_positive_profits * account.corporate_tax_rate;
         let export_tax = rows.iter().map(|row| row.exports).sum::<f64>() * account.export_tax_rate;
         account.revenue = employer_social_insurance
             + worker_social_insurance

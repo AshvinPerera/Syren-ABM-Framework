@@ -899,6 +899,37 @@ fn saving_rate_is_heterogeneous_and_time_varying() {
     assert!(saw_variation, "the saving rate never changed over time");
 }
 
+/// C6: A.98 taxes `Sum_f [Pi_f]^+`, not `[Sum_f Pi_f]^+`. Under a scenario
+/// where some firms lose while others profit, the firm corporate tax the
+/// government collects strictly exceeds a tax on aggregate net profit.
+#[test]
+fn corporate_tax_is_summed_per_firm_not_on_aggregate_profit() {
+    let config = MacroeconomyConfig {
+        scenario: Some("wiese_exact".to_owned()),
+        config_path: Some(PathBuf::from("examples/macroeconomy/config.yaml")),
+        firms_per_sector: 12,
+        ticks: 20,
+        ..MacroeconomyConfig::default()
+    };
+    let mut example = build_macroeconomy_model(config, FixtureDataProvider).unwrap();
+    let tau_corp = 0.0779;
+    let mut saw_strict = false;
+    for _ in 0..20 {
+        example.model.tick().unwrap();
+        let s = macro_state(&example.model).unwrap();
+        let per_firm = s.audit.firm_corporate_tax_paid;
+        let on_aggregate = s.aggregates.profit_income.max(0.0) * tau_corp;
+        assert!(per_firm + 1e-9 >= on_aggregate, "per-firm tax below aggregate tax");
+        if per_firm > on_aggregate + 1.0 {
+            saw_strict = true;
+        }
+    }
+    assert!(
+        saw_strict,
+        "per-firm corporate tax never exceeded a tax on aggregate net profit"
+    );
+}
+
 #[test]
 fn named_equation_helpers_match_paper_arithmetic() {
     assert!((firm_target_demand_a60(0.1, 0.5, 0.2, 100.0) - 121.0).abs() < 1e-9);

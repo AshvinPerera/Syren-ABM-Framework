@@ -827,6 +827,9 @@ pub struct MarketAudit {
     pub bank_reserve_cost: f64,
     pub bank_deposit_interest: f64,
     pub bank_corporate_tax: f64,
+    /// C6: `Sum_f [Pi_f]^+ * tau^CORP` charged to firms this quarter. Equals the
+    /// firm part of the government's corporate-tax receipts.
+    pub firm_corporate_tax_paid: f64,
     pub bank_writeoff_seized: f64,
     pub bank_writeoff_lost: f64,
     /// A.45 Taylor-rule inputs, so a runaway policy rate can be attributed to
@@ -957,6 +960,7 @@ impl Default for MarketAudit {
             bank_reserve_cost: 0.0,
             bank_deposit_interest: 0.0,
             bank_corporate_tax: 0.0,
+            firm_corporate_tax_paid: 0.0,
             bank_writeoff_seized: 0.0,
             bank_writeoff_lost: 0.0,
             policy_rate: 0.0,
