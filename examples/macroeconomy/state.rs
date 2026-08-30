@@ -250,6 +250,13 @@ pub struct CountryParameters {
     /// Set `theta_dividend=0.0` in a config file to recover Wiese exactly.
     /// See `docs/deviations.md`.
     pub theta_dividend: f64,
+    /// A.105 household saving-rate linear model, `[β0, β1, β2, β3]`:
+    /// `φ^SR_h(t) = clamp(β0 + β1 ln(Y_h) + β2 W_h/Y_h + β3 L_h/Y_h, 0, 0.95)`.
+    /// The paper estimates this on HFCS microdata; with a synthetic population
+    /// `β1..β3` are small stated priors and `β0` is solved at initialisation so
+    /// the income-weighted mean `φ^SR_h(0)` reproduces the SAM consumption
+    /// column. Synthetic-data substitution -- see docs/deviations.md.
+    pub saving_rate_beta: [f64; 4],
     pub firm_input_adjustment: f64,
     pub firm_capital_adjustment: f64,
     pub firm_credit_shortfall_intermediate_sensitivity: f64,
@@ -403,6 +410,10 @@ impl Default for CountryParameters {
             ardl_inflation_gamma: 0.2,
             ardl_npl_delta: 0.5,
             theta_dividend: 0.7953,
+            // [β0 solved in data.rs, β1 income, β2 wealth/income, β3 debt/income].
+            // Priors: richer households save a little more; a large wealth
+            // buffer or heavy debt service lowers the rate.
+            saving_rate_beta: [0.0, 0.02, -0.01, -0.03],
             // A.5.1: "we assume phi^M = phi^K = 1" (Eq. A.78, A.79). phi^M = 1
             // is restored; the A.66 predicted-demand term (errata) then keeps
             // phi^WE ~ 1 in steady state rather than pinned at 1/omega^M, and
@@ -753,6 +764,11 @@ pub struct MarketAudit {
     /// books as spending.
     pub social_benefits_household_total: f64,
     pub social_benefits_account: f64,
+    /// A.105 saving-rate dispersion: the min, max and income-weighted mean of
+    /// `phi^SR_h(t)` across households. Was a single scalar for every household.
+    pub saving_rate_min: f64,
+    pub saving_rate_max: f64,
+    pub saving_rate_mean: f64,
     /// Which of A.29/A.30/A.31 is the binding minimum on a mortgage application.
     pub mortgage_bind_ltv: u32,
     pub mortgage_bind_lti: u32,
@@ -902,6 +918,9 @@ impl Default for MarketAudit {
             rent_received_total: 0.0,
             social_benefits_household_total: 0.0,
             social_benefits_account: 0.0,
+            saving_rate_min: 0.0,
+            saving_rate_max: 0.0,
+            saving_rate_mean: 0.0,
             mortgage_bind_ltv: 0,
             mortgage_bind_lti: 0,
             mortgage_bind_dsti: 0,

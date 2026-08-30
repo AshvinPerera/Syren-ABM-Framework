@@ -264,6 +264,18 @@ pub fn constrained_goods_target_a83_a84(
     )
 }
 
+/// A.105: household saving rate from a linear model in log income, the
+/// wealth-to-income ratio and the debt-to-income ratio.
+///
+/// The paper estimates the coefficients on HFCS microdata. With a synthetic
+/// population `beta[1..4]` are small stated priors and `beta[0]` is solved at
+/// initialisation (`data.rs`) so the income-weighted mean reproduces the SAM
+/// consumption column. Clamped to `[0, 0.95]`.
+pub fn household_saving_rate_a105(beta: [f64; 4], income: f64, wealth: f64, debt: f64) -> f64 {
+    let y = income.max(1.0);
+    (beta[0] + beta[1] * y.ln() + beta[2] * (wealth / y) + beta[3] * (debt / y)).clamp(0.0, 0.95)
+}
+
 // A.108
 pub fn rent_cost_a108(mu_ps: f64, quarterly_rent: f64) -> f64 {
     4.0 * (1.0 + mu_ps) * quarterly_rent

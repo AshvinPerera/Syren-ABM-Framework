@@ -11,7 +11,8 @@ use super::components::*;
 use super::equations::{
     bank_liabilities_a42, bank_reserves_a43, buy_probability_a110,
     constrained_goods_target_a83_a84, cost_push_inflation_a76, firm_predicted_profit_a61,
-    firm_target_demand_a60, firm_target_production_a62, idiosyncratic_growth_a59, log_growth,
+    firm_target_demand_a60, firm_target_production_a62, household_saving_rate_a105,
+    idiosyncratic_growth_a59, log_growth,
     min_input_constraint_a63_a64, ppi_a3, price_a73, price_or_rent_reduction_a113_a115,
     purchase_cost_a109, ratio, rent_cost_a108, sector_price_a5, target_capital_a79,
     target_intermediate_a78, unit_cost_a77, work_effort_a66_a67,
@@ -1337,6 +1338,16 @@ fn planning_and_production_system(
             // already CPI-scaled and net of tax (A.133). The raw `WagePayment`
             // amounts are deliberately not added on top: that would count every
             // wage twice, once taxed and once gross.
+            //
+            // A.105: `phi^SR_h(t)` is re-evaluated each quarter from the
+            // household's own income, wealth and debt (was a fixed scalar set
+            // once at initialisation).
+            household.saving_rate = household_saving_rate_a105(
+                state.params.saving_rate_beta,
+                household.predicted_income,
+                household.net_wealth,
+                household.consumption_debt + household.mortgage_debt,
+            );
             let history_consumption = history.consumption_history.iter().sum::<f64>()
                 / history.consumption_history.len() as f64;
             let target_total = ((1.0 - household.saving_rate)
@@ -3714,6 +3725,22 @@ fn realised_accounting_system(
             households.iter().map(|h| h.social_benefits_other).sum();
         state.audit.social_benefits_account =
             accounts.iter().map(|a| a.other_benefits).sum();
+        // A.105 saving-rate dispersion.
+        state.audit.saving_rate_min = households
+            .iter()
+            .map(|h| h.saving_rate)
+            .fold(f64::INFINITY, f64::min);
+        state.audit.saving_rate_max = households
+            .iter()
+            .map(|h| h.saving_rate)
+            .fold(f64::NEG_INFINITY, f64::max);
+        {
+            let (num, den): (f64, f64) = households.iter().fold((0.0, 0.0), |(n, d), h| {
+                let y = h.income.max(1.0);
+                (n + h.saving_rate * y, d + y)
+            });
+            state.audit.saving_rate_mean = if den > 1e-9 { num / den } else { 0.0 };
+        }
         let employed_now = individuals
             .iter()
             .filter(|i| i.labour_status == LABOUR_EMPLOYED)

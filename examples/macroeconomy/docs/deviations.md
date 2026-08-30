@@ -94,6 +94,22 @@ Moving the central-bank update to the start of the following tick would make the
 contemporaneous values available but risks desynchronising it from A.46. Kept
 lagged and declared. `systems.rs::planning_and_production`.
 
+## 7. A.105 saving rate — synthetic linear model
+
+**A.105:** `φ^SR_h(t)` is updated each quarter "using a linear model estimated
+at model initialisation using the HFCS data on household income, wealth, and
+debt".
+
+With no HFCS microdata the shape is kept and the coefficients are synthetic:
+`φ^SR_h(t) = clamp(β0 + β1 ln(Y_h) + β2 W_h/Y_h + β3 L_h/Y_h, 0, 0.95)` with
+`[β1, β2, β3] = [0.02, −0.01, −0.03]` (richer households save a little more; a
+large wealth buffer or heavy debt service lowers the rate) and `β0` solved at
+initialisation so the income-weighted mean reproduces the SAM consumption
+column. `equations.rs::household_saving_rate_a105`, `state.rs::saving_rate_beta`.
+
+The identical treatment applies to `φ^IR_h` (A.106), which the paper also
+estimates from HFCS; it remains a single solved scalar here.
+
 ## Scenarios
 
 `config.yaml` carries each as a named block:

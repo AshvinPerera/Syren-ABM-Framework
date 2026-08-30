@@ -838,6 +838,39 @@ fn full_wage_circuit_balances() {
     }
 }
 
+/// A.105: the saving rate is per-household and re-evaluated each quarter. The
+/// income-weighted mean still reproduces the SAM aggregate at t=0.
+#[test]
+fn saving_rate_is_heterogeneous_and_time_varying() {
+    let env = MacroEnvironment::new(42);
+    // beta1..3 are stated; beta0 is solved in data.rs, so the raw defaults have
+    // beta0 == 0.
+    assert_eq!(env.params.saving_rate_beta[0], 0.0);
+
+    let mut example = fixture();
+    let mut first_mean = None;
+    let mut saw_dispersion = false;
+    let mut saw_variation = false;
+    for _ in 0..10 {
+        example.model.tick().unwrap();
+        let s = macro_state(&example.model).unwrap();
+        assert!(s.audit.saving_rate_min >= 0.0 && s.audit.saving_rate_max <= 0.95);
+        if s.audit.saving_rate_max - s.audit.saving_rate_min > 1e-4 {
+            saw_dispersion = true;
+        }
+        match first_mean {
+            None => first_mean = Some(s.audit.saving_rate_mean),
+            Some(m) => {
+                if (s.audit.saving_rate_mean - m).abs() > 1e-4 {
+                    saw_variation = true;
+                }
+            }
+        }
+    }
+    assert!(saw_dispersion, "every household has the same saving rate");
+    assert!(saw_variation, "the saving rate never changed over time");
+}
+
 #[test]
 fn named_equation_helpers_match_paper_arithmetic() {
     assert!((firm_target_demand_a60(0.1, 0.5, 0.2, 100.0) - 121.0).abs() < 1e-9);

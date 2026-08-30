@@ -930,14 +930,48 @@ pub fn synthetic_population(
     };
     let saving_rate = saving_rate.clamp(0.0, 0.95);
     let investment_rate = investment_rate.clamp(0.0, 0.95);
+
+    // A.105: `phi^SR_h(0)` is heterogeneous. `beta[1..4]` are stated priors;
+    // `beta[0]` is solved so the income-weighted mean of the (unclamped)
+    // per-household rate equals the aggregate `saving_rate` the SAM implies --
+    // the same closure the scalar solve above performs, now distributed.
+    let mut beta = environment.params.saving_rate_beta;
+    let household_wealth = |h: &Household| -> f64 {
+        h.deposits + h.other_financial_assets + h.property_wealth + h.other_real_assets
+            - h.consumption_debt
+            - h.mortgage_debt
+    };
+    let (weighted_terms, total_income): (f64, f64) = households.iter().fold(
+        (0.0, 0.0),
+        |(terms, income), h| {
+            let y = h.income.max(1.0);
+            let l = h.consumption_debt + h.mortgage_debt;
+            let term = beta[1] * y.ln()
+                + beta[2] * (household_wealth(h) / y)
+                + beta[3] * (l / y);
+            (terms + term * y, income + y)
+        },
+    );
+    beta[0] = if total_income > 1e-9 {
+        saving_rate - weighted_terms / total_income
+    } else {
+        saving_rate
+    };
+    environment.params.saving_rate_beta = beta;
+
     let mut household_histories = Vec::with_capacity(households.len());
     for household in &mut households {
-        household.saving_rate = saving_rate;
+        household.saving_rate = super::equations::household_saving_rate_a105(
+            beta,
+            household.income,
+            household_wealth(household),
+            household.consumption_debt + household.mortgage_debt,
+        );
         household.investment_rate = investment_rate;
         // A.105's smoothing term must not exceed the level the solve just set,
         // or every household opens above its own consumption function.
-        let opening =
-            (1.0 - saving_rate) * household.predicted_income / (1.0 + account_template.vat_rate);
+        let opening = (1.0 - household.saving_rate) * household.predicted_income
+            / (1.0 + account_template.vat_rate);
         household_histories.push(HouseholdHistory {
             id: household.id,
             consumption_history: [opening; 12],
