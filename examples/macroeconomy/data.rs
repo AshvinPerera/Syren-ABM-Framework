@@ -1085,6 +1085,10 @@ pub fn synthetic_population(
             bank.consumption_loan_volume += household.consumption_debt;
             bank.mortgage_volume += household.mortgage_debt;
         }
+        // A.33-A.35: the initial volumes the credit envelope is allocated from.
+        bank.initial_firm_loan_volume_by_sector = bank.firm_loan_volume_by_sector;
+        bank.initial_consumption_loan_volume = bank.consumption_loan_volume;
+        bank.initial_mortgage_volume = bank.mortgage_volume;
         let loans: f64 = bank.firm_loan_volume_by_sector.iter().sum::<f64>()
             + bank.consumption_loan_volume
             + bank.mortgage_volume;

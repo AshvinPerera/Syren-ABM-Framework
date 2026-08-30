@@ -402,6 +402,13 @@ pub struct Bank {
     pub firm_loan_volume_by_sector: [f64; SECTORS],
     pub consumption_loan_volume: f64,
     pub mortgage_volume: f64,
+    /// `V^F_bs(0)`, `V^C_b(0)`, `V^M_b(0)`: the bank's loan volumes at
+    /// initialisation. A.33-A.35 allocate the credit envelope in proportion to
+    /// these *initial* volumes (decayed by the lagged NPL ratio), not the
+    /// current outstanding book.
+    pub initial_firm_loan_volume_by_sector: [f64; SECTORS],
+    pub initial_consumption_loan_volume: f64,
+    pub initial_mortgage_volume: f64,
     pub credit_supply_max: f64,
     pub short_firm_rate: f64,
     pub long_firm_rate: f64,
@@ -429,6 +436,9 @@ impl Default for Bank {
             firm_loan_volume_by_sector: [0.0; SECTORS],
             consumption_loan_volume: 0.0,
             mortgage_volume: 0.0,
+            initial_firm_loan_volume_by_sector: [0.0; SECTORS],
+            initial_consumption_loan_volume: 0.0,
+            initial_mortgage_volume: 0.0,
             // No cap beyond the regulatory one. `bank_credit_supply` already
             // binds lending to `equity / CAR` less outstanding loans; this
             // field is an *additional* institution-specific ceiling. Defaulting

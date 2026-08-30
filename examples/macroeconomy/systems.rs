@@ -4488,12 +4488,14 @@ fn bank_credit_supply(bank: &Bank, state: &MacroEnvironment) -> f64 {
     .min(bank.credit_supply_max.max(0.0))
 }
 
-/// A.33-A.35 weights, normalised to A.32's envelope by A.36.
+/// A.33-A.36: allocate A.32's envelope across loan classes.
 ///
-/// `V_hat ~ V(0) * exp(-phi^CS * nu(t-1))` for each class, so a class whose
-/// loans are going bad is allocated a smaller share of the same total. `phi^CS`
-/// is 2.0 (A.3.2). This is the only reader of the NPL ratios the accounting
-/// system recomputes each quarter.
+/// `V̂ ∝ V(0) · exp(-φ^CS · ν(t-1))` for each class, so a class whose loans are
+/// going bad is allocated a smaller share of the same total. The weight base is
+/// the bank's **initial** volume `V(0)` (A.33-A.35 as printed), not its current
+/// outstanding book -- otherwise a bank that has repaid its firm loans would be
+/// judged to have no appetite for firm lending. `φ^CS` is 2.0 (A.3.2). This is
+/// the only reader of the NPL ratios the accounting system recomputes.
 fn bank_class_credit_supply(
     bank: &Bank,
     state: &MacroEnvironment,
@@ -4503,22 +4505,26 @@ fn bank_class_credit_supply(
     let phi = state.params.credit_supply_phi;
     let firm_weight: f64 = (0..SECTORS)
         .map(|s| {
-            bank.firm_loan_volume_by_sector[s].max(0.0) * (-phi * bank.npl_firm_by_sector[s]).exp()
+            bank.initial_firm_loan_volume_by_sector[s].max(0.0)
+                * (-phi * bank.npl_firm_by_sector[s]).exp()
         })
         .sum();
     let consumption_weight =
-        bank.consumption_loan_volume.max(0.0) * (-phi * bank.npl_consumption).exp();
-    let mortgage_weight = bank.mortgage_volume.max(0.0) * (-phi * bank.npl_mortgage).exp();
+        bank.initial_consumption_loan_volume.max(0.0) * (-phi * bank.npl_consumption).exp();
+    let mortgage_weight =
+        bank.initial_mortgage_volume.max(0.0) * (-phi * bank.npl_mortgage).exp();
     let total = firm_weight + consumption_weight + mortgage_weight;
     let envelope = bank_credit_supply(bank, state);
     if total <= 1e-12 {
-        // No loan book to weight against yet: the whole envelope is available.
+        // No initial loan book to weight against: the whole envelope is
+        // available.
         return envelope;
     }
     let share = match loan_class {
         LOAN_FIRM_SHORT | LOAN_FIRM_LONG => {
             let s = sector as usize;
-            bank.firm_loan_volume_by_sector[s].max(0.0) * (-phi * bank.npl_firm_by_sector[s]).exp()
+            bank.initial_firm_loan_volume_by_sector[s].max(0.0)
+                * (-phi * bank.npl_firm_by_sector[s]).exp()
         }
         LOAN_HOUSEHOLD_CONSUMPTION => consumption_weight,
         LOAN_MORTGAGE => mortgage_weight,
