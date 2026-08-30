@@ -724,6 +724,11 @@ pub struct MarketAudit {
     pub rentals_completed: u32,
     pub rent_paid_total: f64,
     pub rent_received_total: f64,
+    /// A.97 circuit: `Σ_h sb^O_h(t)` and the government's `sb^O(t)`. Must be
+    /// equal -- the transfer households receive is the transfer the government
+    /// books as spending.
+    pub social_benefits_household_total: f64,
+    pub social_benefits_account: f64,
     /// Which of A.29/A.30/A.31 is the binding minimum on a mortgage application.
     pub mortgage_bind_ltv: u32,
     pub mortgage_bind_lti: u32,
@@ -857,6 +862,8 @@ impl Default for MarketAudit {
             rentals_completed: 0,
             rent_paid_total: 0.0,
             rent_received_total: 0.0,
+            social_benefits_household_total: 0.0,
+            social_benefits_account: 0.0,
             mortgage_bind_ltv: 0,
             mortgage_bind_lti: 0,
             mortgage_bind_dsti: 0,

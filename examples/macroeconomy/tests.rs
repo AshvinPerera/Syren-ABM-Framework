@@ -626,6 +626,24 @@ fn rental_market_is_live_and_tenure_is_single() {
     );
 }
 
+/// A.97: the per-household transfer sb^O_h grows by the same factor as the
+/// government aggregate sb^O, so the two legs stay equal every quarter.
+#[test]
+fn social_benefit_circuit_balances_each_quarter() {
+    let mut example = fixture();
+    for quarter in 1..=12 {
+        example.model.tick().unwrap();
+        let s = macro_state(&example.model).unwrap();
+        let households = s.audit.social_benefits_household_total;
+        let account = s.audit.social_benefits_account;
+        assert!(households > 0.0, "no social benefits at quarter {quarter}");
+        assert!(
+            (households - account).abs() <= 1e-6 * account.max(1.0),
+            "quarter {quarter}: Sum sb^O_h {households} vs account sb^O {account}"
+        );
+    }
+}
+
 #[test]
 fn named_equation_helpers_match_paper_arithmetic() {
     assert!((firm_target_demand_a60(0.1, 0.5, 0.2, 100.0) - 121.0).abs() < 1e-9);

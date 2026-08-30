@@ -1289,6 +1289,12 @@ fn planning_and_production_system(
             .zip(household_histories.iter_mut())
         {
             let slot = household.id as usize;
+            // A.97: sb^O_h(t) = (1 + gamma_bar(t)) sb^O_h(t-1), the same factor
+            // A.99 applies to the aggregate `account.other_benefits`. This was
+            // grown only on the government leg, so the per-household transfer
+            // A.103/A.104 pay into income diverged geometrically from what the
+            // government booked as spending.
+            household.social_benefits_other *= 1.0 + state.forecast.predicted_growth;
             let labour_income = predicted_labour_by_household
                 .get(slot)
                 .copied()
@@ -3601,6 +3607,10 @@ fn realised_accounting_system(
             banks.iter().map(|b| b.mortgage_rate).sum::<f64>() / bank_count_f;
         state.audit.household_consumption_total = state.aggregates.household_consumption;
         state.audit.unemployment_benefit = account.unemployment_benefit;
+        state.audit.social_benefits_household_total =
+            households.iter().map(|h| h.social_benefits_other).sum();
+        state.audit.social_benefits_account =
+            accounts.iter().map(|a| a.other_benefits).sum();
         let employed_now = individuals
             .iter()
             .filter(|i| i.labour_status == LABOUR_EMPLOYED)
