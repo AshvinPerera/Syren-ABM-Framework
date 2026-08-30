@@ -45,7 +45,7 @@ pub use output::{
 };
 pub use state::{
     rng_salt, FirmProbe, GoodsClearingPolicy, MacroEnvironment, MacroRng, MacroeconomyConfig,
-    MarketAudit, ModelPolicy, RunMode, MACRO_ENV_KEY,
+    MarketAudit, ModelPolicy, NplRatios, RunMode, MACRO_ENV_KEY,
 };
 pub use systems::{MacroComponentIds, MacroMessageHandles, PhaseKeys};
 

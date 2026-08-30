@@ -21,7 +21,7 @@ use super::forecasting::{
 };
 use super::messages::*;
 use super::state::{
-    rng_salt, FirmProbe, MacroAggregates, MacroEnvironment, MacroRng, MACRO_ENV_KEY,
+    rng_salt, FirmProbe, MacroAggregates, MacroEnvironment, MacroRng, NplRatios, MACRO_ENV_KEY,
 };
 
 /// Quarters in a year. A.30's loan-to-income multiple is an annual figure
@@ -46,6 +46,13 @@ struct BadDebt {
     borrower_id: u32,
     deposits_seized: f64,
     loans_lost: f64,
+    /// The failing borrower's debt at the moment of failure, split by A.12-A.14
+    /// class, captured *before* the balance sheet is zeroed. `sector` is the
+    /// firm's sector (0 for households).
+    sector: u8,
+    firm_npl_amount: f64,
+    consumption_npl_amount: f64,
+    mortgage_npl_amount: f64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2564,6 +2571,16 @@ fn realised_accounting_system(
             .first()
             .map(|central_bank| central_bank.policy_rate)
             .unwrap_or_default();
+        // A.9-A.11: the opening economy-wide loan stocks `L^F_s(t)`, `L^C(t)`,
+        // `L^M(t)`, aggregated across all banks *before* any write-off, for the
+        // A.12-A.14 NPL denominators.
+        let mut opening_firm_loans_by_sector = [0.0f64; SECTORS];
+        for firm in &firms {
+            opening_firm_loans_by_sector[firm.sector as usize] += firm.short_debt + firm.long_debt;
+        }
+        let opening_consumption_loans: f64 =
+            households.iter().map(|h| h.consumption_debt).sum();
+        let opening_mortgage_loans: f64 = households.iter().map(|h| h.mortgage_debt).sum();
         // Tax rates for A.91's corporate tax and A.123's capital-formation tax.
         let account = accounts.first().copied().unwrap_or_default();
         // A.41 bad debt, collected as borrowers fail and applied to their banks
@@ -2795,6 +2812,12 @@ fn realised_accounting_system(
                     borrower_id: firm.id,
                     deposits_seized: positive_part(firm.deposits),
                     loans_lost: firm.short_debt + firm.long_debt + firm.overdraft,
+                    sector: firm.sector,
+                    // A.12 numerator is the firm's loan stock `L_f`, matching the
+                    // A.9 denominator; the overdraft is a separate facility.
+                    firm_npl_amount: firm.short_debt + firm.long_debt,
+                    consumption_npl_amount: 0.0,
+                    mortgage_npl_amount: 0.0,
                 });
                 firm.deposits = 0.0;
                 firm.short_debt = 0.0;
@@ -2957,6 +2980,10 @@ fn realised_accounting_system(
                     borrower_id: household.id,
                     deposits_seized: positive_part(household.deposits),
                     loans_lost: household.consumption_debt + household.mortgage_debt,
+                    sector: 0,
+                    firm_npl_amount: 0.0,
+                    consumption_npl_amount: household.consumption_debt,
+                    mortgage_npl_amount: household.mortgage_debt,
                 });
                 // A.7.3: "The banks receive all of the households' financial
                 // wealth, as well as its other owned properties. The remaining
@@ -3020,6 +3047,34 @@ fn realised_accounting_system(
             });
         }
 
+        // A.12-A.14: economy-wide NPL ratios for the quarter just closed. The
+        // numerators are the debts captured *before* zeroing (`write_offs`); the
+        // denominators are the opening stocks snapshotted above.
+        let new_npl = {
+            let mut bad_firm = [0.0f64; SECTORS];
+            let mut bad_consumption = 0.0f64;
+            let mut bad_mortgage = 0.0f64;
+            for debt in &write_offs {
+                bad_firm[debt.sector as usize] += debt.firm_npl_amount;
+                bad_consumption += debt.consumption_npl_amount;
+                bad_mortgage += debt.mortgage_npl_amount;
+            }
+            let mut firm_by_sector = [0.0f64; SECTORS];
+            for s in 0..SECTORS {
+                firm_by_sector[s] = ratio(bad_firm[s], opening_firm_loans_by_sector[s]);
+            }
+            NplRatios {
+                firm_by_sector,
+                consumption: ratio(bad_consumption, opening_consumption_loans),
+                mortgage: ratio(bad_mortgage, opening_mortgage_loans),
+            }
+        };
+        // A.24 reads `Δν = ν(t) - ν(t-1)`. `state.npl` still holds ν(t-1) here;
+        // it is rotated after the bank loop.
+        let npl_firm_delta = new_npl.firm_mean() - state.npl.firm_mean();
+        let npl_consumption_delta = new_npl.consumption - state.npl.consumption;
+        let npl_mortgage_delta = new_npl.mortgage - state.npl.mortgage;
+
         let previous_policy_rate = central_banks
             .first()
             .map(|central_bank| central_bank.predicted_policy_rate)
@@ -3063,11 +3118,12 @@ fn realised_accounting_system(
             // structure is reduced to the contemporaneous terms A.24 always
             // carries. That is a synthetic-data deviation, not an equation
             // change.
-            let npl_firm = bank.npl_firm_by_sector.iter().sum::<f64>() / SECTORS as f64;
             let policy_delta = policy_rate - previous_policy_rate;
             let ppi_delta = state.aggregates.ppi - state.previous_aggregates.ppi;
             let params = &state.params;
-            let ardl_step = |rate: f64, npl: f64| -> f64 {
+            // A.24 carries `Σ δ_j Δν(t-j)`: the change in the *NPL ratio*, not
+            // its level. `new_npl` / `state.npl` (still ν(t-1) here) give `Δν`.
+            let ardl_step = |rate: f64, npl_delta: f64| -> f64 {
                 let input = ArdlErrorCorrectionInput {
                     previous_loan_rate: rate,
                     current_policy_rate: policy_rate,
@@ -3079,16 +3135,21 @@ fn realised_accounting_system(
                     beta: &[params.ardl_policy_beta],
                     lagged_ppi_inflation_deltas: &[ppi_delta],
                     gamma: &[params.ardl_inflation_gamma],
-                    lagged_npl_ratio_deltas: &[npl],
+                    lagged_npl_ratio_deltas: &[npl_delta],
                     delta: &[params.ardl_npl_delta],
                     mu: 0.0,
                 };
                 (rate + ardl_error_correction_delta_rate(&input)).clamp(0.0, 1.0)
             };
-            bank.short_firm_rate = ardl_step(bank.short_firm_rate, npl_firm);
-            bank.long_firm_rate = ardl_step(bank.long_firm_rate, npl_firm);
-            bank.household_rate = ardl_step(bank.household_rate, bank.npl_consumption);
-            bank.mortgage_rate = ardl_step(bank.mortgage_rate, bank.npl_mortgage);
+            bank.short_firm_rate = ardl_step(bank.short_firm_rate, npl_firm_delta);
+            bank.long_firm_rate = ardl_step(bank.long_firm_rate, npl_firm_delta);
+            bank.household_rate = ardl_step(bank.household_rate, npl_consumption_delta);
+            bank.mortgage_rate = ardl_step(bank.mortgage_rate, npl_mortgage_delta);
+            // A.12-A.14: publish this quarter's ratios so next quarter's credit
+            // market (A.33-A.35) reads them as ν(t-1).
+            bank.npl_firm_by_sector = new_npl.firm_by_sector;
+            bank.npl_consumption = new_npl.consumption;
+            bank.npl_mortgage = new_npl.mortgage;
             // A.3.3: deposit rate equals the policy rate, the household
             // overdraft rate equals the consumption-loan rate, and the firm
             // overdraft rate equals the short-term firm-loan rate.
@@ -3205,6 +3266,11 @@ fn realised_accounting_system(
         state.audit.bank_equity_total = banks.iter().map(|b| b.equity).sum();
         state.audit.bank_reserves_total = banks.iter().map(|b| b.reserves).sum();
         state.audit.bank_deposits_total = banks.iter().map(|b| b.deposits).sum();
+        let bank_count_f = banks.len().max(1) as f64;
+        state.audit.mean_short_firm_rate =
+            banks.iter().map(|b| b.short_firm_rate).sum::<f64>() / bank_count_f;
+        state.audit.mean_mortgage_rate =
+            banks.iter().map(|b| b.mortgage_rate).sum::<f64>() / bank_count_f;
         state.audit.household_consumption_total = state.aggregates.household_consumption;
         state.audit.unemployment_benefit = account.unemployment_benefit;
         let employed_now = individuals
@@ -3291,8 +3357,17 @@ fn realised_accounting_system(
             investment: total_investment,
             wage_income: total_wages,
             profit_income: total_profits,
+            // A.12-A.14: the ratios computed from this quarter's failures, not
+            // `compute_aggregates`'s reconstruction from already-zeroed debts.
+            firm_npl_by_sector: new_npl.firm_by_sector,
+            consumption_npl: new_npl.consumption,
+            mortgage_npl: new_npl.mortgage,
             ..aggregates
         };
+        // Rotate the NPL history: `npl` becomes ν(t) (read next quarter as
+        // ν(t-1) by the credit market), `npl_previous` keeps ν(t-1).
+        state.npl_previous = state.npl;
+        state.npl = new_npl;
         // A.15, in nominal terms on all three legs.
         //
         // Both legs must be nominal for the identity to close even in

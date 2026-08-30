@@ -444,6 +444,41 @@ fn wage_circuit_balances_each_quarter() {
     }
 }
 
+/// A.12-A.14 NPL ratios are computed from this quarter's failures and reach the
+/// A.24 rate ARDL. `wiese_exact` bankrupts firms from the first quarter.
+#[test]
+fn npl_ratios_track_bankruptcies_and_move_lending_rates() {
+    let config = MacroeconomyConfig {
+        scenario: Some("wiese_exact".to_owned()),
+        config_path: Some(PathBuf::from("examples/macroeconomy/config.yaml")),
+        firms_per_sector: 33,
+        ticks: 8,
+        ..MacroeconomyConfig::default()
+    };
+    let mut example = build_macroeconomy_model(config, FixtureDataProvider).unwrap();
+    let mut saw_npl = false;
+    let mut rate_moved = false;
+    for _ in 0..8 {
+        example.model.tick().unwrap();
+        let s = macro_state(&example.model).unwrap();
+        if s.npl.consumption > 0.0
+            || s.npl.mortgage > 0.0
+            || s.npl.firm_by_sector.iter().any(|v| *v > 0.0)
+        {
+            saw_npl = true;
+        }
+        // A.3.2 opens short_firm_rate at 0.02; the ARDL should have moved it.
+        if (s.audit.mean_short_firm_rate - 0.02).abs() > 1e-9 {
+            rate_moved = true;
+        }
+    }
+    assert!(saw_npl, "A.12-A.14 recorded no NPL despite forced bankruptcies");
+    assert!(
+        rate_moved,
+        "A.24 lending rate never moved off its initial value"
+    );
+}
+
 #[test]
 fn named_equation_helpers_match_paper_arithmetic() {
     assert!((firm_target_demand_a60(0.1, 0.5, 0.2, 100.0) - 121.0).abs() < 1e-9);

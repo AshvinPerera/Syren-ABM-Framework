@@ -478,6 +478,35 @@ impl Default for CountryParameters {
     }
 }
 
+/// A.12-A.14 economy-wide non-performing-loan ratios: the loans of agents that
+/// became insolvent *this quarter*, over the opening economy-wide loan stock for
+/// that class. Feeds A.24 (rate ARDL, needs `Δν`) and A.33-A.35 (credit
+/// allocation, needs `ν(t-1)`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NplRatios {
+    pub firm_by_sector: [f64; SECTORS],
+    pub consumption: f64,
+    pub mortgage: f64,
+}
+
+impl Default for NplRatios {
+    fn default() -> Self {
+        Self {
+            firm_by_sector: [0.0; SECTORS],
+            consumption: 0.0,
+            mortgage: 0.0,
+        }
+    }
+}
+
+impl NplRatios {
+    /// Cross-sector mean firm NPL ratio, the scalar the aggregate rate ARDL uses
+    /// until C4 splits the firm rates by sector.
+    pub fn firm_mean(&self) -> f64 {
+        self.firm_by_sector.iter().sum::<f64>() / SECTORS as f64
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MacroAggregates {
     pub production: f64,
@@ -730,6 +759,10 @@ pub struct MarketAudit {
     pub policy_rate: f64,
     pub taylor_cpi_inflation: f64,
     pub taylor_growth: f64,
+    /// A.24 transmission: mean bank lending rates after the ARDL step, so the
+    /// NPL and policy-rate pass-through is visible without the bank rows.
+    pub mean_short_firm_rate: f64,
+    pub mean_mortgage_rate: f64,
     /// Why a credit application failed: the A.27 screen (demand side), the
     /// A.25/A.26 caps, or A.32's envelope (supply side). Without this split a
     /// zero grant is unattributable.
@@ -834,6 +867,8 @@ impl Default for MarketAudit {
             policy_rate: 0.0,
             taylor_cpi_inflation: 0.0,
             taylor_growth: 0.0,
+            mean_short_firm_rate: 0.0,
+            mean_mortgage_rate: 0.0,
             credit_blocked_by_roa: 0,
             credit_blocked_by_cap: 0,
             credit_blocked_by_supply: 0,
@@ -862,6 +897,11 @@ pub struct MacroEnvironment {
     pub loan_book: LoanBook,
     pub accounting: AccountingReport,
     pub audit: MarketAudit,
+    /// A.12-A.14 NPL ratios for the quarter just closed, and the quarter before.
+    /// `realised_accounting` rotates them; the credit market reads `npl` as
+    /// `ν(t-1)` and the rate ARDL reads `npl - npl_previous` as `Δν`.
+    pub npl: NplRatios,
+    pub npl_previous: NplRatios,
 }
 
 impl MacroEnvironment {
@@ -880,6 +920,8 @@ impl MacroEnvironment {
             loan_book: LoanBook::default(),
             accounting: AccountingReport::default(),
             audit: MarketAudit::default(),
+            npl: NplRatios::default(),
+            npl_previous: NplRatios::default(),
         }
     }
 
