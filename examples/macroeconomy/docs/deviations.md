@@ -38,9 +38,25 @@ Wiese A.80 omits Poledna's dividend term
 deposits and never return to households as income.
 
 Set to Poledna Table 1's Austrian value, **0.7953**. Both legs are present:
-firms pay out (A.33) and households receive it as investor income (A.53).
+firms pay out (A.91 corporate-tax pass) and households receive it as investor
+income.
+
+**Allocation across households.** The paper does not say how the dividend pool
+is split among households. Following Poledna C.2's use of income as the proxy
+for an ownership stake, `realised_accounting` allocates it in proportion to
+`[Y_h(t)]^+ / Σ_h [Y_h(t)]^+` (equal split if total income is ~0).
 
 Revert with `theta_dividend: 0.0`.
+
+## 8. A.119/A.120 deposit / other-financial-asset split — replication blocker
+
+A household's positive saving is "shared among deposits and other financial
+assets in fixed fractions depending on current household income, wealth and
+debt" (A.119) — but **the paper never gives the fractions**. This is a
+replication blocker, not a calibrated value. The implementation uses a single
+`deposit_share_of_saving = 0.6` (config-overridable), and it must not be tuned
+to change the trajectory. A negative surplus draws down other financial assets
+first, then deposits (A.120).
 
 ## 3. A.30 income base — annualised
 

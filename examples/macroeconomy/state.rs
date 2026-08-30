@@ -256,6 +256,14 @@ pub struct CountryParameters {
     /// the income-weighted mean `φ^SR_h(0)` reproduces the SAM consumption
     /// column. Synthetic-data substitution -- see docs/deviations.md.
     pub saving_rate_beta: [f64; 4],
+    /// A.119/A.120: the fraction of a household's positive saving that goes to
+    /// deposits rather than other financial assets. The paper says the surplus
+    /// is "shared ... in fixed fractions depending on current household income,
+    /// wealth and debt" but **never gives the fractions** -- a replication
+    /// blocker, not a calibrated value. Held here so the gap is visible and
+    /// configurable; it must not be tuned to change the trajectory. See
+    /// docs/deviations.md.
+    pub deposit_share_of_saving: f64,
     pub firm_input_adjustment: f64,
     pub firm_capital_adjustment: f64,
     pub firm_credit_shortfall_intermediate_sensitivity: f64,
@@ -408,6 +416,7 @@ impl Default for CountryParameters {
             // Priors: richer households save a little more; a large wealth
             // buffer or heavy debt service lowers the rate.
             saving_rate_beta: [0.0, 0.02, -0.01, -0.03],
+            deposit_share_of_saving: 0.6,
             // A.5.1: "we assume phi^M = phi^K = 1" (Eq. A.78, A.79). phi^M = 1
             // is restored; the A.66 predicted-demand term (errata) then keeps
             // phi^WE ~ 1 in steady state rather than pinned at 1/omega^M, and

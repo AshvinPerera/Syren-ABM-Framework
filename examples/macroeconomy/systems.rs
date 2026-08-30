@@ -29,16 +29,6 @@ use super::state::{
 /// applied to a quarterly income series.
 const QUARTERS_PER_YEAR: f64 = 4.0;
 
-/// Fraction of a household's saving that goes to deposits rather than other
-/// financial assets (A.119/A.120).
-///
-/// The paper says the surplus is "shared among deposits and other financial
-/// assets in fixed fractions depending on current household income, wealth and
-/// debt" but never gives those fractions. This is a replication blocker, not a
-/// calibrated value: it is stated here so the gap is visible, and it must not
-/// be tuned to change the trajectory.
-const DEPOSIT_SHARE_OF_SAVING: f64 = 0.6;
-
 /// A loan the lending bank loses when its borrower fails (A.41).
 #[derive(Clone, Copy, Debug)]
 struct BadDebt {
@@ -414,12 +404,15 @@ fn target_setting_system(
                 &stocks.capital_stock,
                 &params.net_fixed_assets_matrix[sector],
             );
-            // A.128 fixes individual labour inputs at H_i = 1, and A.8.1 sets
-            // h^U = h^E = 0, so they never move: sum_i H_i is simply the
-            // headcount. Productivity lives in the work-effort factor, whose
-            // baseline h_f(0) is the sector's labour productivity h_s = output
-            // per employee (Table A.11, A.5.1).
-            let labour_supply = firm.employees as f64;
+            // A.65/A.66: `Σ_{i∈I_f} H_i`, maintained by the labour market.
+            // A.128 fixes `H_i = 1` and A.8.1 sets `h^U = h^E = 0` at the
+            // Austrian calibration, so this equals the headcount there; the
+            // paths diverge the moment either moves.
+            let labour_supply = if firm.labour_input_sum > 0.0 {
+                firm.labour_input_sum
+            } else {
+                firm.employees as f64
+            };
             // A.66-A.67, evaluated *before* `labour_constraint` reads it, so
             // production is constrained by this quarter's work effort rather
             // than last quarter's.
@@ -652,6 +645,8 @@ fn labour_market_system(
                 }
                 firm.labour -= contribution;
                 firm.employees = firm.employees.saturating_sub(1);
+                firm.labour_input_sum =
+                    (firm.labour_input_sum - individuals[idx].labour_input).max(0.0);
                 individuals[idx].labour_status = LABOUR_UNEMPLOYED;
                 individuals[idx].employer_firm_id = NOT_LINKED;
                 individuals[idx].wage = 0.0;
@@ -719,6 +714,7 @@ fn labour_market_system(
                     individuals[worker_idx].industry = firm.sector;
                     individuals[worker_idx].wage = offer;
                     firm.labour += firm.work_effort * individuals[worker_idx].labour_input;
+                    firm.labour_input_sum += individuals[worker_idx].labour_input;
                     firm.employees += 1;
                     hired += 1;
                 } else {
@@ -742,7 +738,11 @@ fn labour_market_system(
                 &stocks.capital_stock,
                 &state.params.net_fixed_assets_matrix[sector],
             );
-            let labour_supply = firm.employees as f64;
+            let labour_supply = if firm.labour_input_sum > 0.0 {
+                firm.labour_input_sum
+            } else {
+                firm.employees as f64
+            };
             firm.work_effort = work_effort_a66_a67(
                 state.params.work_effort_max,
                 firm.initial_work_effort,
@@ -3282,8 +3282,8 @@ fn realised_accounting_system(
             // A.119/A.120: a positive surplus is shared between deposits and
             // other financial assets "in fixed fractions"; a negative one draws
             // down other financial assets first, then deposits. The paper does
-            // not give the fractions -- `DEPOSIT_SHARE_OF_SAVING` records that
-            // silence rather than hiding it.
+            // not give the fractions -- `params.deposit_share_of_saving`
+            // records that silence rather than hiding it (docs/deviations.md).
             let capital_formation = capital_by_household.get(slot).copied().unwrap_or(0.0);
             // A.123 pays the policy rate on a positive balance and charges the
             // bank's household overdraft rate on a negative one.
@@ -3301,8 +3301,9 @@ fn realised_accounting_system(
                 - account.capital_tax_rate * capital_formation
                 + deposit_interest;
             if surplus >= 0.0 {
-                household.deposits += DEPOSIT_SHARE_OF_SAVING * surplus;
-                household.other_financial_assets += (1.0 - DEPOSIT_SHARE_OF_SAVING) * surplus;
+                let deposit_share = state.params.deposit_share_of_saving;
+                household.deposits += deposit_share * surplus;
+                household.other_financial_assets += (1.0 - deposit_share) * surplus;
             } else {
                 let shortfall = -surplus;
                 let from_other = shortfall.min(positive_part(household.other_financial_assets));

@@ -209,6 +209,9 @@ fn apply_setting(
             environment.params.firm_credit_shortfall_capital_sensitivity = parse_f64(value, line)?
         }
         "theta_dividend" => environment.params.theta_dividend = parse_f64(value, line)?,
+        "deposit_share_of_saving" => {
+            environment.params.deposit_share_of_saving = parse_f64(value, line)?
+        }
         "work_effort_max" => environment.params.work_effort_max = parse_f64(value, line)?,
         "wage_tightness_sensitivity" => {
             environment.params.wage_tightness_sensitivity = parse_f64(value, line)?
