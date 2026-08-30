@@ -2,6 +2,11 @@
 
 Measured facts about the current build.
 
+> **Some measured tables below (scale ladder, government balance, steady-state
+> trajectory) were taken before the Wiese conformance pass and are being
+> refreshed against the corrected model; treat the specific numbers as
+> indicative until then. The structural points hold.**
+
 ## Determinism
 
 Runs are reproducible at any thread count. Verified over 40 quarters at 595
@@ -43,12 +48,13 @@ Three ticks, one process, all cores:
 
 Fitted exponent **0.84** — linear within measurement noise.
 
-Composition at `--firms-per-sector 33` is 12,712 agents: 595 firms, 9,571
-individuals, 2,393 households, 149 government entities, 2 banks, a central bank
-and the rest of the world. Two million total agents is 157× that, i.e.
-`--firms-per-sector 5192`, giving ~93,600 firms and ~1.5M individuals.
-Extrapolating the ladder puts that at roughly **half a minute for three ticks
-and six minutes for forty quarters**, single process.
+Composition at `--firms-per-sector 33` is ~14,700 agents: 595 firms, 9,571
+individuals, ~4,350 households (mean size ~2.2), ~4,350 properties, 149
+government entities, 2 banks, a central bank and the rest of the world. Two
+million total agents is ~136× that, i.e. roughly `--firms-per-sector 4500`,
+giving ~81,000 firms and ~1.3M individuals. Extrapolating the ladder puts that
+at roughly **half a minute for three ticks and six minutes for forty
+quarters**, single process.
 
 That extrapolation is 10× beyond the largest point measured and has not been
 run. Memory is uninstrumented.
@@ -90,8 +96,11 @@ This is a property of the published calibration, not a defect, but it means the
 model has **no relative price movement at all**. State it whenever reporting
 results.
 
-It is also the likely reason a persistent excess-demand gap never clears: the
-two price channels that would close it are switched off. Not confirmed.
+An earlier build carried a persistent economy-wide excess-demand gap (~5,000
+units). It is gone: with `φ^M = 1` restored (A.5.1) and the `max_spend` clamp
+removed from goods demand (C8), the unmet-demand hole is 0.00 at tick 1 and
+stays below 0.1% of production for the whole run. What remains switched off is
+relative-price *adjustment*, not market clearing.
 
 ### House prices barely move
 
@@ -110,8 +119,8 @@ The loop is closed: ask = (1 + π̄^HPI) × value → sale = ask → value = sal
 zero, and A.113 can only push down.
 
 Carro's random markup and double-auction bid-up would break the loop, but they
-are **not in Wiese** — adding them would be a fourth deviation, and unlike the
-other three it would not be restoring a dropped term. Left as specified.
+are **not in Wiese** — adding them would be a new deviation, and unlike the
+declared ones it would not be restoring a dropped term. Left as specified.
 
 ### Credit market switches itself off
 
@@ -161,6 +170,14 @@ The example does not exercise everything the framework offers:
   `config.yaml`, but no equation reads it.
 - Household consumption weights are not differentiated by income quintile
   (Wiese A.7.5.1).
+- The A.105 saving-rate and A.106 investment-rate linear models are synthetic
+  priors with the intercept solved to the SAM, not estimated on HFCS microdata
+  ([deviations.md](deviations.md)).
+- The A.119/A.120 split of household saving between deposits and other financial
+  assets is a single config scalar — the paper never states the fractions.
+- Household cross-sectional heterogeneity is generated parametrically
+  ([synthetic-data.md](synthetic-data.md)); the marginal shapes are HFCS/ESA-like
+  but the joint income–wealth–debt–tenure distribution is not an empirical copula.
 - 18 sectors rather than 64 NACE-2 industries.
 
 ## What the model does do

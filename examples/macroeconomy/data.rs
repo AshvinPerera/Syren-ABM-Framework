@@ -120,7 +120,6 @@ const RESERVE_HEADROOM: f64 = 0.10;
 pub struct PopulationScale {
     pub firms_per_sector: u32,
     pub employees_per_firm: u32,
-    pub individuals_per_household: u32,
     pub unemployment_rate: f64,
     /// Share of the total population that is economically inactive.
     ///
@@ -140,7 +139,6 @@ impl PopulationScale {
         Self {
             firms_per_sector: 1,
             employees_per_firm: 8,
-            individuals_per_household: 4,
             unemployment_rate: 0.07,
             // Poledna Table 5 (Austria): H^act = 4,729,215 economically active
             // against H^inact = 4,130,385 inactive, i.e. 46.6% of the
