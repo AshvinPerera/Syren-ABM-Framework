@@ -975,6 +975,107 @@ fn a70_wage_markup_is_inert_by_default_and_wired() {
     );
 }
 
+/// SD: the synthetic population carries real cross-sectional dispersion, every
+/// aggregate the SAM / A.23 depend on is mean-preserved, and the state is
+/// stock-flow consistent at several seeds.
+#[test]
+fn synthetic_population_is_dispersed_but_mean_preserving() {
+    // The balance-sheet draws are rescaled to hold their aggregates, so the
+    // deposit/income ratio is a property of the calibration rather than of the
+    // draws. It is not bit-identical across seeds -- the household count comes
+    // from discrete size draws and the rental mix varies -- but a broken rescale
+    // would move it by tens of percent, so a tight band is the right check.
+    let mut deposit_ratio_by_seed: Vec<f64> = Vec::new();
+    for seed in [1u64, 7, 42, 99, 2024] {
+        let config = MacroeconomyConfig {
+            seed,
+            firms_per_sector: 20,
+            ..MacroeconomyConfig::default()
+        };
+        let data = FixtureDataProvider.load(&config).unwrap();
+
+        // SAM identity holds exactly.
+        assert!(
+            data.sam.max_identity_gap() < 1e-9,
+            "seed {seed}: SAM identity gap {}",
+            data.sam.max_identity_gap()
+        );
+        // A.23: bank reserves non-negative at t=0.
+        for bank in &data.banks {
+            assert!(
+                bank.reserves >= -1e-6,
+                "seed {seed}: bank {} opens with reserves {}",
+                bank.id,
+                bank.reserves
+            );
+        }
+
+        // Household size heterogeneity: not every household is 4 members.
+        let mut sizes = std::collections::HashMap::new();
+        for ind in &data.individuals {
+            *sizes.entry(ind.household_id).or_insert(0u32) += 1;
+        }
+        let distinct_sizes: std::collections::HashSet<u32> = sizes.values().copied().collect();
+        assert!(
+            distinct_sizes.len() >= 3,
+            "seed {seed}: household sizes not heterogeneous: {distinct_sizes:?}"
+        );
+
+        // Wage dispersion within the employed population.
+        let wages: Vec<f64> = data
+            .individuals
+            .iter()
+            .filter(|i| i.labour_status == 2)
+            .map(|i| i.wage)
+            .collect();
+        let wmin = wages.iter().copied().fold(f64::INFINITY, f64::min);
+        let wmax = wages.iter().copied().fold(0.0, f64::max);
+        assert!(wmax > wmin * 1.2, "seed {seed}: wages not dispersed");
+
+        // Every firm's wage bill is preserved exactly by the within-firm
+        // rescale.
+        let mut firm_wage_from_individuals = vec![0.0f64; data.firms.len()];
+        for ind in &data.individuals {
+            if ind.labour_status == 2 {
+                firm_wage_from_individuals[ind.employer_firm_id as usize] += ind.wage;
+            }
+        }
+        for firm in &data.firms {
+            let from_i = firm_wage_from_individuals[firm.id as usize];
+            assert!(
+                (from_i - firm.wage_bill).abs() <= 1e-6 * firm.wage_bill.max(1.0),
+                "seed {seed}: firm {} wage bill {} vs Sum w_i {from_i}",
+                firm.id,
+                firm.wage_bill
+            );
+        }
+
+        // Balance-sheet aggregates are mean-preserved: the deposit/income ratio
+        // is a property of the calibration, not the draws.
+        let income_total: f64 = data.households.iter().map(|h| h.income).sum();
+        let deposit_total: f64 = data.households.iter().map(|h| h.deposits).sum();
+        deposit_ratio_by_seed.push(deposit_total / income_total);
+        // ... but individual deposit ratios vary.
+        let ratios: Vec<f64> = data
+            .households
+            .iter()
+            .filter(|h| h.income > 1.0)
+            .map(|h| h.deposits / h.income)
+            .collect();
+        let rmin = ratios.iter().copied().fold(f64::INFINITY, f64::min);
+        let rmax = ratios.iter().copied().fold(0.0, f64::max);
+        assert!(rmax > rmin * 1.3, "seed {seed}: deposit ratios not dispersed");
+    }
+
+    let ratio0 = deposit_ratio_by_seed[0];
+    for (seed, ratio) in [1u64, 7, 42, 99, 2024].iter().zip(&deposit_ratio_by_seed) {
+        assert!(
+            (ratio - ratio0).abs() < 2e-2 * ratio0.max(1.0),
+            "seed {seed}: aggregate deposit ratio {ratio} drifts from seed 1's {ratio0}"
+        );
+    }
+}
+
 #[test]
 fn named_equation_helpers_match_paper_arithmetic() {
     assert!((firm_target_demand_a60(0.1, 0.5, 0.2, 100.0) - 121.0).abs() < 1e-9);

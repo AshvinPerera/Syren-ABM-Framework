@@ -30,7 +30,7 @@ pub use components::*;
 pub use config::{apply_config_file, apply_config_str, ConfigError};
 pub use data::{
     thesis_initialisation_recipe, DataError, DataProvider, FixtureDataProvider, InitialData,
-    InitialisationRecipeStep, RealDataProvider,
+    InitialisationRecipeStep, RealDataProvider, SyntheticSam,
 };
 pub use equations::*;
 pub use forecasting::{

@@ -191,6 +191,47 @@ impl GenRng {
         let u = self.unit().clamp(1e-6, 1.0 - 1e-6);
         (1.0 / (1.0 - u)).min(max_ratio)
     }
+
+    /// Box-Muller standard-normal transform, scaled and shifted.
+    fn normal(&mut self, mean: f64, sigma: f64) -> f64 {
+        if sigma == 0.0 {
+            return mean;
+        }
+        let u1 = self.unit().clamp(f64::MIN_POSITIVE, 1.0);
+        let u2 = self.unit();
+        let z = (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos();
+        mean + sigma * z
+    }
+
+    /// Lognormal draw with a given multiplicative *median* and log-scale sigma,
+    /// clamped to a sane band. Used for per-agent dispersion multipliers that
+    /// are then rescaled to hold an aggregate.
+    fn lognormal_multiplier(&mut self, sigma_log: f64) -> f64 {
+        self.normal(0.0, sigma_log).exp().clamp(0.05, 20.0)
+    }
+
+    /// Draw an index in `0..weights.len()` proportional to `weights`.
+    fn categorical(&mut self, weights: &[f64]) -> usize {
+        let total: f64 = weights.iter().sum();
+        if total <= 0.0 {
+            return 0;
+        }
+        let mut draw = self.unit() * total;
+        for (i, w) in weights.iter().enumerate() {
+            draw -= w.max(0.0);
+            if draw <= 0.0 {
+                return i;
+            }
+        }
+        weights.len() - 1
+    }
+
+    fn shuffle<T>(&mut self, values: &mut [T]) {
+        for i in (1..values.len()).rev() {
+            let j = (self.next_u64() % (i as u64 + 1)) as usize;
+            values.swap(i, j);
+        }
+    }
 }
 
 pub trait DataProvider {
@@ -249,6 +290,9 @@ pub fn thesis_initialisation_recipe() -> Vec<InitialisationRecipeStep> {
 #[derive(Clone, Debug)]
 pub struct InitialData {
     pub environment: MacroEnvironment,
+    /// The solved social accounting matrix the initial state was built from.
+    /// `sam.max_identity_gap()` must be ~0.
+    pub sam: SyntheticSam,
     pub firms: Vec<Firm>,
     pub individual_wage_histories: Vec<IndividualWageHistory>,
     pub household_demands: Vec<HouseholdDemand>,
@@ -720,7 +764,6 @@ pub fn synthetic_population(
     let inactive_total =
         (active_total as f64 * inactive_rate / (1.0 - inactive_rate)).round() as u32;
     let population = active_total + inactive_total;
-    let household_count = (population / scale.individuals_per_household.max(1)).max(1);
 
     let total_wage_bill: f64 = firms
         .iter()
@@ -734,95 +777,223 @@ pub fn synthetic_population(
         * (1.0 - account_template.social_insurance_worker_rate)
         * average_wage;
 
-    let mut individuals = Vec::with_capacity(population as usize);
-    let mut next_id = 0u32;
+    let net_of_tax = 1.0
+        - account_template.social_insurance_worker_rate
+        - account_template.income_tax_rate * (1.0 - account_template.social_insurance_worker_rate);
+
+    // ===== SD.1 Household sizes ========================================
+    //
+    // Discrete 1-5-member distribution with HFCS-like Austrian shares (1p ~37%,
+    // 2p ~30%, 3p ~15%, 4p ~12%, 5p+ ~6%). Draw households until the members
+    // cover the population exactly; the last household absorbs the remainder.
+    const SIZE_SHARES: [f64; 5] = [0.37, 0.30, 0.15, 0.12, 0.06];
+    let mut household_size: Vec<u32> = Vec::new();
+    let mut assigned = 0u32;
+    while assigned < population {
+        let mut size = rng.categorical(&SIZE_SHARES) as u32 + 1;
+        if assigned + size > population {
+            size = population - assigned;
+        }
+        household_size.push(size);
+        assigned += size;
+    }
+    let household_count = household_size.len().max(1) as u32;
+
+    // ===== SD.2 Labour status by household =============================
+    //
+    // A shuffled pool of exactly `employed_total` E, `unemployed_total` U and
+    // `inactive_total` N slots is walked household by household, so the
+    // aggregate rates are hit exactly while household composition (single
+    // earner, dual earner, pensioner-only, ...) varies.
+    let mut status_pool: Vec<u8> = Vec::with_capacity(population as usize);
+    status_pool.extend(std::iter::repeat(LABOUR_EMPLOYED).take(employed_total as usize));
+    status_pool.extend(std::iter::repeat(LABOUR_UNEMPLOYED).take(unemployed_total as usize));
+    status_pool.extend(std::iter::repeat(LABOUR_INACTIVE).take(inactive_total as usize));
+    rng.shuffle(&mut status_pool);
+    // A shuffled pool of firm ids (each firm repeated `firm.employees` times)
+    // assigns every employed slot to a firm, hitting each firm's headcount.
+    let mut firm_pool: Vec<u32> = Vec::with_capacity(employed_total as usize);
     for firm in &firms {
-        for _ in 0..firm.employees {
+        firm_pool.extend(std::iter::repeat(firm.id).take(firm.employees as usize));
+    }
+    rng.shuffle(&mut firm_pool);
+    let firm_sector_of = |id: u32| -> u8 { firms[id as usize].sector };
+    let firm_wage_of = |id: u32| -> f64 { firms[id as usize].wage };
+
+    let mut individuals = Vec::with_capacity(population as usize);
+    let mut household_members = vec![0u32; household_count as usize];
+    let mut household_employed = vec![0u32; household_count as usize];
+    let mut household_inactive = vec![0u32; household_count as usize];
+    let mut next_id = 0u32;
+    let mut firm_cursor = 0usize;
+    for (hid, &size) in household_size.iter().enumerate() {
+        for _ in 0..size {
+            let status = status_pool[next_id as usize];
+            household_members[hid] += 1;
+            let (employer, sector, raw_wage) = match status {
+                LABOUR_EMPLOYED => {
+                    household_employed[hid] += 1;
+                    let firm_id = firm_pool[firm_cursor];
+                    firm_cursor += 1;
+                    // SD.3: lognormal earnings dispersion around the firm's
+                    // per-worker wage; rescaled within each firm below so the
+                    // A.50 total is preserved exactly.
+                    let mult = rng.lognormal_multiplier(0.4);
+                    (firm_id, firm_sector_of(firm_id), firm_wage_of(firm_id) * mult)
+                }
+                LABOUR_INACTIVE => {
+                    household_inactive[hid] += 1;
+                    (NOT_LINKED, 0u8, 0.0)
+                }
+                _ => (NOT_LINKED, 0u8, 0.0),
+            };
+            let bench = if status == LABOUR_INACTIVE { 0.0 } else { benefit };
             individuals.push(individual(
-                next_id,
-                next_id % household_count,
-                firm.id,
-                firm.sector,
-                LABOUR_EMPLOYED,
-                firm.wage,
-                benefit,
+                next_id, hid as u32, employer, sector, status, raw_wage, bench,
             ));
             next_id += 1;
         }
     }
-    for _ in 0..unemployed_total {
-        individuals.push(individual(
-            next_id,
-            next_id % household_count,
-            NOT_LINKED,
-            0,
-            LABOUR_UNEMPLOYED,
-            0.0,
-            benefit,
-        ));
-        next_id += 1;
+
+    // SD.3: rescale each firm's employees so `Sum_{i in I_f} w_i = w_f(0)`.
+    let mut firm_raw_wage_sum = vec![0.0f64; firms.len()];
+    for ind in &individuals {
+        if ind.labour_status == LABOUR_EMPLOYED {
+            firm_raw_wage_sum[ind.employer_firm_id as usize] += ind.wage;
+        }
     }
-    // A.8's not-economically-active individuals. They never enter the labour
-    // market (the A.128 search filters on `LABOUR_UNEMPLOYED`) and their
-    // individual income is zero by A.104; the household's `sb^O` supports them.
-    for _ in 0..inactive_total {
-        individuals.push(individual(
-            next_id,
-            next_id % household_count,
-            NOT_LINKED,
-            0,
-            LABOUR_INACTIVE,
-            0.0,
-            0.0,
-        ));
-        next_id += 1;
+    for ind in &mut individuals {
+        if ind.labour_status == LABOUR_EMPLOYED {
+            let f = ind.employer_firm_id as usize;
+            let target = firms[f].wage_bill;
+            if firm_raw_wage_sum[f] > 1e-9 {
+                ind.wage *= target / firm_raw_wage_sum[f];
+            }
+            ind.reservation_wage = ind.wage.max(benefit);
+            ind.predicted_income = ind.wage;
+            ind.income = ind.wage;
+        }
     }
 
-    // Net labour income per household, before benefits, rent and financial
-    // income (A.132/A.133 at P^CPI = 1).
-    let net_of_tax = 1.0
-        - account_template.social_insurance_worker_rate
-        - account_template.income_tax_rate * (1.0 - account_template.social_insurance_worker_rate);
+    // Net labour income per household (A.132/A.133 at P^CPI = 1).
     let mut household_labour_income = vec![0.0; household_count as usize];
     for ind in &individuals {
         let slot = &mut household_labour_income[ind.household_id as usize];
-        *slot += if ind.labour_status == LABOUR_EMPLOYED {
-            ind.wage * net_of_tax
-        } else {
-            benefit
+        *slot += match ind.labour_status {
+            LABOUR_EMPLOYED => ind.wage * net_of_tax,
+            LABOUR_UNEMPLOYED => benefit,
+            _ => 0.0,
         };
     }
 
-    let owner_count = ((household_count as f64 * OWNER_OCCUPIER_SHARE).round() as u32).max(1);
-    // `sb^O`, A.99's other social benefits. Wiese A.7.1 matches these to OECD
-    // Social Expenditure Aggregates; the previous `0.15 * average_wage` had no
-    // source and left the government running a surplus of ~15% of GDP forever,
-    // because it is what supports the whole inactive population.
+    // ===== SD.7 Other social benefits by composition ===================
     //
-    // Anchored on the wage bill, which the SAM already fixes: for Austria,
-    // social benefits other than social transfers in kind (ESA D.62) are ~21%
-    // of GDP against compensation of employees at ~47%, and unemployment
-    // benefits (A.99's separate `|I^U| w^U` term) account for ~1.5 points of
-    // that. So `sb^O` is (21 - 1.5)/47 = 0.415 of the wage bill.
+    // Total `sb^O` is (21 - 1.5)/47 = 0.415 of the wage bill (ESA D.62 for
+    // Austria, less the |I^U| w^U term). Distributed across households by a base
+    // plus an inactive-member weight, then rescaled to the total.
     const SOCIAL_BENEFITS_TO_WAGE_BILL: f64 = 0.415;
-    let other_benefits_per_household =
-        SOCIAL_BENEFITS_TO_WAGE_BILL * total_wage_bill / household_count as f64;
+    let social_benefits_total = SOCIAL_BENEFITS_TO_WAGE_BILL * total_wage_bill;
+    let mut sb_raw = vec![0.0f64; household_count as usize];
+    for h in 0..household_count as usize {
+        sb_raw[h] = 1.0 + 2.0 * household_inactive[h] as f64 + 0.3 * household_members[h] as f64;
+    }
+    let sb_raw_total: f64 = sb_raw.iter().sum();
+    let household_sb_other: Vec<f64> = sb_raw
+        .iter()
+        .map(|r| {
+            if sb_raw_total > 1e-9 {
+                social_benefits_total * r / sb_raw_total
+            } else {
+                0.0
+            }
+        })
+        .collect();
 
-    // Property values anchored to income, rents to a gross yield.
+    // ===== SD.6 Property values (lognormal around HOUSE_PRICE_TO_INCOME) ==
+    //
+    // Per-household house-price-to-income multiple, rescaled so the aggregate
+    // property value equals the homogeneous `4.5 x annual income` total.
+    let household_gross: Vec<f64> = (0..household_count as usize)
+        .map(|h| household_labour_income[h] + household_sb_other[h])
+        .collect();
+    let hpi_target_total: f64 = household_gross
+        .iter()
+        .map(|g| HOUSE_PRICE_TO_INCOME * (4.0 * g).max(1.0))
+        .sum();
+    let hpi_raw: Vec<f64> = (0..household_count as usize)
+        .map(|h| {
+            HOUSE_PRICE_TO_INCOME * rng.lognormal_multiplier(0.5) * (4.0 * household_gross[h]).max(1.0)
+        })
+        .collect();
+    let hpi_raw_total: f64 = hpi_raw.iter().sum();
+    let property_value: Vec<f64> = hpi_raw
+        .iter()
+        .map(|v| {
+            if hpi_raw_total > 1e-9 {
+                v * hpi_target_total / hpi_raw_total
+            } else {
+                *v
+            }
+        })
+        .collect();
+
+    // ===== SD.5 Tenure by wealth / income =============================
+    //
+    // Ownership probability rises with a household's income+wealth score;
+    // exactly `OWNER_OCCUPIER_SHARE` of households own, chosen by ranking, so
+    // the aggregate is held while tenure correlates with means.
+    let owner_count = ((household_count as f64 * OWNER_OCCUPIER_SHARE).round() as u32)
+        .clamp(1, household_count);
+    let mut tenure_rank: Vec<(f64, usize)> = (0..household_count as usize)
+        .map(|h| {
+            let score = (household_gross[h] + 0.05 * property_value[h]).max(1.0).ln()
+                + rng.normal(0.0, 0.3);
+            (score, h)
+        })
+        .collect();
+    tenure_rank.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut is_owner = vec![false; household_count as usize];
+    for &(_, h) in tenure_rank.iter().take(owner_count as usize) {
+        is_owner[h] = true;
+    }
+
+    // ===== SD.4 Balance-sheet ratios (lognormal, rescaled) =============
+    let deposit_qtr_raw: Vec<f64> = (0..household_count as usize)
+        .map(|_| HOUSEHOLD_DEPOSIT_QUARTERS * rng.lognormal_multiplier(0.5))
+        .collect();
+    let ofa_ratio_raw: Vec<f64> = (0..household_count as usize)
+        .map(|_| OTHER_FINANCIAL_TO_DEPOSITS * rng.lognormal_multiplier(0.5))
+        .collect();
+    let mortgage_ltv_raw: Vec<f64> = (0..household_count as usize)
+        .map(|_| MORTGAGE_TO_VALUE * rng.lognormal_multiplier(0.4))
+        .collect();
+    let consumption_dti_raw: Vec<f64> = (0..household_count as usize)
+        .map(|_| CONSUMPTION_DEBT_TO_INCOME * rng.lognormal_multiplier(0.5))
+        .collect();
+
+    // ===== Properties =================================================
+    //
+    // One property per household. Owner-occupied for owners; a slice of the
+    // rest is rented from an owner, and two are left on the market so the
+    // preclear listing logic has stock at t=0.
+    let owner_ids: Vec<u32> = (0..household_count)
+        .filter(|&h| is_owner[h as usize])
+        .collect();
     let mut properties = Vec::with_capacity(household_count as usize);
-    let mut household_property_value = vec![0.0; household_count as usize];
+    let mut household_property_value = vec![0.0f64; household_count as usize];
     for id in 0..household_count {
-        let annual_income = 4.0 * household_labour_income[id as usize];
-        let value = HOUSE_PRICE_TO_INCOME * annual_income.max(1.0);
+        let idx = id as usize;
+        let value = property_value[idx];
         let rent = value * GROSS_RENTAL_YIELD / 4.0;
-        let (market_status, owner, occupant) = if id < owner_count {
+        let landlord = owner_ids[idx % owner_ids.len().max(1)];
+        let (market_status, owner, occupant) = if is_owner[idx] {
             (PROPERTY_OWNER_OCCUPIED, id, id)
         } else if id < household_count.saturating_sub(2) {
-            (PROPERTY_RENTAL, id % owner_count, id)
+            (PROPERTY_RENTAL, landlord, id)
         } else if id < household_count.saturating_sub(1) {
-            (PROPERTY_FOR_SALE, id % owner_count, NOT_LINKED)
+            (PROPERTY_FOR_SALE, landlord, NOT_LINKED)
         } else {
-            (PROPERTY_FOR_RENT, id % owner_count, NOT_LINKED)
+            (PROPERTY_FOR_RENT, landlord, NOT_LINKED)
         };
         household_property_value[owner as usize] += value;
         properties.push(Property {
@@ -843,8 +1014,7 @@ pub fn synthetic_population(
         });
     }
 
-    // Rent actually flowing between households: paid by occupants who do not
-    // own, received by the owner.
+    // Rent flowing between households.
     let mut household_rent_income = vec![0.0; household_count as usize];
     for property in &properties {
         if property.market_status == PROPERTY_RENTAL
@@ -855,14 +1025,14 @@ pub fn synthetic_population(
         }
     }
 
+    // ===== Households, with the balance-sheet draws rescaled to hold ====
+    // ===== the same aggregates as the homogeneous population. ==========
     let mut households = Vec::with_capacity(household_count as usize);
     for id in 0..household_count {
         let idx = id as usize;
-        let labour = household_labour_income[idx];
-        let gross = labour + other_benefits_per_household + household_rent_income[idx];
-        let deposits = HOUSEHOLD_DEPOSIT_QUARTERS * gross;
-        let other_financial = OTHER_FINANCIAL_TO_DEPOSITS * deposits;
-        let property_wealth = household_property_value[idx];
+        let gross = household_labour_income[idx]
+            + household_sb_other[idx]
+            + household_rent_income[idx];
         households.push(Household {
             id,
             country: 0,
@@ -871,17 +1041,55 @@ pub fn synthetic_population(
             income: gross,
             previous_income: gross,
             predicted_income: gross,
-            deposits,
-            other_financial_assets: other_financial,
-            property_wealth,
+            deposits: deposit_qtr_raw[idx] * gross,
+            other_financial_assets: deposit_qtr_raw[idx] * gross * ofa_ratio_raw[idx],
+            property_wealth: household_property_value[idx],
             other_real_assets: 0.5 * gross,
-            consumption_debt: CONSUMPTION_DEBT_TO_INCOME * gross,
-            mortgage_debt: MORTGAGE_TO_VALUE * property_wealth,
-            social_benefits_other: other_benefits_per_household,
-            owns_residence: id < owner_count,
+            consumption_debt: consumption_dti_raw[idx] * gross,
+            mortgage_debt: mortgage_ltv_raw[idx] * household_property_value[idx],
+            social_benefits_other: household_sb_other[idx],
+            owns_residence: is_owner[idx],
             ..Household::default()
         });
     }
+    // Rescale each balance-sheet aggregate to the homogeneous total, so the
+    // A.23 reserve solve and the SAM are untouched by the dispersion.
+    let rescale_to = |field: fn(&mut Household) -> &mut f64,
+                      target: f64,
+                      households: &mut [Household]| {
+        let current: f64 = households.iter_mut().map(|h| *field(h)).sum();
+        if current.abs() > 1e-9 {
+            let k = target / current;
+            for h in households.iter_mut() {
+                *field(h) *= k;
+            }
+        }
+    };
+    let deposit_target: f64 = households
+        .iter()
+        .map(|h| HOUSEHOLD_DEPOSIT_QUARTERS * h.income)
+        .sum();
+    let ofa_target = OTHER_FINANCIAL_TO_DEPOSITS * deposit_target;
+    let consumption_target: f64 = households
+        .iter()
+        .map(|h| CONSUMPTION_DEBT_TO_INCOME * h.income)
+        .sum();
+    let mortgage_target: f64 = households
+        .iter()
+        .map(|h| MORTGAGE_TO_VALUE * h.property_wealth)
+        .sum();
+    rescale_to(|h| &mut h.deposits, deposit_target, &mut households);
+    rescale_to(
+        |h| &mut h.other_financial_assets,
+        ofa_target,
+        &mut households,
+    );
+    rescale_to(
+        |h| &mut h.consumption_debt,
+        consumption_target,
+        &mut households,
+    );
+    rescale_to(|h| &mut h.mortgage_debt, mortgage_target, &mut households);
 
     // A.104 income including the financial-asset term, which the propensity
     // solve below has to see.
@@ -987,7 +1195,7 @@ pub fn synthetic_population(
         id: 0,
         country: 0,
         unemployment_benefit: benefit,
-        other_benefits: other_benefits_per_household * household_count as f64,
+        other_benefits: social_benefits_total,
         debt: 0.8 * total_output,
         ..GovernmentAccount::default()
     }];
@@ -1205,6 +1413,7 @@ pub fn synthetic_population(
 
     InitialData {
         environment,
+        sam,
         firms,
         firm_stocks,
         firm_stock_baselines,
@@ -1328,15 +1537,6 @@ fn solve_sam(
     // Firms have already bought `d_{s's} Y_f`; households fund the rest of GFCF.
     let investment_total = (GFCF_SHARE_OF_VALUE_ADDED * value_added - total_capital).max(0.0);
     let export_total = EXPORT_SHARE * total_output;
-    // Imports close the identity exactly.
-    let import_total = (total_intermediate
-        + total_capital
-        + consumption_total
-        + government_total
-        + investment_total
-        + export_total
-        - total_output)
-        .max(0.0);
 
     // Government entities buy one sector each, and A.6.1 puts their number at
     // 25% of firms — so sectors with no entity get no public demand, and the
@@ -1350,12 +1550,27 @@ fn solve_sam(
         }
     }
 
+    // Per sector, imports are whatever closes that sector's own goods-market
+    // identity, because intermediate and capital demand are column sums over the
+    // technology matrices and are *not* proportional to gross output. Gross
+    // exports stay at the calibrated share of output; when a sector's domestic
+    // supply still exceeds every use, the surplus is booked as extra exports
+    // rather than negative imports, so both trade legs stay non-negative and
+    // every sector balances exactly.
     for s in 0..SECTORS {
         consumption[s] = consumption_total * output_weight[s];
         investment[s] = investment_total * output_weight[s];
         government[s] = government_total * government_weight[s];
         exports[s] = export_total * output_weight[s];
-        imports[s] = import_total * output_weight[s];
+        imports[s] = intermediate_demand[s] + capital_demand[s] + consumption[s]
+            + investment[s]
+            + government[s]
+            + exports[s]
+            - sector_output[s];
+        if imports[s] < 0.0 {
+            exports[s] -= imports[s];
+            imports[s] = 0.0;
+        }
     }
 
     SyntheticSam {
