@@ -2125,27 +2125,20 @@ fn credit_market_system(
                     state.forecast.predicted_ppi_inflation,
                     previous_sector_price,
                 );
-                if targets.target_intermediate[s] > 0.0 {
+                // A.85: one input demand per firm/sector -- no distinction
+                // between intermediate and capital in the goods market. The
+                // intermediate need is tracked so the goods market fills it
+                // first and spills the rest into the capital stock.
+                let input_demand = targets.target_intermediate[s] + targets.target_capital[s];
+                if input_demand > 0.0 {
                     buffers.emit(
                         messages.goods_demand,
                         GoodsDemand {
                             buyer_kind: BUYER_FIRM,
                             buyer_id: firm.id,
-                            purpose: GOODS_INTERMEDIATE,
+                            purpose: GOODS_INPUT,
                             sector: s as u8,
-                            quantity: targets.target_intermediate[s],
-                        },
-                    )?;
-                }
-                if targets.target_capital[s] > 0.0 {
-                    buffers.emit(
-                        messages.goods_demand,
-                        GoodsDemand {
-                            buyer_kind: BUYER_FIRM,
-                            buyer_id: firm.id,
-                            purpose: GOODS_CAPITAL,
-                            sector: s as u8,
-                            quantity: targets.target_capital[s],
+                            quantity: input_demand,
                         },
                     )?;
                 }
@@ -2397,6 +2390,8 @@ fn goods_market_system(
     let mut access = AccessSets::default();
     access.write.set(ids.firm);
     access.write.set(ids.firm_realised);
+    // A.85: the firm's intermediate targets, to split a GOODS_INPUT purchase.
+    access.read.set(ids.firm_targets);
     access.write.set(ids.government_entity);
     access.write.set(ids.rest_of_world);
     access
@@ -2426,6 +2421,19 @@ fn goods_market_system(
         let demands = order_demands_firms_first(raw_demands, &mut rng);
         let mut firms = collect_rows_by(ecs, |row: &Firm| row.id)?;
         let mut firm_realised = collect_rows_by(ecs, |row: &FirmRealised| row.id)?;
+        // A.85: per-firm remaining intermediate need, decremented as GOODS_INPUT
+        // purchases are filled (intermediate first, capital gets the spill).
+        let mut intermediate_need_by_firm: Vec<[f64; SECTORS]> = {
+            let firm_targets = collect_rows_by(ecs, |row: &FirmTargets| row.id)?;
+            let capacity = firm_realised.len().max(firm_targets.len());
+            let mut need = vec![[0.0f64; SECTORS]; capacity];
+            for t in &firm_targets {
+                if let Some(slot) = need.get_mut(t.id as usize) {
+                    *slot = t.target_intermediate;
+                }
+            }
+            need
+        };
         let mut governments = collect_rows_by(ecs, |row: &GovernmentEntity| row.id)?;
         let mut rows = collect_rows_by(ecs, |row: &RestOfWorld| row.id)?;
 
@@ -2448,7 +2456,9 @@ fn goods_market_system(
                 .map(|d| d.quantity)
                 .sum()
         };
-        state.audit.demand_firm_intermediate = sum_of(BUYER_FIRM, GOODS_INTERMEDIATE);
+        // A.85: firms emit one combined GOODS_INPUT demand; the goods market
+        // splits it. `demand_firm_intermediate` reports the total, `_capital` 0.
+        state.audit.demand_firm_intermediate = sum_of(BUYER_FIRM, GOODS_INPUT);
         state.audit.demand_firm_capital = sum_of(BUYER_FIRM, GOODS_CAPITAL);
         state.audit.demand_household_consumption = sum_of(BUYER_HOUSEHOLD, GOODS_CONSUMPTION);
         state.audit.demand_household_capital = sum_of(BUYER_HOUSEHOLD, GOODS_CAPITAL);
@@ -2622,6 +2632,13 @@ fn goods_market_system(
                         if demand.buyer_kind == BUYER_FIRM {
                             state.audit.import_sales_to_firms += payment;
                         }
+                        let split = split_firm_input(
+                            demand.purpose,
+                            buyer_firm_idx,
+                            sector,
+                            quantity,
+                            &mut intermediate_need_by_firm,
+                        );
                         apply_buyer_goods(
                             &mut firm_realised,
                             &mut governments,
@@ -2630,20 +2647,18 @@ fn goods_market_system(
                             buyer_firm_idx,
                             quantity,
                             payment,
+                            split,
                         );
-                        buffers.emit(
-                            messages.goods_receipt,
-                            GoodsReceipt {
-                                buyer_kind: demand.buyer_kind,
-                                buyer_id: demand.buyer_id,
-                                seller_kind: BUYER_ROW,
-                                seller_id: row_seller_id,
-                                purpose: demand.purpose,
-                                sector: demand.sector,
-                                quantity,
-                                payment,
-                            },
-                        )?;
+                        for receipt in sale_receipts(
+                            demand,
+                            BUYER_ROW,
+                            row_seller_id,
+                            quantity,
+                            payment,
+                            split,
+                        ) {
+                            buffers.emit(messages.goods_receipt, receipt)?;
+                        }
                         remaining -= quantity;
                         continue;
                     }
@@ -2676,6 +2691,13 @@ fn goods_market_system(
                 if sellable_left <= 1e-9 {
                     samplers[sector].set(position_in_sector[firm_idx], 0.0);
                 }
+                let split = split_firm_input(
+                    demand.purpose,
+                    buyer_firm_idx,
+                    sector,
+                    quantity,
+                    &mut intermediate_need_by_firm,
+                );
                 apply_buyer_goods(
                     &mut firm_realised,
                     &mut governments,
@@ -2684,20 +2706,13 @@ fn goods_market_system(
                     buyer_firm_idx,
                     quantity,
                     payment,
+                    split,
                 );
-                buffers.emit(
-                    messages.goods_receipt,
-                    GoodsReceipt {
-                        buyer_kind: demand.buyer_kind,
-                        buyer_id: demand.buyer_id,
-                        seller_kind: BUYER_FIRM,
-                        seller_id: firms[firm_idx].id,
-                        purpose: demand.purpose,
-                        sector: demand.sector,
-                        quantity,
-                        payment,
-                    },
-                )?;
+                for receipt in
+                    sale_receipts(demand, BUYER_FIRM, firms[firm_idx].id, quantity, payment, split)
+                {
+                    buffers.emit(messages.goods_receipt, receipt)?;
+                }
                 remaining -= quantity;
             }
             if remaining > 1e-9 {
@@ -5251,6 +5266,85 @@ fn apply_loan(
     }
 }
 
+/// A.85: split a firm's `GOODS_INPUT` purchase into the part that fills its
+/// remaining intermediate need and the part that spills into capital,
+/// decrementing the need. Returns `(to_intermediate, to_capital)`. For an
+/// explicit `GOODS_INTERMEDIATE` / `GOODS_CAPITAL` purpose it just routes the
+/// whole quantity.
+fn split_firm_input(
+    purpose: u8,
+    buyer_firm_idx: Option<usize>,
+    sector: usize,
+    quantity: f64,
+    intermediate_need_by_firm: &mut [[f64; SECTORS]],
+) -> (f64, f64) {
+    match purpose {
+        GOODS_INTERMEDIATE => (quantity, 0.0),
+        GOODS_CAPITAL => (0.0, quantity),
+        _ => {
+            let to_intermediate = buyer_firm_idx
+                .and_then(|idx| intermediate_need_by_firm.get_mut(idx))
+                .map(|need| {
+                    let take = quantity.min(need[sector]);
+                    need[sector] -= take;
+                    take
+                })
+                .unwrap_or(0.0);
+            (to_intermediate, quantity - to_intermediate)
+        }
+    }
+}
+
+/// The `GoodsReceipt`(s) a sale produces. A firm `GOODS_INPUT` purchase is
+/// booked as two receipts -- one `GOODS_INTERMEDIATE`, one `GOODS_CAPITAL`,
+/// split by `input_split` with proportional payment -- so the accounting pass
+/// (A.89 costs, A.15 stock changes) keys on a concrete purpose. Everything else
+/// is one receipt.
+fn sale_receipts(
+    demand: GoodsDemand,
+    seller_kind: u8,
+    seller_id: u32,
+    quantity: f64,
+    payment: f64,
+    input_split: (f64, f64),
+) -> Vec<GoodsReceipt> {
+    let base = GoodsReceipt {
+        buyer_kind: demand.buyer_kind,
+        buyer_id: demand.buyer_id,
+        seller_kind,
+        seller_id,
+        purpose: demand.purpose,
+        sector: demand.sector,
+        quantity,
+        payment,
+    };
+    if demand.buyer_kind == BUYER_FIRM && demand.purpose == GOODS_INPUT && quantity > 1e-12 {
+        let (to_int, to_cap) = input_split;
+        let unit_payment = payment / quantity;
+        let mut out = Vec::with_capacity(2);
+        if to_int > 1e-12 {
+            out.push(GoodsReceipt {
+                purpose: GOODS_INTERMEDIATE,
+                quantity: to_int,
+                payment: to_int * unit_payment,
+                ..base
+            });
+        }
+        if to_cap > 1e-12 {
+            out.push(GoodsReceipt {
+                purpose: GOODS_CAPITAL,
+                quantity: to_cap,
+                payment: to_cap * unit_payment,
+                ..base
+            });
+        }
+        out
+    } else {
+        vec![base]
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn apply_buyer_goods(
     firm_realised: &mut [FirmRealised],
     governments: &mut [GovernmentEntity],
@@ -5259,6 +5353,7 @@ fn apply_buyer_goods(
     buyer_firm_idx: Option<usize>,
     quantity: f64,
     payment: f64,
+    input_split: (f64, f64),
 ) {
     match demand.buyer_kind {
         // Purchases move real goods here but not cash. A.91 and A.123 settle
@@ -5266,13 +5361,10 @@ fn apply_buyer_goods(
         // less taxes for firms, income less consumption for households -- so
         // debiting per transaction as well double-counted every purchase.
         BUYER_FIRM => {
-            // Resolved by the caller's index. This ran once per transaction and
-            // scanned every firm in the economy.
             if let Some(realised) = buyer_firm_idx.and_then(|idx| firm_realised.get_mut(idx)) {
-                match demand.purpose {
-                    GOODS_CAPITAL => realised.realised_capital[demand.sector as usize] += quantity,
-                    _ => realised.realised_intermediate[demand.sector as usize] += quantity,
-                }
+                let s = demand.sector as usize;
+                realised.realised_intermediate[s] += input_split.0;
+                realised.realised_capital[s] += input_split.1;
             }
         }
         // A.105's purchases move real goods to the household but no cash:

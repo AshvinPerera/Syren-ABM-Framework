@@ -15,6 +15,9 @@ pub const GOODS_CAPITAL: u8 = 2;
 pub const GOODS_CONSUMPTION: u8 = 3;
 pub const GOODS_GOVERNMENT: u8 = 4;
 pub const GOODS_EXPORT: u8 = 5;
+/// A.85: firms buy inputs without distinguishing intermediate from capital; the
+/// goods market fills intermediate need first and spills the rest to capital.
+pub const GOODS_INPUT: u8 = 6;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct LabourOffer {
