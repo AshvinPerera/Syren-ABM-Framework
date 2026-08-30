@@ -228,9 +228,6 @@ fn apply_setting(
         "financial_asset_income_sigma" => {
             environment.params.financial_asset_income_sigma = parse_f64(value, line)?
         }
-        "government_consumption_share" => {
-            environment.params.government_consumption_share = parse_f64(value, line)?
-        }
         "goods_market_phi" => environment.params.goods_market_phi = parse_f64(value, line)?,
         "credit_supply_phi" => environment.params.credit_supply_phi = parse_f64(value, line)?,
         "firm_short_maturity_quarters" => {
@@ -292,9 +289,6 @@ fn apply_setting(
         }
         "row_export_weights" => environment.params.row_export_weights = parse_array(value, line)?,
         "row_import_weights" => environment.params.row_import_weights = parse_array(value, line)?,
-        "capital_depreciation_rate_by_sector" => {
-            environment.params.capital_depreciation_rate_by_sector = parse_array(value, line)?
-        }
         "capital_installation_delay_quarters" => {
             environment.params.capital_installation_delay_quarters = parse_u32_array(value, line)?
         }

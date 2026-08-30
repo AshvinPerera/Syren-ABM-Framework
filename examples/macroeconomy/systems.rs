@@ -1745,7 +1745,6 @@ fn housing_preclear_system(
                 // against the property.
                 let down_payment = positive_part(financial_wealth - household.consumption_gap);
                 let mortgage_required = positive_part(property.price - down_payment);
-                household.desired_property_id = property.id;
                 household.desired_mortgage = mortgage_required;
                 property.market_status = PROPERTY_TENTATIVE_SALE;
                 for_sale.remove(property.price, property_idx);
@@ -1780,7 +1779,6 @@ fn housing_preclear_system(
                     continue;
                 }
                 let property = &mut properties[property_idx];
-                household.desired_property_id = property.id;
                 property.market_status = PROPERTY_TENTATIVE_RENT;
                 for_rent.remove(property.rent, property_idx);
                 buffers.emit(
@@ -4666,56 +4664,6 @@ fn target_wage_bill(firm: &Firm) -> f64 {
     let average_wage = firm.wage_bill / headcount;
     let target_headcount = firm.target_labour / firm.work_effort.max(1e-9);
     average_wage * target_headcount
-}
-
-fn seller_priority_weights(firms: &[Firm], seller_indices: &[usize], phi_gm: f64) -> Vec<f64> {
-    let price_sum = seller_indices
-        .iter()
-        .map(|idx| (-phi_gm * firms[*idx].price).exp())
-        .sum::<f64>()
-        .max(1e-9);
-    let production_sum = seller_indices
-        .iter()
-        .map(|idx| firms[*idx].production.max(0.0))
-        .sum::<f64>()
-        .max(1e-9);
-    // A.140 ranks sellers by the *product* of relative price and relative
-    // production, not their average. Averaging lets a large expensive firm rank
-    // alongside a small cheap one, because a high score on either term alone
-    // carries half the weight; the product requires both.
-    let weights: Vec<f64> = seller_indices
-        .iter()
-        .map(|idx| {
-            let relative_price = (-phi_gm * firms[*idx].price).exp() / price_sum;
-            let relative_production = firms[*idx].production.max(0.0) / production_sum;
-            (relative_price * relative_production).max(0.0)
-        })
-        .collect();
-    // A firm with zero output would otherwise be unreachable even when it holds
-    // sellable inventory, since the product term vanishes. Fall back to the
-    // price term alone when every product is degenerate.
-    if weights.iter().sum::<f64>() <= 1e-12 {
-        return seller_indices
-            .iter()
-            .map(|idx| ((-phi_gm * firms[*idx].price).exp() / price_sum).max(0.0))
-            .collect();
-    }
-    weights
-}
-
-fn weighted_choice(rng: &mut MacroRng, weights: &[f64]) -> usize {
-    let total = weights.iter().sum::<f64>();
-    if weights.is_empty() || total <= 1e-12 || !total.is_finite() {
-        return 0;
-    }
-    let mut draw = rng.unit_f64() * total;
-    for (idx, weight) in weights.iter().enumerate() {
-        draw -= weight.max(0.0);
-        if draw <= 0.0 {
-            return idx;
-        }
-    }
-    weights.len() - 1
 }
 
 /// A.10.2: leftover demand is "distributed among sellers as if the allocation

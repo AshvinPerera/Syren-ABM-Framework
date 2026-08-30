@@ -227,7 +227,6 @@ pub struct CountryParameters {
     pub io_matrix: [[f64; SECTORS]; SECTORS],
     pub net_fixed_assets_matrix: [[f64; SECTORS]; SECTORS],
     pub capital_compensation_matrix: [[f64; SECTORS]; SECTORS],
-    pub capital_depreciation_rate_by_sector: [f64; SECTORS],
     pub capital_installation_delay_quarters: [u32; SECTORS],
     pub cpi_weights: [f64; SECTORS],
     pub government_consumption_weights: [f64; SECTORS],
@@ -268,7 +267,6 @@ pub struct CountryParameters {
     pub other_real_asset_depreciation_rate: f64,
     pub financial_asset_income_phi: f64,
     pub financial_asset_income_sigma: f64,
-    pub government_consumption_share: f64,
     pub goods_market_phi: f64,
     pub credit_supply_phi: f64,
     pub car: f64,
@@ -390,10 +388,6 @@ impl Default for CountryParameters {
             io_matrix,
             net_fixed_assets_matrix,
             capital_compensation_matrix,
-            // ~10%/yr. At 0.0 the capital evolution equation reduced to pure
-            // accumulation and capital never wore out, so replacement
-            // investment demand did not exist.
-            capital_depreciation_rate_by_sector: [0.025; SECTORS],
             capital_installation_delay_quarters: [1; SECTORS],
             cpi_weights: [1.0 / SECTORS as f64; SECTORS],
             government_consumption_weights: [1.0 / SECTORS as f64; SECTORS],
@@ -446,7 +440,6 @@ impl Default for CountryParameters {
             other_real_asset_depreciation_rate: 0.05,
             financial_asset_income_phi: 0.01,
             financial_asset_income_sigma: 0.0,
-            government_consumption_share: 0.08,
             goods_market_phi: 2.0,
             credit_supply_phi: 2.0,
             car: 0.08,

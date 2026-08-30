@@ -441,12 +441,7 @@ pub fn synthetic_population(
     for entity in 0..government_entity_count {
         entities_per_sector[entity as usize % SECTORS] += 1;
     }
-    let sam = solve_sam(
-        &environment.params,
-        sector_output,
-        environment.params.government_consumption_share,
-        &entities_per_sector,
-    );
+    let sam = solve_sam(&environment.params, sector_output, &entities_per_sector);
 
     // ---- 2b. Scale the capital stock from the A.27 credit screen -------
     //
@@ -540,18 +535,8 @@ pub fn synthetic_population(
     // are the consumption column of the SAM, not a uniform 1/18. Same for the
     // government, investment and trade weights. Overriding these from a config
     // file would desynchronise them from the initial state, so they are always
-    // derived here.
-    // A.95 recomputes government demand every quarter as
-    // `share * aggregate production`, so the share has to be the one the SAM
-    // solved for. Leaving it at its default made the government buy 47.7 where
-    // the SAM had allocated 107, and that shortfall alone was most of the
-    // remaining demand hole.
-    let sam_government: f64 = sam.government.iter().sum();
-    environment.params.government_consumption_share = if total_output > 1e-9 {
-        sam_government / total_output
-    } else {
-        environment.params.government_consumption_share
-    };
+    // derived here. (Government *demand* is now an AR(1) on the realised series,
+    // A.95, so no scalar consumption share is carried.)
     environment.params.cpi_weights = normalise(&sam.consumption);
     environment.params.government_consumption_weights = normalise(&sam.government);
     environment.params.household_investment_weights = normalise(&sam.investment);
@@ -1308,7 +1293,6 @@ impl SyntheticSam {
 fn solve_sam(
     params: &CountryParameters,
     sector_output: [f64; SECTORS],
-    government_share: f64,
     government_entities_per_sector: &[u32; SECTORS],
 ) -> SyntheticSam {
     let mut intermediate_demand = [0.0; SECTORS];
@@ -1331,7 +1315,6 @@ fn solve_sam(
     let mut consumption = [0.0; SECTORS];
     let mut investment = [0.0; SECTORS];
 
-    let _ = government_share;
     // Value added is gross output less intermediate consumption. The final
     // demand components are shares of it; net exports take the remainder, which
     // is what makes the identity close exactly rather than approximately.
