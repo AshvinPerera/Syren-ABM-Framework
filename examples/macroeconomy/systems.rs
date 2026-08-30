@@ -2932,6 +2932,8 @@ fn realised_accounting_system(
         let sum_cost_interest = ParallelSumF64::new();
         let sum_cost_deposit_interest = ParallelSumF64::new();
         let sum_dividend_pool = ParallelSumF64::new();
+        let sum_intermediate_stock_change = ParallelSumF64::new();
+        let sum_inventory_change = ParallelSumF64::new();
         let write_offs = Mutex::new(write_offs);
         let params = state.params.clone();
         let firm_query = ecs
@@ -2951,7 +2953,12 @@ fn realised_accounting_system(
             let previous_inventory = firm.inventory;
             let previous_production = firm.production;
             firm.inventory = positive_part(firm.inventory + firm.production - firm.sales_quantity);
+            // C2: the actual change in intermediate stocks, valued at P_s, for
+            // the A.15 "changes in stocks" block -- matches A.86 exactly
+            // including its positive_part clip, unlike a notional `m*Y`.
+            let mut firm_intermediate_stock_change = 0.0f64;
             for s in 0..SECTORS {
+                let m_before = stocks.intermediate_stock[s];
                 // A.86: stock is drawn down by what production *consumed*,
                 // `m_{s's} * Y_f(t)`, not by what the firm sold. Using
                 // `sales_quantity` decouples input usage from output and lets
@@ -2960,6 +2967,8 @@ fn realised_accounting_system(
                     stocks.intermediate_stock[s] - params.io_matrix[sector][s] * firm.production
                         + realised.realised_intermediate[s],
                 );
+                firm_intermediate_stock_change +=
+                    previous_prices[s] * (stocks.intermediate_stock[s] - m_before);
                 let installed_capital = baseline.capital_to_install[s];
                 // A.87: K_fs'(t) = [K_fs'(t-1) - d_{s's} Y_f(t) + K~(t-T^KD)]^+
                 //
@@ -3138,6 +3147,10 @@ fn realised_accounting_system(
             if labour_input_sum > 1e-9 {
                 firm.previous_wage_per_labour = firm.wage_bill / labour_input_sum;
             }
+            sum_intermediate_stock_change.add(firm_intermediate_stock_change);
+            // C2: A.15 finished-goods inventory change, `P_f ΔS_f`, captured
+            // before `previous_inventory` is advanced below.
+            sum_inventory_change.add(firm.price * (firm.inventory - previous_inventory));
         })?;
         let mut write_offs = write_offs.into_inner().unwrap();
         let mut household_repossessions: Vec<HouseholdRepossession> = Vec::new();
@@ -3423,9 +3436,14 @@ fn realised_accounting_system(
             .filter(|receipt| receipt.buyer_kind == BUYER_GOVERNMENT)
             .map(|receipt| receipt.quantity)
             .sum::<f64>();
+        // Household gross fixed capital formation only -- the part A.98 taxes at
+        // tau^CF and the A.15 expenditure leg grosses up. Firm capital purchases
+        // are added separately (untaxed) as `firm_capital_formation`.
         let total_investment = receipts
             .iter()
-            .filter(|receipt| receipt.purpose == GOODS_CAPITAL)
+            .filter(|receipt| {
+                receipt.buyer_kind == BUYER_HOUSEHOLD && receipt.purpose == GOODS_CAPITAL
+            })
             .map(|receipt| receipt.payment)
             .sum::<f64>();
         // Retire the loans of failed borrowers. Without this the loan book kept
@@ -3854,22 +3872,7 @@ fn realised_accounting_system(
         state.npl_previous = state.npl;
         state.npl = new_npl;
         // A.15, in nominal terms on all three legs.
-        //
-        // Both legs must be nominal for the identity to close even in
-        // principle, and the expenditure leg carries A.15's "changes in stocks
-        // and inventories" block.
         let production_value: f64 = firms.iter().map(|firm| firm.price * firm.production).sum();
-        let intermediate_use: f64 = firms
-            .iter()
-            .map(|firm| {
-                let sector = firm.sector as usize;
-                (0..SECTORS)
-                    .map(|s| {
-                        previous_prices[s] * state.params.io_matrix[sector][s] * firm.production
-                    })
-                    .sum::<f64>()
-            })
-            .sum();
         let production_tax_total: f64 = firms
             .iter()
             .map(|firm| {
@@ -3889,24 +3892,46 @@ fn realised_accounting_system(
             .filter(|receipt| receipt.buyer_kind == BUYER_FIRM && receipt.purpose == GOODS_CAPITAL)
             .map(|receipt| receipt.payment)
             .sum();
-        let inventory_change: f64 = firms
+        // C2: the "changes in stocks and inventories" block is finished-goods
+        // inventory *plus* the actual change in intermediate stocks (valued at
+        // P_s, matching A.86's clip). The intermediate consumed in production is
+        // then `purchases − ΔM`, which is what the output leg subtracts -- so
+        // the two legs reconcile even when A.86 clips at zero.
+        let firm_intermediate_purchases: f64 = receipts
             .iter()
-            .map(|firm| firm.price * (firm.inventory - firm.previous_inventory))
+            .filter(|receipt| {
+                receipt.buyer_kind == BUYER_FIRM && receipt.purpose == GOODS_INTERMEDIATE
+            })
+            .map(|receipt| receipt.payment)
             .sum();
+        let inventory_change = sum_inventory_change.total();
+        let intermediate_stock_change = sum_intermediate_stock_change.total();
+        let intermediate_use = firm_intermediate_purchases - intermediate_stock_change;
+        // C1: compensation of employees, summed from the *individual* rows, and
+        // gross operating surplus as the residual of gross value added. Sourcing
+        // compensation from a different collection than the firm cost side makes
+        // the income leg a genuine cross-check rather than a copy of the output
+        // leg.
+        let compensation_of_employees: f64 = individuals
+            .iter()
+            .filter(|i| i.labour_status == LABOUR_EMPLOYED)
+            .map(|i| i.wage * (1.0 + account.social_insurance_firm_rate))
+            .sum();
+        let gross_value_added =
+            production_value - production_tax_total - intermediate_use;
+        let gross_operating_surplus = gross_value_added - compensation_of_employees;
 
         state.aggregates.gdp = GdpIdentity {
-            // taxes on products + (1 - tau^PROD) * P_f Y_f - intermediate inputs
-            output: taxes_on_products + production_value - production_tax_total - intermediate_use,
+            output: taxes_on_products + gross_value_added,
             expenditure: (1.0 + account.vat_rate) * state.aggregates.household_consumption
                 + state.aggregates.government_consumption
                 + (1.0 + account.export_tax_rate) * state.aggregates.exports
                 - state.aggregates.imports_nominal
                 + (1.0 + account.capital_tax_rate) * state.aggregates.investment
                 + firm_capital_formation
-                + inventory_change,
-            // taxes on products + gross operating surplus + compensation of
-            // employees, which collapses to the output leg by construction.
-            income: taxes_on_products + production_value - production_tax_total - intermediate_use,
+                + inventory_change
+                + intermediate_stock_change,
+            income: taxes_on_products + compensation_of_employees + gross_operating_surplus,
         };
         state.accounting = AccountingReport {
             gdp: state.aggregates.gdp,

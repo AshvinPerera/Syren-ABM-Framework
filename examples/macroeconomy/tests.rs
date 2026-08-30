@@ -78,33 +78,45 @@ fn accounting_harness_produces_finite_aggregates() {
     assert!(state.aggregates.production >= 0.0);
     assert!(state.aggregates.ppi > 0.0);
     assert!(state.aggregates.cpi > 0.0);
-    // The synthetic generator emits 8 quarters of history, not 4, and with
-    // genuine variation in it. A.2 refits the AR(1) each quarter on real data
-    // plus simulation output; a synthetic run has no real-data prefix, so a
-    // flat 4-quarter history made every forecast predict zero change forever --
-    // which is what pinned `hpi` at exactly 1.000000, since property value is
-    // marked to market by *predicted* HPI inflation.
-    // The generator emits 48 quarters of history. A.2 refits the AR(1) each
-    // quarter on real data from 2000-Q1 *plus* simulation output -- roughly 50
-    // real observations before a run even starts. With only 8 synthetic
-    // quarters the fit had no anchor: it extrapolated a 239% growth forecast
-    // from an oscillating series, which drove A.60 to target 62% above feasible
-    // output and the Taylor rule to a 24% policy rate. Length is what stabilises
-    // it.
     assert!(state.audit.last_expectation_fit_observations <= 53);
 
-    // The GDP triple identity does not close yet: `expenditure` counts payments
-    // for capital goods while `output` counts real production, and `income`
-    // omits taxes, bank profits, and rental income. Once those are reconciled
-    // this becomes `assert!(gdp.holds(relative_tolerance))`.
-    // Until then, assert only that the residual is finite -- that catches NaN
-    // propagation through the accounting pass, which is the failure mode a
-    // tautological `failed == !holds` assertion could never catch.
+    // A.15: the GDP triple identity closes exactly every quarter (C1-C3).
     let gdp = state.accounting.gdp;
-    assert!(gdp.output.is_finite());
-    assert!(gdp.expenditure.is_finite());
-    assert!(gdp.income.is_finite());
-    assert!(gdp.max_gap().is_finite());
+    assert!(gdp.output.is_finite() && gdp.output > 0.0);
+    assert!(
+        gdp.holds(1e-6 * gdp.output.abs().max(1.0)),
+        "GDP identity does not close: {gdp:?}"
+    );
+    assert!(!state.accounting.failed_gdp_identity);
+}
+
+/// A.15: output == expenditure == income to a relative 1e-6, every quarter of a
+/// full run -- the single most important stock-flow-consistency check.
+#[test]
+fn gdp_identity_closes_every_quarter() {
+    let mut example = build_macroeconomy_model(
+        MacroeconomyConfig {
+            firms_per_sector: 33,
+            ticks: 40,
+            ..MacroeconomyConfig::default()
+        },
+        FixtureDataProvider,
+    )
+    .unwrap();
+    for quarter in 1..=40 {
+        example.model.tick().unwrap();
+        let s = macro_state(&example.model).unwrap();
+        let gdp = s.accounting.gdp;
+        assert!(
+            gdp.holds(1e-6 * gdp.output.abs().max(1.0)),
+            "quarter {quarter}: GDP identity open by {}: {gdp:?}",
+            gdp.max_gap()
+        );
+        assert!(
+            !s.accounting.failed_gdp_identity,
+            "quarter {quarter}: failed_gdp_identity set"
+        );
+    }
 }
 
 #[test]
