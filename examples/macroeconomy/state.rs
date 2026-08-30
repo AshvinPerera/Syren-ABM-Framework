@@ -403,7 +403,20 @@ impl Default for CountryParameters {
             ardl_inflation_gamma: 0.2,
             ardl_npl_delta: 0.5,
             theta_dividend: 0.7953,
-            firm_input_adjustment: 0.5,
+            // A.5.1: "we assume phi^M = phi^K = 1" (Eq. A.78, A.79). phi^M = 1
+            // is restored; the A.66 predicted-demand term (errata) then keeps
+            // phi^WE ~ 1 in steady state rather than pinned at 1/omega^M, and
+            // wage_effort_on_base = true keeps A.69 from compounding.
+            //
+            // phi^K = 1 collapses the synthetic economy at t5 (reproduced on
+            // clean master): the banded synthetic net-fixed-assets and
+            // capital-compensation matrices give a capital stock only ~2
+            // quarters deep, so a full-adjustment capital rule drains it faster
+            // than the T^KD = 1 delivery delay can refill it. Held at 0.25 as a
+            // declared synthetic-data deviation -- see docs/deviations.md. The
+            // paper's phi^K = 1 assumes a Compustat-calibrated capital
+            // structure this synthetic population does not reproduce.
+            firm_input_adjustment: 1.0,
             firm_capital_adjustment: 0.25,
             firm_credit_shortfall_intermediate_sensitivity: 0.0,
             firm_credit_shortfall_capital_sensitivity: 0.0,

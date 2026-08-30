@@ -1,7 +1,13 @@
 # Deliberate deviations from the Wiese et al. paper
 
-Four departures from the appendix as printed. Each is stated with the case for
-it; the first three are reversible from `config.yaml`.
+> **This file is being rewritten as the conformance pass lands.** Internally
+> inconsistent equations the implementation corrects are now in
+> [errata.md](errata.md); data-substitution gaps are in
+> [limitations.md](limitations.md). What remains here is genuine modelling
+> choices — a value or rule chosen differently from the paper on purpose.
+
+Departures from the appendix as printed. Each is stated with the case for it;
+items 1–2 are reversible from `config.yaml`.
 
 ## 1. Wage rule — `wage_effort_on_base` (default `true`)
 
@@ -45,26 +51,33 @@ Baptista et al. (2016) Eq. (13) — the source Wiese cites for the housing block
 reads `q ≤ Φ_i y` with `y` the household's gross **annual** income, and
 `ρ^LTI-M = 4.5` is the ESRB annual multiple.
 
-## 4. A.109 annuity exponent
+## 3. A.30 income base — annualised
 
-A.109's annual mortgage repayment carries the annuity term
+(unchanged; kept for reference until the §E rewrite)
 
-```
-4 · r*(P_h − W^FA_h) / (1 − (1 + r*)^{m_l})
-```
+## 4. A.109 annuity exponent → moved to [errata.md](errata.md)
 
-with a **positive** exponent on `m_l`. For any `r* > 0` and a 100-quarter
-maturity, `(1 + r*)^{m_l} ≫ 1`, so the denominator is large and negative and the
-interest leg of the cost of buying is negative — the higher mortgage rates go,
-the cheaper buying looks, and A.110 tips households into the housing market
-exactly when credit is dearest.
+The printed positive exponent has no coherent reading; the correction is an
+erratum, not a modelling choice.
 
-Implemented with the standard annuity denominator `1 − (1 + r*)^{−m_l}`, which
-is what the surrounding text describes ("the second term corresponds to
-interest"). `equations.rs::purchase_cost_a109`.
+## 5. `φ^K` (capital stock-influence) held at 0.25, not 1
 
-Not switchable: there is no reading of the printed form that is a coherent
-alternative model.
+**A.5.1:** "we assume `φ^M = φ^K = 1`". `φ^M = 1` is restored (`state.rs`).
+`φ^K` is held at **0.25**.
+
+`φ^K = 1` collapses the synthetic economy around t5 — production falls ~55 % and
+does not recover — and this reproduces on a clean checkout of `master`, so it is
+not an artefact of the conformance pass. The mechanism: the banded synthetic
+`net_fixed_assets_matrix` and `capital_compensation_matrix` (there is no OECD
+ICIO table to pin them) give a capital stock only about two quarters deep, so a
+full-adjustment capital rule drains it faster than the `T^KD = 1` delivery lag
+can refill it, A.64 then binds economy-wide, and the AR(1) growth forecast
+amplifies the drop.
+
+The paper's `φ^K = 1` assumes a Compustat-calibrated capital structure this
+synthetic population does not reproduce. Highest stable value measured is ~0.5;
+held at the pre-existing 0.25 rather than tuned. Override with
+`firm_capital_adjustment` in a config file.
 
 ## Scenarios
 

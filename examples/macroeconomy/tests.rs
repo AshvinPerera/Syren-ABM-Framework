@@ -683,6 +683,43 @@ fn government_consumption_is_real_not_price_compounded() {
     );
 }
 
+/// A.5.1: phi^M = 1 (restored). phi^K stays below 1 as a declared deviation.
+/// With phi^M = 1 the intermediate buffer is fully restocked each quarter and
+/// the persistent excess-demand gap nearly closes.
+#[test]
+fn phi_m_is_one_and_stock_flow_gap_is_small() {
+    let env = MacroEnvironment::new(42);
+    assert_eq!(env.params.firm_input_adjustment, 1.0);
+    assert!(env.params.firm_capital_adjustment < 1.0);
+
+    let mut example = build_macroeconomy_model(
+        MacroeconomyConfig {
+            firms_per_sector: 33,
+            ticks: 30,
+            ..MacroeconomyConfig::default()
+        },
+        FixtureDataProvider,
+    )
+    .unwrap();
+    for quarter in 1..=30 {
+        example.model.tick().unwrap();
+        let s = macro_state(&example.model).unwrap();
+        assert!(
+            s.aggregates.production > 15_000.0,
+            "production fell to {} at quarter {quarter}",
+            s.aggregates.production
+        );
+        if quarter >= 10 {
+            assert!(
+                s.audit.goods_excess_demand < 0.1 * s.aggregates.production,
+                "quarter {quarter}: excess demand {} vs production {}",
+                s.audit.goods_excess_demand,
+                s.aggregates.production
+            );
+        }
+    }
+}
+
 #[test]
 fn named_equation_helpers_match_paper_arithmetic() {
     assert!((firm_target_demand_a60(0.1, 0.5, 0.2, 100.0) - 121.0).abs() < 1e-9);
