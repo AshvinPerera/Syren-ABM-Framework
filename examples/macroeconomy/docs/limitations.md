@@ -2,10 +2,10 @@
 
 Measured facts about the current build.
 
-> **Some measured tables below (scale ladder, government balance, steady-state
-> trajectory) were taken before the Wiese conformance pass and are being
-> refreshed against the corrected model; treat the specific numbers as
-> indicative until then. The structural points hold.**
+> **The scale ladder and per-system timings below predate the Wiese conformance
+> pass and have not been re-measured against the corrected model; treat those
+> absolute numbers as indicative. The trajectory, identity, circuit and
+> government-balance figures are post-conformance (seed 42).**
 
 ## Determinism
 
@@ -132,20 +132,43 @@ gap and the A.25–A.27 screens stop binding on anything.
 Bank reserves are the A.43 residual, so with deposits rising and loans flat they
 accumulate. Arithmetic downstream, not an independent defect.
 
-## Government balance deteriorates after t15
+## Government consumption drifts to zero — the primary open issue
+
+Seed 42, `--firms-per-sector 33`, 40 quarters, post-conformance:
 
 | Tick | 1 | 5 | 10 | 20 | 30 | 40 |
 |---|---|---|---|---|---|---|
-| Revenue / GDP | 44.0% | 43.3% | 42.8% | 45.2% | 46.6% | 47.5% |
-| Deficit / GDP | −1.5% | −6.4% | −6.1% | 11.5% | 12.4% | 12.5% |
-| Debt / GDP | 0.78× | 0.47× | 0.06× | 0.73× | 1.91× | 3.10× |
+| Gov consumption demand | 3,376 | 2,234 | 1,223 | 233 | ~60 | ~60 |
+| Revenue / GDP | 39.7% | 40.6% | 40.8% | 43.2% | 44.3% | 45.0% |
+| Deficit / GDP | −1.0% | −13.5% | −21.9% | −27.7% | −25.8% | −24.7% |
+| Debt / GDP | 0.79× | 0.28× | −0.66× | −3.07× | −5.57× | −7.91× |
 
-Revenue lands close to Austria's actual ~49% of GDP, which is an independent
-check nothing was fitted to. The balance is Austria-plausible through t10 —
-covering the paper's 12-quarter forecast horizon — then deteriorates.
+A.95 forms government consumption as a **pure AR(1) on its own realised series**
+— the forecast sets the target, the target is (fully) served on the goods
+market, and the realised flow feeds the next fit. Production's A.2 AR(1) has the
+same shape but is anchored by real capacity and demand; government consumption
+has no external anchor, so once the realised series falls below the trend the
+seed history implies, each quarter's fit revises the trend down and the
+component spirals to zero. Household consumption absorbs the freed demand
+(`d_cons` rises from ~10,900 to ~16,000 over the run), so GDP still grows, but
+the public/private split and the fiscal balance are not Austria-plausible past
+~t8.
 
-Structural: A.97 grows `sb^O` and A.95 grows government consumption at predicted
-growth, against a revenue base that tracks a converging wage bill.
+On `master` this was masked: A.95 fitted the *nominal* series and the goods
+market then settled `quantity × P` as well, double-counting the price level.
+That accidental ~1%/quarter uplift held the realised series above the AR(1)
+trend line and government consumption grew instead (to a +12%/GDP deficit and
+debt/GDP ≈ 3× by t40 — wrong in the other direction). Removing the
+double-count (the "government consumption is real, not price-compounded" fix)
+was correct and is why the A.15 identity now closes exactly; it also removed the
+stabiliser and exposed the underlying fragility.
+
+The paper estimates A.95's coefficient once, at initialisation, on real OECD
+data; the synthetic history here (a bare trend plus wobble) does not pin it.
+A durable fix — anchoring A.95 to trend output, or fitting-and-holding the
+coefficient on the seed history — is a modelling decision left open. `sb^O`
+(A.97) has the same self-referential shape and the same risk, though it moves
+more slowly.
 
 ## Framework surface not used
 
@@ -182,14 +205,23 @@ The example does not exercise everything the framework offers:
 
 ## What the model does do
 
-40 quarters at 595 firms (`--seed 42`): zero bankruptcies, output converging to
-a steady state, full employment of the active population from t4, PPI 1.000 →
-1.112 (~1.06%/yr), profits positive throughout, and GDP by output and by
-expenditure agreeing within ~1% at steady state — the main stock-flow-consistency
-check. Housing clears 854 sales against 27 blocked mortgages. Robust across seeds
-1, 7, 42, 99, 2024.
+40 quarters at 595 firms (`--seed 42`), post-conformance: zero bankruptcies,
+output converging to a steady state, full employment of the active population
+from t4, PPI 1.000 → 1.112 (~1.06%/yr), profits positive throughout, and
+**GDP by output, expenditure and income identical to 1e-6 × output every
+quarter from t1** — the primary stock-flow-consistency check, now exact rather
+than approximate. The wage, full-wage, rent, social-benefit and corporate-tax
+circuits each balance to 1e-6, and bank loan volumes equal the loan book every
+quarter. The economy-wide excess-demand hole is gone (0.00 at t1, < 0.1% of
+production thereafter). Housing clears ~1,290 sales. Determinism holds bit-for-bit
+at 1/2/4/8 threads across seeds 1, 7, 42, 99, 2024.
 
 | Tick | 1 | 5 | 10 | 20 | 30 | 40 |
 |---|---|---|---|---|---|---|
-| Production | 18,810 | 21,104 | 25,777 | 29,961 | 30,061 | 30,061 |
+| Production | 18,810 | 21,189 | 26,187 | 29,959 | 30,162 | 30,195 |
 | PPI | 1.000 | 1.013 | 1.029 | 1.059 | 1.086 | 1.112 |
+| HPI | 1.0000 | 1.0000 | 0.9991 | 0.9952 | 0.9919 | 0.9911 |
+| GDP identity gap | 0 | 0 | 0 | 0 | 0 | 0 |
+
+The main caveat is the government-consumption drift above; read it before
+quoting the fiscal series.
