@@ -422,6 +422,28 @@ fn production_does_not_collapse_over_a_short_run() {
     }
 }
 
+/// A.69 wage circuit closes: the firm cost leg `Σ_f w_f(t)` equals the
+/// household income leg `Σ_{i employed} w_i(t)` every quarter.
+///
+/// Before the fix the firm wage cost compounded through A.69 while
+/// `individual.wage` was frozen at its hire-time value, so the two legs
+/// diverged geometrically from tick 2.
+#[test]
+fn wage_circuit_balances_each_quarter() {
+    let mut example = fixture();
+    for quarter in 1..=8 {
+        example.model.tick().unwrap();
+        let state = macro_state(&example.model).unwrap();
+        let firm_leg = state.audit.cost_wages;
+        let household_leg = state.audit.individual_wage_total;
+        assert!(firm_leg > 0.0, "no wages paid at quarter {quarter}");
+        assert!(
+            (firm_leg - household_leg).abs() <= 1e-6 * firm_leg.max(1.0),
+            "wage circuit open at quarter {quarter}: firm leg {firm_leg}, household leg {household_leg}"
+        );
+    }
+}
+
 #[test]
 fn named_equation_helpers_match_paper_arithmetic() {
     assert!((firm_target_demand_a60(0.1, 0.5, 0.2, 100.0) - 121.0).abs() < 1e-9);

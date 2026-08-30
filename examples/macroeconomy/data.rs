@@ -603,6 +603,10 @@ pub fn synthetic_population(
             // `w_bar_f(0) = w_f(0)`: phi^WE(0) is 1 by construction, so the
             // base wage and the paid wage coincide at initialisation.
             base_wage: LABOUR_SHARE * output / headcount as f64,
+            // A.50: the *total* opening wage bill, `w_f(0) = Σ_{i∈I_f} w_i(0)`.
+            // Read by `firm_wage_bill` before the first labour market has run.
+            wage_bill: LABOUR_SHARE * output,
+            wage_growth_factor: 1.0,
             production: output,
             previous_production: output,
             initial_production: output,

@@ -462,6 +462,12 @@ fn target_setting_system(
                 1.0
             };
             let tightness_markup = params.wage_tightness_sensitivity * 0.0;
+            // A.69 sets `w_i(t)` on every individual `i ∈ I_f(t)`, compounding
+            // each worker's *own* previous wage. `firm.wage` alone is only the
+            // rate offered to a new hire (A.71); the multiplier actually applied
+            // here is captured so the individual pass can broadcast it to the
+            // firm's current workforce.
+            let wage_before = firm.wage;
             if params.wage_effort_on_base {
                 // Poledna A.26: the work-effort factor scales a *base* wage,
                 // so overtime raises the wage by a level and never compounds.
@@ -479,10 +485,33 @@ fn target_setting_system(
                     .max(0.0);
                 firm.base_wage = firm.wage;
             }
+            firm.wage_growth_factor = if wage_before.abs() > 1e-12 {
+                firm.wage / wage_before
+            } else {
+                1.0
+            };
             firm.sales_quantity = 0.0;
             firm.sales_revenue = 0.0;
             firm.excess_demand = 0.0;
         })?;
+
+        // A.69: broadcast each firm's applied wage multiplier to its current
+        // workforce, so every employed individual's own wage compounds. The
+        // firm rows were just written in place, so re-collect to read the
+        // factors back, indexed dense by firm id.
+        let wage_factor_by_firm = {
+            let firms = collect_rows_by(ecs, |row: &Firm| row.id)?;
+            let capacity = firms
+                .iter()
+                .map(|firm| firm.id as usize + 1)
+                .max()
+                .unwrap_or(0);
+            let mut factors = vec![1.0f64; capacity];
+            for firm in &firms {
+                factors[firm.id as usize] = firm.wage_growth_factor;
+            }
+            factors
+        };
 
         // A.128-A.131 are per-individual on the same terms.
         let individual_query = ecs
@@ -499,6 +528,15 @@ fn target_setting_system(
                     }
                     LABOUR_EMPLOYED => {
                         individual.labour_input *= 1.0 + params.employed_growth_h;
+                        // A.69 compounds `w_i(t-1)`; workers hired at different
+                        // quarters legitimately differ once the population
+                        // carries wage dispersion, so this never overwrites with
+                        // `firm.wage`.
+                        if let Some(factor) =
+                            wage_factor_by_firm.get(individual.employer_firm_id as usize)
+                        {
+                            individual.wage *= factor.max(0.0);
+                        }
                     }
                     _ => individual.labour_input = 0.0,
                 }
@@ -727,6 +765,25 @@ fn planning_and_production_system(
         // are both taken before production is recomputed. The firm rows
         // themselves are written in place below, so they are never collected.
         let firms = collect_rows_by(ecs, |row: &Firm| row.id)?;
+        // A.50/A.69: the firm's realised total wage bill `w_f(t)` is the sum of
+        // the `WagePayment` amounts its workers were paid this quarter. Bucketed
+        // here and written onto `firm.wage_bill` in the production pass below, so
+        // A.77/A.80/A.89/A.90 read a live per-worker total rather than
+        // `firm.wage * headcount`.
+        let wage_bill_by_firm = {
+            let capacity = firms
+                .iter()
+                .map(|firm| firm.id as usize + 1)
+                .max()
+                .unwrap_or(0);
+            let mut bill = vec![0.0f64; capacity];
+            for wage in &wages {
+                if let Some(slot) = bill.get_mut(wage.firm_id as usize) {
+                    *slot += wage.amount;
+                }
+            }
+            bill
+        };
         let mut individuals = collect_rows_by(ecs, |row: &Individual| row.id)?;
         let mut individual_wage_histories =
             collect_rows_by(ecs, |row: &IndividualWageHistory| row.id)?;
@@ -846,6 +903,12 @@ fn planning_and_production_system(
             Write<FirmTargets>,
         ), _>(query, |(_entity, baseline, firm, stocks, targets)| {
             let sector = firm.sector as usize;
+            // A.50/A.69: this quarter's realised total wage bill, from the
+            // labour market's `WagePayment` messages.
+            firm.wage_bill = wage_bill_by_firm
+                .get(firm.id as usize)
+                .copied()
+                .unwrap_or(0.0);
             // A.72's labour argument is H_f(t) itself. `firm.labour` already
             // holds it: A.65 is applied in `firm_individual_targets`, and the
             // labour market maintains it in the same units. Multiplying by
@@ -3117,6 +3180,13 @@ fn realised_accounting_system(
             .count()
             .max(1) as f64;
         state.audit.average_wage = firms.iter().map(firm_wage_bill).sum::<f64>() / employed_now;
+        // A.69 wage circuit: the household income leg. `cost_wages` is the firm
+        // cost leg; the two must agree each quarter.
+        state.audit.individual_wage_total = individuals
+            .iter()
+            .filter(|i| i.labour_status == LABOUR_EMPLOYED)
+            .map(|i| i.wage)
+            .sum();
         state.audit.firm_trace.clear();
         if state.policy.trace {
             for (firm, stocks) in firms.iter().zip(firm_stocks.iter()) {
@@ -3895,17 +3965,27 @@ fn last_two_growth(series: &[f64]) -> f64 {
     log_growth(series[series.len() - 1], series[series.len() - 2])
 }
 
+/// `w_f(t) = Σ_{i∈I_f(t)} w_i(t)`: the firm's realised **total** wage bill.
+///
+/// A.50, A.77 and A.89 treat `w_f` as a total. `firm.wage_bill` carries the sum
+/// of the `WagePayment` amounts the firm's workers were actually paid this
+/// quarter (`planning_and_production`), so it is exact even once workers hired
+/// at different quarters carry different wages. `firm.wage` alone is only the
+/// rate offered to a *new* hire (A.71).
 fn firm_wage_bill(firm: &Firm) -> f64 {
-    firm.wage * firm.employees as f64
+    firm.wage_bill
 }
 
 /// The wage bill implied by the firm's target labour input.
 ///
 /// `target_labour` is `Ĥ_f = Ŷ_f` in output units (A.68), so the headcount it
-/// implies is `Ĥ_f / h_f`.
+/// implies is `Ĥ_f / h_f`. Scaled from the realised per-worker average rather
+/// than `firm.wage`, so it stays consistent with `firm_wage_bill`.
 fn target_wage_bill(firm: &Firm) -> f64 {
-    let headcount = firm.target_labour / firm.work_effort.max(1e-9);
-    firm.wage * headcount
+    let headcount = (firm.employees as f64).max(1.0);
+    let average_wage = firm.wage_bill / headcount;
+    let target_headcount = firm.target_labour / firm.work_effort.max(1e-9);
+    average_wage * target_headcount
 }
 
 fn seller_priority_weights(firms: &[Firm], seller_indices: &[usize], phi_gm: f64) -> Vec<f64> {

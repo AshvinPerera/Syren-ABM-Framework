@@ -709,6 +709,10 @@ pub struct MarketAudit {
     pub government_debt: f64,
     pub unemployment_benefit: f64,
     pub average_wage: f64,
+    /// A.69 wage circuit: `Σ_{i employed} w_i(t)`. Must equal `cost_wages`
+    /// (`Σ_f w_f(t)`) each quarter -- the firm cost leg and the household income
+    /// leg of the wage flow are the same money.
+    pub individual_wage_total: f64,
     pub firms_bankrupt: u32,
     pub households_bankrupt: u32,
     /// A.40 bank profit, term by term, plus the A.41 adjustments that follow
@@ -817,6 +821,7 @@ impl Default for MarketAudit {
             government_debt: 0.0,
             unemployment_benefit: 0.0,
             average_wage: 0.0,
+            individual_wage_total: 0.0,
             firms_bankrupt: 0,
             households_bankrupt: 0,
             bank_loan_interest: 0.0,

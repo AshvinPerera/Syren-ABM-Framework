@@ -29,6 +29,13 @@ pub struct Firm {
     /// Poledna A.26 form, where work effort scales a base wage instead of
     /// compounding onto the previous one.
     pub base_wage: f64,
+    /// `w_i(t) / w_i(t-1)`: the multiplier A.69 actually applied to the wage this
+    /// quarter. Broadcast to every employed individual so each worker's own wage
+    /// compounds by the same factor (A.69 is per-individual, on `w_i(t-1)`).
+    pub wage_growth_factor: f64,
+    /// `w_f(t) = Σ_{i∈I_f(t)} w_i(t)`: the firm's **total** wage bill (A.50, A.77,
+    /// A.89), summed from the `WagePayment` messages the labour market emits.
+    pub wage_bill: f64,
     pub reservation_wage_anchor: f64,
     pub production: f64,
     pub previous_production: f64,
@@ -227,6 +234,8 @@ impl Default for Firm {
             target_labour: 0.0,
             wage: 0.0,
             base_wage: 0.0,
+            wage_growth_factor: 1.0,
+            wage_bill: 0.0,
             reservation_wage_anchor: 0.0,
             production: 0.0,
             previous_production: 0.0,
