@@ -40,6 +40,30 @@ paper carries the identical pair with the correct sign inside its cost block. Th
 overdraft term `+ r^{F-O}[D_f(t−1)]^−` keeps its printed sign (a firm *pays* on a
 negative balance). See `systems.rs::planning_and_production`.
 
+## A.25 / A.93 — the overdraft term
+
+**A.93 printed:** `E_f(t) = D_f(t) + P_f S_f + Σ_{s'} P_{s'}(M_{fs'} + K_{fs'}) − L_f`.
+
+`D_f` appears once; a negative `D_f` *is* the overdraft `[D_f]^-`. The example
+kept a separate `Firm::overdraft` field and subtracted it *again* in A.93, so a
+−10 deposit balance produced −20 of equity. Fixed: A.93 has no `− overdraft`
+term, `Firm::overdraft` is a derived reporting field, and no other equation
+subtracts it on top of a negative `firm.deposits`.
+
+**A.25 printed:**
+`V_l ≤ ρ^DtE Σ_s P_s K_fs − L_f(t−1) + [D_f(t−1)]^− + r^{F-O}(t)[D_f(t−1)]^− − Σ_l r_l V_l`
+— the overdraft terms carry a **`+`** sign.
+
+**Sign ambiguity.** For A.22/A.40's "interest received on overdrafts" to be
+*income* to the bank, `[·]^-` must be a positive magnitude. Under that reading
+A.25's `+[D]^-` *raises* a firm's borrowing capacity when it is overdrawn, which
+is backwards — an overdraft is a liability. The implementation uses the
+economically coherent form
+`ρ^DtE Σ P_s K_fs − L_f − [D_f]^- − r^{F-O}[D_f]^- − Σ_l r_l V_l`
+(overdraft and its interest both reduce capacity), with `L_f = short + long`.
+See `systems.rs::borrower_credit_cap`. Both readings are recorded here; the
+printed `+` is treated as a sign slip.
+
 ## A.101 — VAT wedge is `1/(1+τ^VAT)`, not `1/τ^VAT`
 
 **Printed:** `C_hs(0) = (1/τ^VAT)(1 − φ^SR_h(0)) c^CPI_s Y_h(t)`.

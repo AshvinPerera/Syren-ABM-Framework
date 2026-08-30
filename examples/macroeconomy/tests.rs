@@ -445,20 +445,20 @@ fn wage_circuit_balances_each_quarter() {
 }
 
 /// A.12-A.14 NPL ratios are computed from this quarter's failures and reach the
-/// A.24 rate ARDL. `wiese_exact` bankrupts firms from the first quarter.
+/// A.24 rate ARDL. `wiese_exact`'s compounding wage bankrupts firms from ~t9.
 #[test]
 fn npl_ratios_track_bankruptcies_and_move_lending_rates() {
     let config = MacroeconomyConfig {
         scenario: Some("wiese_exact".to_owned()),
         config_path: Some(PathBuf::from("examples/macroeconomy/config.yaml")),
-        firms_per_sector: 33,
-        ticks: 8,
+        firms_per_sector: 12,
+        ticks: 16,
         ..MacroeconomyConfig::default()
     };
     let mut example = build_macroeconomy_model(config, FixtureDataProvider).unwrap();
     let mut saw_npl = false;
     let mut rate_moved = false;
-    for _ in 0..8 {
+    for _ in 0..16 {
         example.model.tick().unwrap();
         let s = macro_state(&example.model).unwrap();
         if s.npl.consumption > 0.0
@@ -481,18 +481,18 @@ fn npl_ratios_track_bankruptcies_and_move_lending_rates() {
 
 /// A.41: written-off loans leave the bank's outstanding volume, so the sum of
 /// bank loan volumes tracks the loan book every quarter -- including after a
-/// bankruptcy write-off. `wiese_exact` produces write-offs from quarter 1.
+/// bankruptcy write-off.
 #[test]
 fn bank_loan_volumes_track_the_loan_book_through_writeoffs() {
     let config = MacroeconomyConfig {
         scenario: Some("wiese_exact".to_owned()),
         config_path: Some(PathBuf::from("examples/macroeconomy/config.yaml")),
-        firms_per_sector: 33,
-        ticks: 8,
+        firms_per_sector: 12,
+        ticks: 16,
         ..MacroeconomyConfig::default()
     };
     let mut example = build_macroeconomy_model(config, FixtureDataProvider).unwrap();
-    for quarter in 1..=8 {
+    for quarter in 1..=16 {
         example.model.tick().unwrap();
         let s = macro_state(&example.model).unwrap();
         let book: f64 = s.loan_book.loans.iter().map(|l| l.outstanding).sum();

@@ -1882,8 +1882,9 @@ fn credit_market_system(
                 // of working capital without appearing anywhere in the CSV.
                 if app.borrower_kind == BUYER_FIRM {
                     if let Some(firm) = firm_index.get(app.borrower_id).map(|i| &firms[i]) {
-                        let assets =
-                            firm.short_debt + firm.long_debt + firm.overdraft + firm.equity;
+                        // A.27: L_f + E_f. The overdraft is a negative deposit
+                        // balance already inside E_f.
+                        let assets = firm.short_debt + firm.long_debt + firm.equity;
                         let roa = ratio(firm.predicted_profits, assets);
                         state.audit.firm_credit_applications += 1;
                         state.audit.firm_credit_requested += app.amount;
@@ -1953,10 +1954,13 @@ fn credit_market_system(
                             let sp = sector_prices_for_caps;
                             let cv: f64 =
                                 (0..SECTORS).map(|s| sp[s] * stocks.capital_stock[s]).sum();
-                            let dbt = firm.short_debt + firm.long_debt + firm.overdraft;
+                            let dbt = firm.short_debt + firm.long_debt;
                             let od = negative_abs(firm.deposits);
                             let dte = positive_part(
-                                state.params.debt_to_equity * cv - dbt + od + rate * od
+                                state.params.debt_to_equity * cv
+                                    - dbt
+                                    - od
+                                    - rate * od
                                     - rate * dbt,
                             );
                             let roe = positive_part(
@@ -1985,10 +1989,7 @@ fn credit_market_system(
                                 .map(|firm| {
                                     ratio(
                                         firm.predicted_profits,
-                                        firm.short_debt
-                                            + firm.long_debt
-                                            + firm.overdraft
-                                            + firm.equity,
+                                        firm.short_debt + firm.long_debt + firm.equity,
                                     ) < state.params.return_on_assets
                                 })
                                 .unwrap_or(false);
@@ -3012,10 +3013,14 @@ fn realised_accounting_system(
             // facility the paper assumes (A.25, A.40, A.80, A.89, A.123) did
             // not exist: a firm could run its deposits arbitrarily negative
             // free of charge.
+            // A negative deposit balance *is* the overdraft. This is a derived
+            // reporting field only -- no equation subtracts it *in addition to*
+            // the negative `firm.deposits` that already carries it.
             firm.overdraft = negative_abs(firm.deposits);
-            // A.93: equity is valued at prices, and includes the intermediate
-            // stock -- inventory and capital enter at price, not as bare
-            // quantities, and M is part of the total.
+            // A.93: E_f = D_f + P_f S_f + Σ P(M + K) − L_f. `D_f` appears once;
+            // a negative `firm.deposits` is the overdraft, so there is no
+            // separate `− overdraft` term (subtracting it double-counted the
+            // overdraft, turning a −10 balance into −20 of equity).
             let stock_value: f64 = (0..SECTORS)
                 .map(|s| {
                     previous_prices[s] * (stocks.intermediate_stock[s] + stocks.capital_stock[s])
@@ -3023,8 +3028,7 @@ fn realised_accounting_system(
                 .sum();
             firm.equity = firm.deposits + firm.price * firm.inventory + stock_value
                 - firm.short_debt
-                - firm.long_debt
-                - firm.overdraft;
+                - firm.long_debt;
             if firm.deposits < 0.0 && firm.equity < 0.0 {
                 firm.bankrupt = true;
                 // A.41: the lending bank appropriates whatever is left as a
@@ -4899,39 +4903,38 @@ fn borrower_credit_cap(
                 let capital_value: f64 = (0..SECTORS)
                     .map(|s| sector_prices[s] * stocks.capital_stock[s])
                     .sum();
-                let debt = firm.short_debt + firm.long_debt + firm.overdraft;
+                // `L_f` is firm *loans* only: short + long. The overdraft is
+                // `[D_f]^-` -- a negative deposit balance, already inside A.93
+                // equity -- and enters A.25 as its own `- overdraft
+                // - r^{F-O} overdraft` obligation, not as part of `L_f`.
+                let debt = firm.short_debt + firm.long_debt;
                 let overdraft = negative_abs(firm.deposits);
-                // A.3.3 sets the firm overdraft rate equal to the short-term
-                // firm loan rate, which is the rate on offer here. Interest due
-                // is approximated as `rate * debt` rather than summed per loan,
-                // because the per-loan rates live in the loan book and this
-                // screen runs before it is consulted.
+                // A.3.3: the firm overdraft rate equals the short-term firm-loan
+                // rate, which is the rate on offer here. Interest is approximated
+                // as `rate * L_f` (per-loan rates live in the loan book; C5
+                // refines this).
                 let interest = rate * debt;
-                // A.25, debt-to-equity:
-                //   V_l <= rho^DtE * sum_s P_s K_fs - L_f(t-1) + [D_f(t-1)]^-
-                //          + r^F-O [D_f(t-1)]^- - sum_l r_l V_l
-                // No `+ firm.equity` term: A.25 does not carry one, and adding
-                // it would double-count the capital stock that A.93 equity
-                // already contains.
+                // A.25, debt-to-equity (economically coherent reading -- see
+                // errata.md): an overdraft is debt and its interest is an
+                // obligation, so both reduce borrowing capacity.
+                //   V_l <= rho^DtE sum_s P_s K_fs - L_f - [D_f]^- - r^{F-O}[D_f]^-
+                //          - sum_l r_l V_l
                 let dte_cap = positive_part(
-                    state.params.debt_to_equity * capital_value - debt
-                        + overdraft
-                        + rate * overdraft
+                    state.params.debt_to_equity * capital_value
+                        - debt
+                        - overdraft
+                        - rate * overdraft
                         - interest,
                 );
                 // A.26, return-on-equity:
                 //   V_l <= sum_s P_s K_fs + D_f(t-1) - L_f(t-1) - Pi_f/rho^RoE
-                // The old form was `Pi_f/rho^RoE - debt`: the profit term's sign
-                // was inverted and the capital stock and deposits were missing
-                // entirely, so a *more* profitable firm was granted *less*
-                // credit and a firm with no predicted profit got the largest
-                // cap of all.
+                // `D_f` (which is negative when overdrawn) carries the overdraft.
                 let roe_cap = positive_part(
                     capital_value + firm.deposits
                         - debt
                         - firm.predicted_profits / state.params.return_on_equity.max(1e-9),
                 );
-                // A.27.
+                // A.27: Pi_f / (L_f + E_f). The overdraft is inside E_f already.
                 let roa_ok = ratio(firm.predicted_profits, debt + firm.equity)
                     >= state.params.return_on_assets;
                 if roa_ok {
