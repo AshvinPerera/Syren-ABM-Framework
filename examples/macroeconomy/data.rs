@@ -562,6 +562,13 @@ pub fn synthetic_population(
     // ---- 4. Firms ------------------------------------------------------
     let account_template = GovernmentAccount::default();
     let production_tax = account_template.production_tax_by_sector[0];
+    // A.50: `w_f(0)` is set from labour *compensation* (ESA D.1 = wages plus
+    // employers' social contributions). The employer contribution tau^SIF is
+    // paid on top of the wage bill (A.89, B6), so the wage bill itself is
+    // LABOUR_SHARE of output net of it, keeping total labour cost at
+    // LABOUR_SHARE and the SAM closed.
+    let tau_sif = account_template.social_insurance_firm_rate;
+    let wage_bill_share = LABOUR_SHARE / (1.0 + tau_sif);
     let mut firms = Vec::with_capacity(firm_count as usize);
     let mut firm_stocks = Vec::with_capacity(firm_count as usize);
     let mut firm_stock_baselines = Vec::with_capacity(firm_count as usize);
@@ -598,17 +605,17 @@ pub fn synthetic_population(
             work_effort,
             initial_work_effort: work_effort,
             // A.50 makes the *total* wage bill proportional to headcount; this
-            // field is the per-worker rate.
-            wage: LABOUR_SHARE * output / headcount as f64,
+            // field is the per-worker rate, net of the employer contribution.
+            wage: wage_bill_share * output / headcount as f64,
             // `w_bar_f(0) = w_f(0)`: phi^WE(0) is 1 by construction, so the
             // base wage and the paid wage coincide at initialisation.
-            base_wage: LABOUR_SHARE * output / headcount as f64,
+            base_wage: wage_bill_share * output / headcount as f64,
             // A.50: the *total* opening wage bill, `w_f(0) = Σ_{i∈I_f} w_i(0)`.
             // Read by `firm_wage_bill` before the first labour market has run.
-            wage_bill: LABOUR_SHARE * output,
+            wage_bill: wage_bill_share * output,
             wage_growth_factor: 1.0,
             // A.71 base: `w_f(0) / Σ_i H_i(0)`, with `H_i(0) = 1` (A.128).
-            previous_wage_per_labour: LABOUR_SHARE * output / headcount as f64,
+            previous_wage_per_labour: wage_bill_share * output / headcount as f64,
             labour_input_sum: headcount as f64,
             production: output,
             previous_production: output,

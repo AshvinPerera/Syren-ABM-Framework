@@ -1076,6 +1076,7 @@ fn planning_and_production_system(
             // not the balance after this quarter's flows.
             let predicted_deposit_change = production_value
                 - firm_wage_bill(firm)
+                - account.social_insurance_firm_rate * firm_wage_bill(firm)
                 - account.corporate_tax_rate * positive_part(firm.predicted_profits)
                 - overdraft_rate * negative_abs(firm.opening_deposits)
                 + central_bank_rate * positive_part(firm.opening_deposits)
@@ -2999,7 +3000,14 @@ fn realised_accounting_system(
             let deposit_interest_cost = overdraft_rate
                 * negative_abs(firm.opening_deposits)
                 - policy_rate * positive_part(firm.opening_deposits);
+            // B6 / A.98 erratum: the firm pays the employer social contribution
+            // tau^SIF on its wage bill (A.50 defines w_f from labour
+            // *compensation*). Without this the government collected tau^SIF
+            // from nobody.
+            let employer_social_contribution =
+                account.social_insurance_firm_rate * firm_wage_bill(firm);
             firm.costs = firm_wage_bill(firm)
+                + employer_social_contribution
                 + intermediate_purchases
                 + production_tax
                 + capital_purchases
@@ -3717,6 +3725,22 @@ fn realised_accounting_system(
             .filter(|i| i.labour_status == LABOUR_EMPLOYED)
             .map(|i| i.wage)
             .sum();
+        // B6 full wage circuit. `individual.income` was CPI-scaled in planning
+        // with `previous_aggregates.cpi` (the priority-10 value), so the firm
+        // and government legs are scaled by the same factor to compare.
+        let tau_sif = account.social_insurance_firm_rate;
+        let tau_siw = account.social_insurance_worker_rate;
+        let tau_inc = account.income_tax_rate;
+        let wage_cpi = state.previous_aggregates.cpi;
+        let wf_total = firms.iter().map(firm_wage_bill).sum::<f64>();
+        state.audit.firm_labour_cost_total = wage_cpi * wf_total * (1.0 + tau_sif);
+        state.audit.individual_labour_income_total = individuals
+            .iter()
+            .filter(|i| i.labour_status == LABOUR_EMPLOYED)
+            .map(|i| i.income)
+            .sum();
+        state.audit.gov_labour_tax_total =
+            wage_cpi * wf_total * (tau_sif + tau_siw + tau_inc * (1.0 - tau_siw));
         state.audit.firm_trace.clear();
         if state.policy.trace {
             for (firm, stocks) in firms.iter().zip(firm_stocks.iter()) {

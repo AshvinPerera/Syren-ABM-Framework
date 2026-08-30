@@ -785,6 +785,15 @@ pub struct MarketAudit {
     /// (`Σ_f w_f(t)`) each quarter -- the firm cost leg and the household income
     /// leg of the wage flow are the same money.
     pub individual_wage_total: f64,
+    /// B6 full wage circuit (A.89 / A.98 / A.133): total labour cost firms pay
+    /// out `Σ_f w_f(t)(1 + τ^SIF)`, net wage income employed individuals
+    /// receive `Σ_{i emp} Y_i(t)`, and the government's labour-tax receipts
+    /// `P^CPI(t) Σ w_i (τ^SIF + τ^SIW + τ^INC(1-τ^SIW))`. household + government
+    /// legs equal `P^CPI` times the firm leg (the A.89/A.133 CPI asymmetry is
+    /// in the paper -- see errata.md).
+    pub firm_labour_cost_total: f64,
+    pub individual_labour_income_total: f64,
+    pub gov_labour_tax_total: f64,
     pub firms_bankrupt: u32,
     pub households_bankrupt: u32,
     /// A.7.3: properties taken by banks from bankrupt households this quarter,
@@ -916,6 +925,9 @@ impl Default for MarketAudit {
             unemployment_benefit: 0.0,
             average_wage: 0.0,
             individual_wage_total: 0.0,
+            firm_labour_cost_total: 0.0,
+            individual_labour_income_total: 0.0,
+            gov_labour_tax_total: 0.0,
             firms_bankrupt: 0,
             households_bankrupt: 0,
             repossessed_properties: 0,

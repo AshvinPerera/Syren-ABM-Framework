@@ -445,37 +445,44 @@ fn wage_circuit_balances_each_quarter() {
 }
 
 /// A.12-A.14 NPL ratios are computed from this quarter's failures and reach the
-/// A.24 rate ARDL. `wiese_exact`'s compounding wage bankrupts firms from ~t9.
+/// A.12-A.14 -> A.24: household bankruptcies (with mortgage debt still
+/// outstanding) register non-zero NPL ratios, which move the mortgage rate
+/// through the ARDL. `household_insolvency` bankrupts households from ~t16.
 #[test]
 fn npl_ratios_track_bankruptcies_and_move_lending_rates() {
     let config = MacroeconomyConfig {
-        scenario: Some("wiese_exact".to_owned()),
+        scenario: Some("household_insolvency".to_owned()),
         config_path: Some(PathBuf::from("examples/macroeconomy/config.yaml")),
         firms_per_sector: 12,
-        ticks: 16,
+        ticks: 24,
         ..MacroeconomyConfig::default()
     };
     let mut example = build_macroeconomy_model(config, FixtureDataProvider).unwrap();
     let mut saw_npl = false;
+    let mut saw_bankruptcy = false;
     let mut rate_moved = false;
-    for _ in 0..16 {
+    for _ in 0..24 {
         example.model.tick().unwrap();
         let s = macro_state(&example.model).unwrap();
+        if s.audit.households_bankrupt > 0 {
+            saw_bankruptcy = true;
+        }
         if s.npl.consumption > 0.0
             || s.npl.mortgage > 0.0
             || s.npl.firm_by_sector.iter().any(|v| *v > 0.0)
         {
             saw_npl = true;
         }
-        // A.3.2 opens short_firm_rate at 0.02; the ARDL should have moved it.
-        if (s.audit.mean_short_firm_rate - 0.02).abs() > 1e-9 {
+        // A.3.2 opens mortgage_rate at 0.035; the ARDL should have moved it.
+        if (s.audit.mean_mortgage_rate - 0.035).abs() > 1e-9 {
             rate_moved = true;
         }
     }
-    assert!(saw_npl, "A.12-A.14 recorded no NPL despite forced bankruptcies");
+    assert!(saw_bankruptcy, "no household bankruptcies produced");
+    assert!(saw_npl, "A.12-A.14 recorded no NPL despite bankruptcies with debt");
     assert!(
         rate_moved,
-        "A.24 lending rate never moved off its initial value"
+        "A.24 mortgage rate never moved off its initial value"
     );
 }
 
@@ -485,14 +492,14 @@ fn npl_ratios_track_bankruptcies_and_move_lending_rates() {
 #[test]
 fn bank_loan_volumes_track_the_loan_book_through_writeoffs() {
     let config = MacroeconomyConfig {
-        scenario: Some("wiese_exact".to_owned()),
+        scenario: Some("household_insolvency".to_owned()),
         config_path: Some(PathBuf::from("examples/macroeconomy/config.yaml")),
         firms_per_sector: 12,
-        ticks: 16,
+        ticks: 24,
         ..MacroeconomyConfig::default()
     };
     let mut example = build_macroeconomy_model(config, FixtureDataProvider).unwrap();
-    for quarter in 1..=16 {
+    for quarter in 1..=24 {
         example.model.tick().unwrap();
         let s = macro_state(&example.model).unwrap();
         let book: f64 = s.loan_book.loans.iter().map(|l| l.outstanding).sum();
@@ -800,6 +807,34 @@ fn mortgages_are_all_or_nothing() {
                 "{scenario:?} quarter {quarter}: a partial mortgage was booked"
             );
         }
+    }
+}
+
+/// B6 / A.98: the employer contribution tau^SIF is now paid by firms. The full
+/// wage circuit closes -- what firms pay out for labour (net of the A.89/A.133
+/// CPI asymmetry, which is in the paper) equals household net wage income plus
+/// the government's labour-tax receipts.
+#[test]
+fn full_wage_circuit_balances() {
+    let mut example = fixture();
+    for quarter in 1..=10 {
+        example.model.tick().unwrap();
+        // Quarter 1's CPI anchor is the MacroEnvironment::new default (1.0),
+        // not the initial-state CPI planning actually used; from quarter 2 the
+        // history rotation makes previous_aggregates.cpi and planning's CPI
+        // coincide.
+        if quarter == 1 {
+            continue;
+        }
+        let s = macro_state(&example.model).unwrap();
+        let firm_leg = s.audit.firm_labour_cost_total;
+        let household_leg = s.audit.individual_labour_income_total;
+        let government_leg = s.audit.gov_labour_tax_total;
+        assert!(firm_leg > 0.0, "no labour cost at quarter {quarter}");
+        assert!(
+            (firm_leg - household_leg - government_leg).abs() <= 1e-6 * firm_leg,
+            "quarter {quarter}: firm {firm_leg} vs household {household_leg} + gov {government_leg}"
+        );
     }
 }
 

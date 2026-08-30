@@ -53,11 +53,23 @@ scenarios:
   low_ltv_squeeze:
     mortgage_ltv: 0.25
 
+  # Credit-driven collapse: A.27 is disabled (return_on_assets negative) so the
+  # credit market stays open, and the wage rule compounds, so firms borrow to
+  # cover the widening wage bill and then default *with debt outstanding* --
+  # the case A.12-A.14 non-performing-loan ratios exist for.
+  credit_default_cascade:
+    return_on_assets: -1.0
+    wage_effort_on_base: false
+    theta_dividend: 0.0
+
   # Forces household insolvency: consumption is pinned at three times the
   # smoothed history and the financial-asset return is a heavy drain, so
   # deposits go negative and net wealth follows. Used to exercise the A.7.3
   # bankruptcy / repossession path; not a plausible economy.
   household_insolvency:
-    phi_consumption_history: 3.0
-    financial_asset_income_phi: -0.9
-    other_real_asset_depreciation_rate: 0.9
+    phi_consumption_history: 4.0
+    financial_asset_income_phi: -0.95
+    other_real_asset_depreciation_rate: 0.95
+    sale_price_reduction_probability: 0.95
+    sale_price_reduction_mu: 3.2
+    owner_stay_probability: 0.2
