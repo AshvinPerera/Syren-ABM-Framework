@@ -63,6 +63,11 @@ pub struct Firm {
     pub granted_short_loan: f64,
     pub granted_long_loan: f64,
     pub deposits: f64,
+    /// `D_f(t−1)`: the deposit balance snapshotted at the start of the quarter
+    /// (priority 30), before the credit market and loan settlement touch it.
+    /// A.80's prediction and A.89's realised deposit/overdraft interest both
+    /// read this.
+    pub opening_deposits: f64,
     pub short_debt: f64,
     pub long_debt: f64,
     pub overdraft: f64,
@@ -265,6 +270,7 @@ impl Default for Firm {
             granted_short_loan: 0.0,
             granted_long_loan: 0.0,
             deposits: 0.0,
+            opening_deposits: 0.0,
             short_debt: 0.0,
             long_debt: 0.0,
             overdraft: 0.0,

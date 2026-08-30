@@ -701,6 +701,7 @@ pub fn synthetic_population(
         firm.short_debt = 0.35 * debt;
         firm.long_debt = 0.65 * debt;
         firm.deposits = total_firm_deposits * surplus_share;
+        firm.opening_deposits = firm.deposits;
         // A.58: profits are output less A.57 costs, not a chosen fraction.
         firm.profits = firm.price * firm.production
             - (firm.unit_cost * firm.production + 0.02 * firm.short_debt + 0.03 * firm.long_debt);

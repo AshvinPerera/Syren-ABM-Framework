@@ -722,6 +722,10 @@ pub struct MarketAudit {
     pub cost_capital: f64,
     pub cost_production_tax: f64,
     pub cost_interest: f64,
+    /// A.89 `+ r^{F-O}[D_f(t-1)]^- - r(t)[D_f(t-1)]^+`, summed over firms:
+    /// overdraft interest paid less deposit interest earned. Negative while the
+    /// firm sector holds net positive deposits.
+    pub cost_deposit_interest: f64,
     /// A.44 bail-ins executed and total equity moved between banks.
     pub bank_bail_ins: u32,
     pub bank_bail_in_amount: f64,
@@ -868,6 +872,7 @@ impl Default for MarketAudit {
             cost_capital: 0.0,
             cost_production_tax: 0.0,
             cost_interest: 0.0,
+            cost_deposit_interest: 0.0,
             bank_bail_ins: 0,
             bank_bail_in_amount: 0.0,
             housing_transfer_value: 0.0,

@@ -360,6 +360,9 @@ fn target_setting_system(
             .build()?;
         ecs.for_each::<(Write<Firm>, Write<FirmStocks>), _>(firm_query, |(firm, stocks)| {
             let sector = firm.sector as usize;
+            // `D_f(t-1)` for A.80's prediction and A.89's realised interest,
+            // snapshotted before the credit market and loan settlement move it.
+            firm.opening_deposits = firm.deposits;
             // A.59's case condition, which A.74 shares: apply the idiosyncratic
             // growth term only when the firm faced excess demand *and* priced
             // at or above its sector average, or faced excess supply *and*
@@ -1069,11 +1072,13 @@ fn planning_and_production_system(
             } else {
                 central_bank_rate
             };
+            // A.80's interest terms are on `D_f(t-1)` -- the opening balance,
+            // not the balance after this quarter's flows.
             let predicted_deposit_change = production_value
                 - firm_wage_bill(firm)
                 - account.corporate_tax_rate * positive_part(firm.predicted_profits)
-                - overdraft_rate * negative_abs(firm.deposits)
-                + central_bank_rate * positive_part(firm.deposits)
+                - overdraft_rate * negative_abs(firm.opening_deposits)
+                + central_bank_rate * positive_part(firm.opening_deposits)
                 - loan_interest_due
                 - account_production_tax(&accounts, sector) * production_value
                 - loan_instalment_due;
@@ -2823,6 +2828,20 @@ fn realised_accounting_system(
         // are dense, so the accumulators are Vecs.
         let mut intermediate_by_firm = vec![0.0; firms.len()];
         let mut capital_by_firm = vec![0.0; firms.len()];
+        // A.89 / A.3.3: the firm overdraft rate equals its bank's short-term
+        // firm-loan rate; the deposit rate equals the policy rate.
+        let firm_overdraft_rate_by_firm = {
+            let bank_rate = RowIndex::build(&banks, |bank| bank.id);
+            firms
+                .iter()
+                .map(|firm| {
+                    bank_rate
+                        .get(firm.bank_id)
+                        .map(|p| banks[p].short_firm_rate)
+                        .unwrap_or(policy_rate)
+                })
+                .collect::<Vec<f64>>()
+        };
         // A.65/A.71: `Σ_{i∈I_f} H_i` over the workforce this quarter closed with.
         let mut labour_input_by_firm = vec![0.0f64; firms.len()];
         for individual in &individuals {
@@ -2882,6 +2901,7 @@ fn realised_accounting_system(
         let sum_cost_capital = ParallelSumF64::new();
         let sum_cost_production_tax = ParallelSumF64::new();
         let sum_cost_interest = ParallelSumF64::new();
+        let sum_cost_deposit_interest = ParallelSumF64::new();
         let sum_dividend_pool = ParallelSumF64::new();
         let write_offs = Mutex::new(write_offs);
         let params = state.params.clone();
@@ -2954,17 +2974,29 @@ fn realised_accounting_system(
                 .copied()
                 .unwrap_or(0.0);
             let loan_interest_cost = loan_settlement.firm_interest(firm.id);
+            // A.89: `+ r^{F-O}[D_f(t-1)]^- - r(t)[D_f(t-1)]^+`. Interest paid on
+            // the opening overdraft, less interest earned on the opening
+            // positive balance. Both terms were missing from realised costs.
+            let overdraft_rate = firm_overdraft_rate_by_firm
+                .get(firm.id as usize)
+                .copied()
+                .unwrap_or(policy_rate);
+            let deposit_interest_cost = overdraft_rate
+                * negative_abs(firm.opening_deposits)
+                - policy_rate * positive_part(firm.opening_deposits);
             firm.costs = firm_wage_bill(firm)
                 + intermediate_purchases
                 + production_tax
                 + capital_purchases
-                + loan_interest_cost;
+                + loan_interest_cost
+                + deposit_interest_cost;
             // A.90/A.89 term breakdown -- diagnostic only, see MarketAudit.
             sum_cost_wages.add(firm_wage_bill(firm));
             sum_cost_intermediate.add(intermediate_purchases);
             sum_cost_capital.add(capital_purchases);
             sum_cost_production_tax.add(production_tax);
             sum_cost_interest.add(loan_interest_cost);
+            sum_cost_deposit_interest.add(deposit_interest_cost);
             sum_profit_costs.add(firm.costs);
             // A.77 -- per-unit, from technology coefficients and prices. Not
             // `firm.costs / production`: that numerator includes restocking
@@ -3086,6 +3118,7 @@ fn realised_accounting_system(
         state.audit.cost_capital = sum_cost_capital.total();
         state.audit.cost_production_tax = sum_cost_production_tax.total();
         state.audit.cost_interest = sum_cost_interest.total();
+        state.audit.cost_deposit_interest = sum_cost_deposit_interest.total();
 
         let household_income_total: f64 = households.iter().map(|h| positive_part(h.income)).sum();
         let household_count_f = households.len().max(1) as f64;

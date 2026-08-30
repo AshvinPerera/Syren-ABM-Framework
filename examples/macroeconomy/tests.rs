@@ -720,6 +720,35 @@ fn phi_m_is_one_and_stock_flow_gap_is_small() {
     }
 }
 
+/// A.89: firm costs carry `+ r^{F-O}[D_f(t-1)]^- - r(t)[D_f(t-1)]^+`. With the
+/// firm sector holding net positive deposits, the term is a (negative) net
+/// interest credit that was entirely absent from realised costs before.
+#[test]
+fn firm_costs_carry_deposit_and_overdraft_interest() {
+    let mut example = build_macroeconomy_model(
+        MacroeconomyConfig {
+            firms_per_sector: 33,
+            ticks: 12,
+            ..MacroeconomyConfig::default()
+        },
+        FixtureDataProvider,
+    )
+    .unwrap();
+    let mut saw_term = false;
+    for _ in 0..12 {
+        example.model.tick().unwrap();
+        let s = macro_state(&example.model).unwrap();
+        assert!(s.audit.cost_deposit_interest.is_finite());
+        if s.audit.cost_deposit_interest.abs() > 1e-6 {
+            saw_term = true;
+        }
+    }
+    assert!(
+        saw_term,
+        "A.89 deposit/overdraft interest term never contributed to firm costs"
+    );
+}
+
 #[test]
 fn named_equation_helpers_match_paper_arithmetic() {
     assert!((firm_target_demand_a60(0.1, 0.5, 0.2, 100.0) - 121.0).abs() < 1e-9);
