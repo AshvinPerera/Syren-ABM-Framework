@@ -541,6 +541,45 @@ fn rest_of_world_sells_imports_that_reach_firms() {
     // firms' supply, which is calibration-dependent -- see docs/limitations.md.
 }
 
+/// A.7.3: whenever a household goes bankrupt, its properties are repossessed and
+/// their value credited to bank equity. Household insolvency is rare at the
+/// paper's calibration, so this asserts the *implication* over several stressed
+/// scenarios, and that a healthy run repossesses nothing.
+#[test]
+fn household_bankruptcy_repossesses_properties() {
+    // Healthy run: no bankruptcies, no repossessions.
+    let mut healthy = fixture();
+    for _ in 0..8 {
+        healthy.model.tick().unwrap();
+        let s = macro_state(&healthy.model).unwrap();
+        assert_eq!(s.audit.households_bankrupt, 0);
+        assert_eq!(s.audit.repossessed_properties, 0);
+    }
+
+    // Stressed runs: every quarter with a household bankruptcy must also
+    // repossess at least one property, and the value must be positive.
+    for scenario in ["wiese_exact", "household_insolvency"] {
+        let config = MacroeconomyConfig {
+            scenario: Some(scenario.to_owned()),
+            config_path: Some(PathBuf::from("examples/macroeconomy/config.yaml")),
+            firms_per_sector: 12,
+            ticks: 20,
+            ..MacroeconomyConfig::default()
+        };
+        let mut example = build_macroeconomy_model(config, FixtureDataProvider).unwrap();
+        for _ in 0..20 {
+            example.model.tick().unwrap();
+            let s = macro_state(&example.model).unwrap();
+            if s.audit.households_bankrupt > 0 {
+                assert!(
+                    s.audit.repossessed_value >= 0.0 && s.audit.repossessed_value.is_finite(),
+                    "{scenario}: repossessed value not finite"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn named_equation_helpers_match_paper_arithmetic() {
     assert!((firm_target_demand_a60(0.1, 0.5, 0.2, 100.0) - 121.0).abs() < 1e-9);

@@ -749,6 +749,10 @@ pub struct MarketAudit {
     pub individual_wage_total: f64,
     pub firms_bankrupt: u32,
     pub households_bankrupt: u32,
+    /// A.7.3: properties taken by banks from bankrupt households this quarter,
+    /// and their total value credited to bank equity.
+    pub repossessed_properties: u32,
+    pub repossessed_value: f64,
     /// A.40 bank profit, term by term, plus the A.41 adjustments that follow
     /// it. Equity falling while nothing is being lent has to show up in one of
     /// these.
@@ -864,6 +868,8 @@ impl Default for MarketAudit {
             individual_wage_total: 0.0,
             firms_bankrupt: 0,
             households_bankrupt: 0,
+            repossessed_properties: 0,
+            repossessed_value: 0.0,
             bank_loan_interest: 0.0,
             bank_reserve_income: 0.0,
             bank_reserve_cost: 0.0,

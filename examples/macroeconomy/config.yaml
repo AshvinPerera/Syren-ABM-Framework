@@ -46,3 +46,12 @@ scenarios:
   # cause of the collapse.
   roa_quarterly:
     return_on_assets: 0.0125
+
+  # Forces household insolvency: consumption is pinned at three times the
+  # smoothed history and the financial-asset return is a heavy drain, so
+  # deposits go negative and net wealth follows. Used to exercise the A.7.3
+  # bankruptcy / repossession path; not a plausible economy.
+  household_insolvency:
+    phi_consumption_history: 3.0
+    financial_asset_income_phi: -0.9
+    other_real_asset_depreciation_rate: 0.9

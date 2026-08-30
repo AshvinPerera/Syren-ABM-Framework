@@ -55,6 +55,17 @@ struct BadDebt {
     mortgage_npl_amount: f64,
 }
 
+/// A bankrupt household's property repossession (A.7.3). The bank takes every
+/// property the household owned; the residence only if a mortgage was still
+/// being paid on it.
+#[derive(Clone, Copy, Debug)]
+struct HouseholdRepossession {
+    household_id: u32,
+    bank_id: u32,
+    residence_id: u32,
+    seize_residence: bool,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct MacroComponentIds {
     pub firm: ComponentID,
@@ -2168,6 +2179,21 @@ fn housing_completion_system(
             properties[property_idx].occupant_household_id = purchase.household_id;
             properties[property_idx].market_status = PROPERTY_OWNER_OCCUPIED;
             properties[property_idx].value = purchase.price;
+            // Record the mortgage lender so A.7.3 repossession has a destination
+            // bank; NOT_LINKED when the purchase needed no mortgage.
+            properties[property_idx].mortgage_bank_id = if purchase.mortgage_required <= 1e-9 {
+                NOT_LINKED
+            } else {
+                grants
+                    .iter()
+                    .find(|grant| {
+                        grant.borrower_kind == BUYER_HOUSEHOLD
+                            && grant.borrower_id == purchase.household_id
+                            && grant.loan_class == LOAN_MORTGAGE
+                    })
+                    .map(|grant| grant.bank_id)
+                    .unwrap_or(NOT_LINKED)
+            };
             state.audit.housing_sales += 1;
             buffers.emit(
                 messages.property_transfer,
@@ -2599,7 +2625,8 @@ fn realised_accounting_system(
     access.read.set(ids.individual);
     access.read.set(ids.government_entity);
     access.read.set(ids.central_bank);
-    access.read.set(ids.property);
+    // A.7.3: a bankrupt household's properties are repossessed by its bank.
+    access.write.set(ids.property);
     access.read.set(ids.rest_of_world);
     access.consumes.insert(phases.goods_done.channel_id());
     access.consumes.insert(messages.goods_receipt.channel_id());
@@ -2638,7 +2665,7 @@ fn realised_accounting_system(
         let mut accounts = collect_rows_by(ecs, |row: &GovernmentAccount| row.id)?;
         let governments = collect_rows_by(ecs, |row: &GovernmentEntity| row.id)?;
         let central_banks = collect_rows_by(ecs, |row: &CentralBank| row.id)?;
-        let properties = collect_rows_by(ecs, |row: &Property| row.id)?;
+        let mut properties = collect_rows_by(ecs, |row: &Property| row.id)?;
         let rows = collect_rows_by(ecs, |row: &RestOfWorld| row.id)?;
         let policy_rate = central_banks
             .first()
@@ -2915,6 +2942,7 @@ fn realised_accounting_system(
             }
         })?;
         let mut write_offs = write_offs.into_inner().unwrap();
+        let mut household_repossessions: Vec<HouseholdRepossession> = Vec::new();
         // Re-read after the in-place pass: the aggregates below need this
         // quarter's closed rows, not the opening ones.
         let firms = collect_rows_by(ecs, |row: &Firm| row.id)?;
@@ -3046,31 +3074,43 @@ fn realised_accounting_system(
                 - household.mortgage_debt;
             if household.net_wealth < 0.0 && household.deposits < 0.0 {
                 household.bankrupt = true;
-                // A.41 / A.7.3, same treatment as a bankrupt firm.
-                write_offs.push(BadDebt {
-                    bank_id: household.bank_id,
-                    borrower_kind: BUYER_HOUSEHOLD,
-                    borrower_id: household.id,
-                    deposits_seized: positive_part(household.deposits),
-                    loans_lost: household.consumption_debt + household.mortgage_debt,
-                    sector: 0,
-                    firm_npl_amount: 0.0,
-                    consumption_npl_amount: household.consumption_debt,
-                    mortgage_npl_amount: household.mortgage_debt,
-                });
                 // A.7.3: "The banks receive all of the households' financial
                 // wealth, as well as its other owned properties. The remaining
                 // debt and deposit overdrafts are written off. If the household
                 // is in the process of paying off a mortgage for its current
                 // residence, the bank takes the residence, and the household
                 // will seek to rent or buy in the next iteration."
+                let mortgage_at_failure = household.mortgage_debt;
+                let seize_residence = mortgage_at_failure > 1e-9;
+                // Deposits are negative by construction here; the seizable
+                // financial wealth is the positive part of other financial
+                // assets. (`positive_part(deposits)` was structurally always 0.)
+                write_offs.push(BadDebt {
+                    bank_id: household.bank_id,
+                    borrower_kind: BUYER_HOUSEHOLD,
+                    borrower_id: household.id,
+                    deposits_seized: positive_part(household.other_financial_assets),
+                    loans_lost: household.consumption_debt + household.mortgage_debt,
+                    sector: 0,
+                    firm_npl_amount: 0.0,
+                    consumption_npl_amount: household.consumption_debt,
+                    mortgage_npl_amount: household.mortgage_debt,
+                });
+                household_repossessions.push(HouseholdRepossession {
+                    household_id: household.id,
+                    bank_id: household.bank_id,
+                    residence_id: household.residence_property_id,
+                    seize_residence,
+                });
                 household.consumption_debt = 0.0;
                 household.mortgage_debt = 0.0;
                 household.deposits = 0.0;
                 household.other_financial_assets = 0.0;
                 household.property_wealth = 0.0;
-                household.owns_residence = false;
-                household.residence_property_id = NOT_LINKED;
+                if seize_residence {
+                    household.owns_residence = false;
+                    household.residence_property_id = NOT_LINKED;
+                }
             }
             // Dividends are allocated by income share, following Poledna C.2's
             // use of income as the proxy for a household's ownership stake.
@@ -3084,6 +3124,44 @@ fn realised_accounting_system(
             history.income_history.rotate_left(1);
             history.income_history[1] = household.income;
             household.previous_income = household.income;
+        }
+
+        // A.7.3: repossess the bankrupt households' properties. The bank takes
+        // every property owned, and the residence too if it was mortgaged; the
+        // value is credited to the bank's equity alongside the seized deposits.
+        let bank_seized_capacity = banks
+            .iter()
+            .map(|bank| bank.id as usize + 1)
+            .max()
+            .unwrap_or(0);
+        let mut bank_property_seized = vec![0.0f64; bank_seized_capacity];
+        state.audit.repossessed_properties = 0;
+        state.audit.repossessed_value = 0.0;
+        for repo in &household_repossessions {
+            for property in properties.iter_mut() {
+                if property.owner_household_id != repo.household_id {
+                    continue;
+                }
+                if property.id == repo.residence_id && !repo.seize_residence {
+                    continue;
+                }
+                state.audit.repossessed_properties += 1;
+                state.audit.repossessed_value += property.value;
+                // The mortgage lender takes a mortgaged property; the
+                // household's own bank takes an unmortgaged one.
+                let taking_bank = if property.mortgage_bank_id != NOT_LINKED {
+                    property.mortgage_bank_id
+                } else {
+                    repo.bank_id
+                };
+                if let Some(slot) = bank_property_seized.get_mut(taking_bank as usize) {
+                    *slot += property.value;
+                }
+                property.owner_household_id = NOT_LINKED;
+                property.occupant_household_id = NOT_LINKED;
+                property.market_status = PROPERTY_FOR_SALE;
+                property.mortgage_bank_id = NOT_LINKED;
+            }
         }
 
         let total_wages = firms.iter().map(firm_wage_bill).sum::<f64>();
@@ -3272,7 +3350,11 @@ fn realised_accounting_system(
                 .iter()
                 .filter(|debt| debt.bank_id == bank.id)
                 .map(|debt| debt.deposits_seized)
-                .sum();
+                .sum::<f64>()
+                + bank_property_seized
+                    .get(bank.id as usize)
+                    .copied()
+                    .unwrap_or(0.0);
             let lost: f64 = write_offs
                 .iter()
                 .filter(|debt| debt.bank_id == bank.id)
@@ -3567,6 +3649,7 @@ fn realised_accounting_system(
         write_rows(ecs, household_histories, |row: &HouseholdHistory| row.id)?;
         write_rows(ecs, banks, |bank: &Bank| bank.id)?;
         write_rows(ecs, accounts, |account: &GovernmentAccount| account.id)?;
+        write_rows(ecs, properties, |property: &Property| property.id)?;
         state.push_phase("realised_accounting");
         set_phase_and_state(ecs, env_boundary, phases.accounting_done, state)
     })
