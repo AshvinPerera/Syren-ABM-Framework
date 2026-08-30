@@ -1775,7 +1775,14 @@ fn housing_preclear_system(
         for household_idx in renters {
             let household = &mut households[household_idx];
             if let Some(property_idx) = for_rent.nearest(household.desired_rent) {
-                if properties[property_idx].owner_household_id == household.id {
+                // A property is claimed by at most one renter per quarter. The
+                // price index is best-effort (a rent that moved between insert
+                // and remove can leave a stale entry), so the market_status
+                // check is the authority.
+                if properties[property_idx].market_status != PROPERTY_FOR_RENT
+                    || properties[property_idx].owner_household_id == household.id
+                {
+                    for_rent.remove(properties[property_idx].rent, property_idx);
                     continue;
                 }
                 let property = &mut properties[property_idx];
@@ -3368,10 +3375,12 @@ fn realised_accounting_system(
                 household.deposits = 0.0;
                 household.other_financial_assets = 0.0;
                 household.property_wealth = 0.0;
-                if seize_residence {
-                    household.owns_residence = false;
-                    household.residence_property_id = NOT_LINKED;
-                }
+                // A.7.3: a bankrupt household loses its home and "will seek to
+                // rent or buy in the next iteration" -- whether the residence
+                // was owned (seized by the bank, above) or rented (the
+                // repossession pass vacates the tenancy).
+                household.owns_residence = false;
+                household.residence_property_id = NOT_LINKED;
             }
             // Dividends are allocated by income share, following Poledna C.2's
             // use of income as the proxy for a household's ownership stake.
@@ -3399,6 +3408,22 @@ fn realised_accounting_system(
         state.audit.repossessed_properties = 0;
         state.audit.repossessed_value = 0.0;
         for repo in &household_repossessions {
+            // A.7.3: if the residence was a tenancy, release it back to the
+            // rental market (the household no longer occupies anything).
+            if repo.residence_id != NOT_LINKED {
+                if let Some(idx) = properties.iter().position(|p| p.id == repo.residence_id) {
+                    let p = &mut properties[idx];
+                    if p.owner_household_id != repo.household_id
+                        && p.occupant_household_id == repo.household_id
+                    {
+                        p.occupant_household_id = NOT_LINKED;
+                        if p.owner_household_id != NOT_LINKED {
+                            p.market_status = PROPERTY_FOR_RENT;
+                            p.quarters_on_rent_market = 0;
+                        }
+                    }
+                }
+            }
             for property in properties.iter_mut() {
                 if property.owner_household_id != repo.household_id {
                     continue;
@@ -4228,8 +4253,14 @@ impl PriceIndex {
         self.entries.insert((Self::key(value), position));
     }
 
-    fn remove(&mut self, value: f64, position: usize) {
-        self.entries.remove(&(Self::key(value), position));
+    /// Removes the entry for `position` regardless of the price it was inserted
+    /// with -- a listing's price or rent can move between insert and remove
+    /// (A.113-A.116), and matching on the stale key would leave a phantom entry
+    /// that lets a second buyer/renter claim the same property.
+    fn remove(&mut self, _value: f64, position: usize) {
+        if let Some(&entry) = self.entries.iter().find(|(_, p)| *p == position) {
+            self.entries.remove(&entry);
+        }
     }
 
     /// Lowest position among the entries closest in price to `desired`.
