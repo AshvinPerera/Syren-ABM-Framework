@@ -465,8 +465,14 @@ pub struct GovernmentEntity {
     pub id: u32,
     pub country: u16,
     pub sector: u8,
+    /// A.95 **nominal** sectoral consumption budget for the quarter.
     pub target_consumption: f64,
+    /// Realised government consumption this quarter: the nominal payments made
+    /// (for the A.15 identity) and the real quantities bought (for the A.95
+    /// AR(1), which must be fitted on a real series or it compounds the price
+    /// level every quarter).
     pub realised_consumption: f64,
+    pub realised_consumption_real: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -954,6 +954,7 @@ pub fn synthetic_population(
             sector: sector as u8,
             target_consumption: per_entity,
             realised_consumption: 0.0,
+            realised_consumption_real: 0.0,
         });
     }
 
@@ -1172,6 +1173,10 @@ pub fn synthetic_population(
     // `max(1e-9)` and forecasts zero regardless of the history.
     environment.aggregates.government_consumption = government_total;
     environment.previous_aggregates.government_consumption = government_total;
+    // A.95's AR(1) is fitted on the *real* series; at P = 1 (A.52) the initial
+    // real and nominal levels coincide.
+    environment.aggregates.government_consumption_real = government_total;
+    environment.previous_aggregates.government_consumption_real = government_total;
 
     InitialData {
         environment,

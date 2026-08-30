@@ -644,6 +644,45 @@ fn social_benefit_circuit_balances_each_quarter() {
     }
 }
 
+/// A.95 / A.105 / A.106: nominal budgets are converted to real demand before
+/// the goods market, so the price level is not counted twice, and the A.95
+/// AR(1) is fitted on the *real* government series.
+#[test]
+fn government_consumption_is_real_not_price_compounded() {
+    let mut example = build_macroeconomy_model(
+        MacroeconomyConfig {
+            firms_per_sector: 33,
+            ticks: 30,
+            ..MacroeconomyConfig::default()
+        },
+        FixtureDataProvider,
+    )
+    .unwrap();
+    let mut real_series = Vec::new();
+    for tick in 1..=30 {
+        example.model.tick().unwrap();
+        let s = macro_state(&example.model).unwrap();
+        let nominal = s.aggregates.government_consumption;
+        let real = s.aggregates.government_consumption_real;
+        assert!(real > 0.0 && real.is_finite());
+        // Nominal is the real quantity valued at the price level.
+        assert!(
+            (nominal - real * s.aggregates.cpi).abs() <= 0.05 * nominal.max(1.0),
+            "tick {tick}: nominal {nominal} vs real*cpi {}",
+            real * s.aggregates.cpi
+        );
+        real_series.push(real);
+    }
+    // The real series is fitted by the AR(1); it must not run away with the
+    // price level (before the fix it grew ~1%/quarter faster than output).
+    let first = real_series[0];
+    let last = *real_series.last().unwrap();
+    assert!(
+        last < first * 2.0,
+        "real government consumption doubled in 30 quarters: {first} -> {last}"
+    );
+}
+
 #[test]
 fn named_equation_helpers_match_paper_arithmetic() {
     assert!((firm_target_demand_a60(0.1, 0.5, 0.2, 100.0) - 121.0).abs() < 1e-9);

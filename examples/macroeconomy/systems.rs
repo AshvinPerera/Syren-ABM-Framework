@@ -291,11 +291,13 @@ fn refit_expectations_system(
             log_growth(hpi_fit.forecast_level, state.aggregates.hpi);
         state.forecast.predicted_rpi_inflation =
             log_growth(rpi_fit.forecast_level, state.aggregates.rpi);
-        // A.95: total target government consumption from an AR(1) on the
-        // realised series, which `realised_accounting` now records.
+        // A.95: total target *real* government consumption from an AR(1) on the
+        // realised real series, which `realised_accounting` records. Fitting on
+        // the nominal series compounds the price level into the forecast every
+        // quarter.
         let government_fit = fit_ar1_log_level_forecast(
             &state.history.government_consumption,
-            state.aggregates.government_consumption.max(1e-9),
+            state.aggregates.government_consumption_real.max(1e-9),
         );
         state.forecast.predicted_government_consumption = government_fit.forecast_level;
         state.forecast.ar1_observations = y_fit.observations;
@@ -1138,21 +1140,25 @@ fn planning_and_production_system(
             // Realised consumption is a quarterly flow, accumulated by the
             // goods market during this tick.
             government.realised_consumption = 0.0;
-            // A.95: C_hat^CG_s(t) = c_s^CG (1 + pi^PPI) P_s(t-1) C_hat^CG(t),
-            // where the total `C_hat^CG(t)` comes from an AR(1) on historical
-            // government consumption and is then distributed evenly among
-            // entities.
-            //
-            // This was a fixed share of aggregate production, with production
-            // standing in for the sector price. The model produces the series
-            // itself, so nothing external was missing -- it just was not being
-            // recorded or fitted.
-            government.target_consumption = state.params.government_consumption_weights
-                [government.sector as usize]
-                * (1.0 + state.forecast.predicted_ppi_inflation)
-                * previous_sector_prices[government.sector as usize]
+            government.realised_consumption_real = 0.0;
+            let sector = government.sector as usize;
+            let entities = entities_in_sector[sector].max(1) as f64;
+            // A.95: C_hat^CG_s(t) = c_s^CG (1 + pi^PPI) P_s(t-1) C_hat^CG(t) is
+            // the *nominal* sectoral budget, with C_hat^CG(t) the real total
+            // from the AR(1).
+            let inflator = (1.0 + state.forecast.predicted_ppi_inflation)
+                * previous_sector_prices[sector].max(1e-9);
+            government.target_consumption = state.params.government_consumption_weights[sector]
+                * inflator
                 * state.forecast.predicted_government_consumption
-                / entities_in_sector[government.sector as usize].max(1) as f64;
+                / entities;
+            // A.1 clears in real units: the real demand is the nominal budget
+            // divided by the expected price. The price level was being counted
+            // twice -- once here and again when the clearing loop settled
+            // `quantity * P_s(t)`.
+            let real_quantity = state.params.government_consumption_weights[sector]
+                * state.forecast.predicted_government_consumption
+                / entities;
             buffers.emit(
                 messages.goods_demand,
                 GoodsDemand {
@@ -1160,8 +1166,8 @@ fn planning_and_production_system(
                     buyer_id: government.id,
                     purpose: GOODS_GOVERNMENT,
                     sector: government.sector,
-                    quantity: government.target_consumption,
-                    max_spend: government.target_consumption * state.forecast.predicted_ppi,
+                    quantity: real_quantity.max(0.0),
+                    max_spend: government.target_consumption * 1.5,
                 },
             )?;
         }
@@ -2117,9 +2123,18 @@ fn credit_market_system(
             }
         }
 
+        // A.105/A.106 budgets are nominal (net of VAT / capital-formation tax);
+        // A.1 clears in real units, so the demand quantity is the budget divided
+        // by the expected price `(1 + pi^CPI) P_s(t-1)`. Emitting the nominal
+        // budget as a quantity counted the price level twice.
         for (household, demand) in households.iter().zip(household_demands.iter()) {
             for s in 0..SECTORS {
-                if demand.consumption_target[s] > 0.0 {
+                let deflator = ((1.0 + state.forecast.predicted_cpi_inflation)
+                    * previous_sector_prices[s].max(1e-9))
+                .max(1e-9);
+                let consumption_real = demand.consumption_target[s] / deflator;
+                let investment_real = demand.investment_target[s] / deflator;
+                if consumption_real > 0.0 {
                     buffers.emit(
                         messages.goods_demand,
                         GoodsDemand {
@@ -2127,12 +2142,12 @@ fn credit_market_system(
                             buyer_id: household.id,
                             purpose: GOODS_CONSUMPTION,
                             sector: s as u8,
-                            quantity: demand.consumption_target[s],
+                            quantity: consumption_real,
                             max_spend: household.deposits.max(0.0),
                         },
                     )?;
                 }
-                if demand.investment_target[s] > 0.0 {
+                if investment_real > 0.0 {
                     buffers.emit(
                         messages.goods_demand,
                         GoodsDemand {
@@ -2140,7 +2155,7 @@ fn credit_market_system(
                             buyer_id: household.id,
                             purpose: GOODS_CAPITAL,
                             sector: s as u8,
-                            quantity: demand.investment_target[s],
+                            quantity: investment_real,
                             max_spend: household.deposits.max(0.0),
                         },
                     )?;
@@ -3330,6 +3345,11 @@ fn realised_accounting_system(
             .filter(|receipt| receipt.buyer_kind == BUYER_GOVERNMENT)
             .map(|receipt| receipt.payment)
             .sum::<f64>();
+        let total_gov_real = receipts
+            .iter()
+            .filter(|receipt| receipt.buyer_kind == BUYER_GOVERNMENT)
+            .map(|receipt| receipt.quantity)
+            .sum::<f64>();
         let total_investment = receipts
             .iter()
             .filter(|receipt| receipt.purpose == GOODS_CAPITAL)
@@ -3692,6 +3712,7 @@ fn realised_accounting_system(
         state.aggregates = MacroAggregates {
             household_consumption: total_consumption,
             government_consumption: total_gov,
+            government_consumption_real: total_gov_real,
             investment: total_investment,
             wage_income: total_wages,
             profit_income: total_profits,
@@ -3786,7 +3807,7 @@ fn realised_accounting_system(
         state
             .history
             .government_consumption
-            .push(state.aggregates.government_consumption.max(1e-9));
+            .push(state.aggregates.government_consumption_real.max(1e-9));
         state.history.ppi.push(state.aggregates.ppi.max(1e-9));
         state.history.cpi.push(state.aggregates.cpi.max(1e-9));
         state.history.hpi.push(state.aggregates.hpi.max(1e-9));
@@ -4315,6 +4336,10 @@ fn compute_aggregates(
     }
     aggregate.exports = rows.iter().map(|row| row.exports).sum();
     aggregate.government_consumption = governments.iter().map(|gov| gov.realised_consumption).sum();
+    aggregate.government_consumption_real = governments
+        .iter()
+        .map(|gov| gov.realised_consumption_real)
+        .sum();
     aggregate.wage_income = firms.iter().map(firm_wage_bill).sum();
     aggregate.profit_income = firms.iter().map(|firm| firm.profits).sum();
     aggregate.gdp = GdpIdentity {
@@ -5081,6 +5106,7 @@ fn apply_buyer_goods(
                 .find(|government| government.id == demand.buyer_id)
             {
                 government.realised_consumption += payment;
+                government.realised_consumption_real += quantity;
             }
         }
         BUYER_ROW => {

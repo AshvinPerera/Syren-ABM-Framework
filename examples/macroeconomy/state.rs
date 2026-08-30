@@ -526,7 +526,10 @@ pub struct MacroAggregates {
     pub imports_real: f64,
     pub exports: f64,
     pub household_consumption: f64,
+    /// Nominal realised government consumption (A.15 expenditure leg).
     pub government_consumption: f64,
+    /// Real realised government consumption (the A.95 AR(1) is fitted on this).
+    pub government_consumption_real: f64,
     pub investment: f64,
     pub wage_income: f64,
     pub profit_income: f64,
@@ -554,6 +557,7 @@ impl Default for MacroAggregates {
             exports: 0.0,
             household_consumption: 0.0,
             government_consumption: 0.0,
+            government_consumption_real: 0.0,
             investment: 0.0,
             wage_income: 0.0,
             profit_income: 0.0,
@@ -607,11 +611,11 @@ pub struct MacroHistory {
     pub hpi: Vec<f64>,
     pub rpi: Vec<f64>,
     pub sector_production: Vec<[f64; SECTORS]>,
-    /// Realised total government consumption, for A.95's AR(1).
+    /// Realised total **real** government consumption, for A.95's AR(1).
     ///
-    /// The model produces this series itself, so the AR(1) the paper specifies
-    /// needs no external input -- which is what made a fixed share of output a
-    /// defect rather than a replication blocker.
+    /// The series is real (quantities, not payments) so the AR(1) does not
+    /// compound the price level each quarter. The model produces it itself, so
+    /// the AR(1) the paper specifies needs no external input.
     pub government_consumption: Vec<f64>,
 }
 
