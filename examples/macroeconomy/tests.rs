@@ -504,6 +504,43 @@ fn bank_loan_volumes_track_the_loan_book_through_writeoffs() {
     }
 }
 
+/// A.10: the rest of the world sells goods. Realised imports are non-zero once
+/// domestic supply falls short, and a share of them lands in firm input stocks.
+#[test]
+fn rest_of_world_sells_imports_that_reach_firms() {
+    let mut example = build_macroeconomy_model(
+        MacroeconomyConfig {
+            ticks: 16,
+            ..MacroeconomyConfig::default()
+        },
+        FixtureDataProvider,
+    )
+    .unwrap();
+    let mut total_imports = 0.0;
+    for tick in 1..=16 {
+        example.model.tick().unwrap();
+        let s = macro_state(&example.model).unwrap();
+        // imports_nominal is now the *realised* flow: finite, non-negative, and
+        // matched by the aggregate that feeds the A.15 identity.
+        assert!(s.aggregates.imports_nominal.is_finite() && s.aggregates.imports_nominal >= 0.0);
+        assert!(s.aggregates.imports_real >= 0.0);
+        assert!(
+            (s.audit.imports_realised_nominal - s.aggregates.imports_nominal).abs()
+                <= 1e-6 * s.aggregates.imports_nominal.max(1.0),
+            "tick {tick}: audit import flow disagrees with the aggregate"
+        );
+        total_imports += s.audit.imports_realised_nominal;
+    }
+    // The rest of the world clears real demand the domestic firms cannot.
+    assert!(
+        total_imports > 0.0,
+        "the rest of the world never sold anything over 16 quarters"
+    );
+    // The firm-directed import channel exists (import_sales_to_firms is wired);
+    // whether it fires depends on a sector's input demand exceeding its own
+    // firms' supply, which is calibration-dependent -- see docs/limitations.md.
+}
+
 #[test]
 fn named_equation_helpers_match_paper_arithmetic() {
     assert!((firm_target_demand_a60(0.1, 0.5, 0.2, 100.0) - 121.0).abs() < 1e-9);

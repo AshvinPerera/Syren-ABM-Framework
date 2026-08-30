@@ -1179,14 +1179,17 @@ fn planning_and_production_system(
                     * (1.0 + row.adjustment_speed * (production_index - 1.0))
                     * row.initial_imports,
             );
-            row.imports = row.target_imports;
-            // Realised exports are a quarterly flow, accumulated by the goods
-            // market during this tick.
+            // Realised imports and exports are quarterly flows the goods market
+            // accumulates during this tick; only the *supply* the rest of the
+            // world offers is set here, from the A.138 target.
+            row.imports = 0.0;
             row.exports = 0.0;
             for s in 0..SECTORS {
-                row.import_nominal_by_sector[s] = row.imports * row.import_weights[s];
-                row.import_real_by_sector[s] =
-                    row.import_nominal_by_sector[s] / row.sector_prices[s].max(1e-9);
+                let import_nominal = row.target_imports * row.import_weights[s];
+                row.import_supply_real_by_sector[s] =
+                    import_nominal / row.sector_prices[s].max(1e-9);
+                row.import_nominal_by_sector[s] = 0.0;
+                row.import_real_by_sector[s] = 0.0;
                 let export_quantity = row.target_exports * row.export_weights[s];
                 if export_quantity > 0.0 {
                     buffers.emit(
@@ -2253,6 +2256,8 @@ fn goods_market_system(
         // loop below accumulates into this field, so it has to start at zero
         // each quarter or it reads as a running total against per-tick levels.
         state.audit.goods_excess_demand = 0.0;
+        state.audit.import_sales_to_firms = 0.0;
+        state.audit.imports_realised_nominal = 0.0;
         // A.60 feeds Q_f(t-1) forward multiplicatively, so a t=1 shortfall of
         // realised demand against production never washes out. Attribute the
         // demand side by buyer and purpose to locate any missing component.
@@ -2277,10 +2282,25 @@ fn goods_market_system(
             .filter(|d| d.buyer_kind == BUYER_ROW)
             .map(|d| d.quantity)
             .sum();
+        // A.10: the rest of the world is a seller too. Its offered real supply
+        // per sector, depleted as it sells (ranked after domestic firms), plus
+        // the realised nominal / real accumulators written back at tick close.
+        let mut row_supply_real = [0.0f64; SECTORS];
+        let mut row_sector_price = [1.0f64; SECTORS];
+        let row_seller_id = rows.first().map(|row| row.id).unwrap_or(0);
+        for row in &rows {
+            for s in 0..SECTORS {
+                row_supply_real[s] += row.import_supply_real_by_sector[s];
+                row_sector_price[s] = row.sector_prices[s];
+            }
+        }
+        let mut realised_import_nominal = [0.0f64; SECTORS];
+        let mut realised_import_real = [0.0f64; SECTORS];
         state.audit.goods_supply_quantity = firms
             .iter()
             .map(|firm| positive_part(firm.production + firm.inventory))
-            .sum();
+            .sum::<f64>()
+            + row_supply_real.iter().sum::<f64>();
 
         // A.140 is a *sector* quantity: both denominators run over `F_s(t)`, the
         // set of firms operating in sector s, and are fixed for the tick. They
@@ -2411,6 +2431,49 @@ fn goods_market_system(
                     .unwrap_or(&[]);
                 let draw = rng.unit_f64();
                 let Some(position) = samplers[sector].sample(draw) else {
+                    // A.10.2: firms are prioritised as sellers. Only once no
+                    // domestic firm can serve this buyer does the rest of the
+                    // world fill the remainder, at its own posted price.
+                    if row_supply_real[sector] > 1e-9 {
+                        let price = row_sector_price[sector].max(1e-9);
+                        let affordable = remaining_budget / price;
+                        let quantity = remaining.min(row_supply_real[sector]).min(affordable);
+                        if quantity <= 1e-9 {
+                            break;
+                        }
+                        let payment = quantity * price;
+                        row_supply_real[sector] -= quantity;
+                        realised_import_nominal[sector] += payment;
+                        realised_import_real[sector] += quantity;
+                        if demand.buyer_kind == BUYER_FIRM {
+                            state.audit.import_sales_to_firms += payment;
+                        }
+                        apply_buyer_goods(
+                            &mut firm_realised,
+                            &mut governments,
+                            &mut rows,
+                            demand,
+                            buyer_firm_idx,
+                            quantity,
+                            payment,
+                        );
+                        buffers.emit(
+                            messages.goods_receipt,
+                            GoodsReceipt {
+                                buyer_kind: demand.buyer_kind,
+                                buyer_id: demand.buyer_id,
+                                seller_kind: BUYER_ROW,
+                                seller_id: row_seller_id,
+                                purpose: demand.purpose,
+                                sector: demand.sector,
+                                quantity,
+                                payment,
+                            },
+                        )?;
+                        remaining -= quantity;
+                        remaining_budget -= payment;
+                        continue;
+                    }
                     break;
                 };
                 let firm_idx = members[position];
@@ -2488,6 +2551,16 @@ fn goods_market_system(
                 )?;
             }
         }
+
+        // A.10: write back the rest of the world's *realised* imports -- the
+        // nominal payments and real quantities it actually sold. These feed next
+        // quarter's A.3/A.5 price indices and the A.15 import term.
+        for row in &mut rows {
+            row.import_nominal_by_sector = realised_import_nominal;
+            row.import_real_by_sector = realised_import_real;
+            row.imports = realised_import_nominal.iter().sum();
+        }
+        state.audit.imports_realised_nominal = realised_import_nominal.iter().sum();
 
         // A.139: NX^ROW(t) = NX^ROW(t-1) + exports - imports. Cumulative by
         // definition, so unlike `exports` this is deliberately never reset. It

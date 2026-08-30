@@ -612,8 +612,16 @@ pub struct RestOfWorld {
     /// initial levels, not to the previous quarter's realised flow.
     pub initial_exports: f64,
     pub initial_imports: f64,
+    /// **Realised** imports this quarter, per sector: the nominal payments and
+    /// real quantities the rest of the world actually sold on the goods market
+    /// (A.10: "the rest of the world sells goods"). Feed next quarter's A.3/A.5
+    /// price indices and the A.15 import term.
     pub import_nominal_by_sector: [f64; SECTORS],
     pub import_real_by_sector: [f64; SECTORS],
+    /// The real import supply the rest of the world *offers* to the goods market
+    /// this quarter, `Ĉ^ROW_s(t) / P_s(t)` from the A.138 target. The goods
+    /// market depletes a copy of this as ROW sells, ranked after domestic firms.
+    pub import_supply_real_by_sector: [f64; SECTORS],
     pub export_weights: [f64; SECTORS],
     pub import_weights: [f64; SECTORS],
     pub sector_prices: [f64; SECTORS],
@@ -634,6 +642,7 @@ impl Default for RestOfWorld {
             initial_imports: 0.0,
             import_nominal_by_sector: [0.0; SECTORS],
             import_real_by_sector: [0.0; SECTORS],
+            import_supply_real_by_sector: [0.0; SECTORS],
             export_weights: [1.0 / SECTORS as f64; SECTORS],
             import_weights: [1.0 / SECTORS as f64; SECTORS],
             sector_prices: [1.0; SECTORS],

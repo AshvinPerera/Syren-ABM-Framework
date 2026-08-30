@@ -677,6 +677,11 @@ pub struct MarketAudit {
     pub demand_government: f64,
     pub demand_export: f64,
     pub goods_supply_quantity: f64,
+    /// A.10: realised nominal imports (rest of the world as seller) this
+    /// quarter, and the share of them bought by firms as intermediate/capital
+    /// inputs -- the channel that was entirely absent before.
+    pub imports_realised_nominal: f64,
+    pub import_sales_to_firms: f64,
     /// A.27 return-on-assets screen. It gates every firm loan, so if
     /// `firm_credit_roa_failures` tracks `firm_credit_applications` the firm
     /// sector cannot borrow at all, whatever the A.25/A.26 caps say.
@@ -813,6 +818,8 @@ impl Default for MarketAudit {
             demand_government: 0.0,
             demand_export: 0.0,
             goods_supply_quantity: 0.0,
+            imports_realised_nominal: 0.0,
+            import_sales_to_firms: 0.0,
             firm_credit_applications: 0,
             firm_credit_roa_failures: 0,
             firm_credit_requested: 0.0,

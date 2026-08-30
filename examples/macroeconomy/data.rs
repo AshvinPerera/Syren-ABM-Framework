@@ -1127,6 +1127,7 @@ pub fn synthetic_population(
         row.import_nominal_by_sector[s] = row.imports * row.import_weights[s];
         row.import_real_by_sector[s] =
             row.import_nominal_by_sector[s] / row.sector_prices[s].max(1e-9);
+        row.import_supply_real_by_sector[s] = row.import_real_by_sector[s];
     }
     let rest_of_world = vec![row];
 
