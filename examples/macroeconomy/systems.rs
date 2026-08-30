@@ -2276,6 +2276,22 @@ fn housing_completion_system(
             }
             let buyer_idx = household_index.get(purchase.household_id);
             let seller_idx = household_index.get(purchase.seller_household_id);
+            // C15: the buyer must cover the full price, or the purchase does not
+            // go ahead. The granted mortgage is already in `deposits` (added by
+            // apply_loan in the credit market). The old code capped the buyer's
+            // outlay at its wealth but still paid the seller `purchase.price`,
+            // creating money on every shortfall.
+            let buyer_funds = buyer_idx
+                .map(|idx| {
+                    positive_part(households[idx].deposits)
+                        + positive_part(households[idx].other_financial_assets)
+                })
+                .unwrap_or(0.0);
+            if buyer_funds + 1e-6 < purchase.price {
+                properties[property_idx].market_status = PROPERTY_FOR_SALE;
+                state.audit.mortgage_blocked_purchases += 1;
+                continue;
+            }
             if let Some(idx) = buyer_idx {
                 let mut remaining_payment = purchase.price;
                 let deposit_payment = households[idx].deposits.min(remaining_payment);
@@ -2285,6 +2301,11 @@ fn housing_completion_system(
                     .other_financial_assets
                     .min(remaining_payment);
                 households[idx].other_financial_assets -= other_financial_payment;
+                // The mortgage credit (already added to deposits by apply_loan)
+                // covers the rest; if a rounding sliver remains it is drawn from
+                // deposits, which the funds check above guarantees can cover it.
+                remaining_payment -= other_financial_payment;
+                households[idx].deposits -= remaining_payment.max(0.0);
                 let old_residence = households[idx].residence_property_id;
                 households[idx].residence_property_id = purchase.property_id;
                 households[idx].owns_residence = true;
