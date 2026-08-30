@@ -1247,7 +1247,13 @@ fn planning_and_production_system(
         }
         let mut rent_by_household = vec![0.0; households.len()];
         for property in &properties {
-            if property.owner_household_id == property.occupant_household_id {
+            // Rent income needs a paying tenant: a vacant listing (occupant
+            // NOT_LINKED) is not rental income. Without the occupant check a
+            // buy-to-let landlord collected phantom rent on every empty unit.
+            if property.occupant_household_id == NOT_LINKED
+                || property.owner_household_id == NOT_LINKED
+                || property.owner_household_id == property.occupant_household_id
+            {
                 continue;
             }
             if let Some(value) = rent_by_household.get_mut(property.owner_household_id as usize) {
@@ -1265,7 +1271,10 @@ fn planning_and_production_system(
             .unwrap_or(0);
         let mut rent_paid_by_household = vec![0.0; household_slots_rent];
         for property in &properties {
-            if property.occupant_household_id == property.owner_household_id {
+            if property.occupant_household_id == NOT_LINKED
+                || property.owner_household_id == NOT_LINKED
+                || property.occupant_household_id == property.owner_household_id
+            {
                 continue;
             }
             if let Some(value) =
@@ -1444,6 +1453,9 @@ fn housing_preclear_system(
         let banks = collect_rows_by(ecs, |row: &Bank| row.id)?;
 
         let cpi_lag = lagged_cpi_inflation(&state);
+        // Owner -> residence lookup, for spotting buy-to-let investors' vacant
+        // stock (A.7.3 / A.114) and guarding the re-listing branch.
+        let household_residence = RowIndex::build(&households, |household| household.id);
         // A.108/A.109 need `V*`, the value of housing a household can afford,
         // "estimated by regressing the value of previously sold properties on
         // corresponding prices", and `r_V*`, the predicted rent of a property of
@@ -1474,6 +1486,27 @@ fn housing_preclear_system(
         for property in &mut properties {
             property.previous_price = property.price;
             property.previous_rent = property.rent;
+            // A.7.3 "Households as Buy-to-Let Investors": an owned property that
+            // is vacant and is not its owner's residence is put on the rental
+            // market. This branch was the entire behavioural implementation of
+            // buy-to-let, which was missing -- PROPERTY_FOR_RENT was assigned
+            // nowhere, so the rental market had no supply after t=0.
+            if property.owner_household_id != NOT_LINKED
+                && property.occupant_household_id == NOT_LINKED
+                && !matches!(
+                    property.market_status,
+                    PROPERTY_FOR_SALE | PROPERTY_TENTATIVE_SALE | PROPERTY_TENTATIVE_RENT
+                )
+            {
+                let owner_lives_here = household_residence
+                    .get(property.owner_household_id)
+                    .map(|p| households[p].residence_property_id == property.id)
+                    .unwrap_or(false);
+                if !owner_lives_here && property.market_status != PROPERTY_FOR_RENT {
+                    property.market_status = PROPERTY_FOR_RENT;
+                    property.quarters_on_rent_market = 0;
+                }
+            }
             // Property value is *not* marked to market by predicted HPI
             // inflation. That rule is nowhere in the paper, and it is circular:
             // A.6 defines `HPI = sum_p V_p(t) / sum_p V_p(0)`, and predicted
@@ -1576,7 +1609,16 @@ fn housing_preclear_system(
                 continue;
             }
             if household.owns_residence && household.residence_property_id != NOT_LINKED {
-                if let Some(position) = property_positions.get(household.residence_property_id) {
+                if let Some(position) = property_positions
+                    .get(household.residence_property_id)
+                    // A.13: a household can only list a property it actually
+                    // owns. Without this guard a household that had sold its
+                    // home but not yet been re-homed would re-list it, resetting
+                    // the price and evicting the new owner-occupant.
+                    .filter(|&position| {
+                        properties[position].owner_household_id == household.id
+                    })
+                {
                     let property = &mut properties[position];
                     // A property already on the market is re-listed at a new
                     // ask, so the stale entry has to go before the new one
@@ -1640,6 +1682,10 @@ fn housing_preclear_system(
         for household_idx in buyers {
             let household = &mut households[household_idx];
             if let Some(property_idx) = for_sale.nearest(household.desired_house_price) {
+                // A household cannot buy a property it already owns.
+                if properties[property_idx].owner_household_id == household.id {
+                    continue;
+                }
                 let property = &mut properties[property_idx];
                 let financial_wealth =
                     (household.deposits + household.other_financial_assets).max(0.0);
@@ -1680,6 +1726,9 @@ fn housing_preclear_system(
         for household_idx in renters {
             let household = &mut households[household_idx];
             if let Some(property_idx) = for_rent.nearest(household.desired_rent) {
+                if properties[property_idx].owner_household_id == household.id {
+                    continue;
+                }
                 let property = &mut properties[property_idx];
                 household.desired_property_id = property.id;
                 property.market_status = PROPERTY_TENTATIVE_RENT;
@@ -2150,6 +2199,10 @@ fn housing_completion_system(
                         && grant.loan_class == LOAN_MORTGAGE
                         && grant.amount + 1e-9 >= purchase.mortgage_required
                 });
+            // A household cannot transact with itself.
+            if purchase.seller_household_id == purchase.household_id {
+                continue;
+            }
             let Some(property_idx) = property_index.get(purchase.property_id) else {
                 continue;
             };
@@ -2169,11 +2222,19 @@ fn housing_completion_system(
                     .other_financial_assets
                     .min(remaining_payment);
                 households[idx].other_financial_assets -= other_financial_payment;
+                let old_residence = households[idx].residence_property_id;
                 households[idx].residence_property_id = purchase.property_id;
                 households[idx].owns_residence = true;
+                vacate_old_residence(old_residence, purchase.household_id, &property_index, &mut properties);
             }
             if let Some(idx) = seller_idx {
                 households[idx].deposits += purchase.price;
+                // A.13: the seller of its own home no longer has a residence and
+                // re-enters the market next quarter.
+                if households[idx].residence_property_id == purchase.property_id {
+                    households[idx].residence_property_id = NOT_LINKED;
+                    households[idx].owns_residence = false;
+                }
             }
             properties[property_idx].owner_household_id = purchase.household_id;
             properties[property_idx].occupant_household_id = purchase.household_id;
@@ -2212,9 +2273,16 @@ fn housing_completion_system(
                 continue;
             };
             if let Some(idx) = household_index.get(rental.household_id) {
+                let old_residence = households[idx].residence_property_id;
                 households[idx].residence_property_id = rental.property_id;
                 households[idx].owns_residence = false;
                 households[idx].deposits -= rental.annual_rent / 4.0;
+                vacate_old_residence(
+                    old_residence,
+                    rental.household_id,
+                    &property_index,
+                    &mut properties,
+                );
             }
             if let Some(idx) = households
                 .iter()
@@ -2224,6 +2292,7 @@ fn housing_completion_system(
             }
             properties[property_idx].occupant_household_id = rental.household_id;
             properties[property_idx].market_status = PROPERTY_RENTAL;
+            state.audit.rentals_completed += 1;
         }
 
         write_rows(ecs, households, |household: &Household| household.id)?;
@@ -2231,6 +2300,42 @@ fn housing_completion_system(
         state.push_phase("housing_completion");
         set_phase_and_state(ecs, env_boundary, phases.housing_completion_done, state)
     })
+}
+
+/// A.13: a household that moves vacates the home it was in. A tenancy is
+/// released back to the landlord's rental market; an owner-occupied home the
+/// household is leaving has already been listed FOR_SALE in `housing_preclear`.
+fn vacate_old_residence(
+    old_residence_id: u32,
+    household_id: u32,
+    property_index: &RowIndex,
+    properties: &mut [Property],
+) {
+    if old_residence_id == NOT_LINKED {
+        return;
+    }
+    let Some(idx) = property_index.get(old_residence_id) else {
+        return;
+    };
+    let property = &mut properties[idx];
+    if property.occupant_household_id != household_id {
+        return;
+    }
+    property.occupant_household_id = NOT_LINKED;
+    if property.owner_household_id == household_id {
+        // The household kept ownership but moved out: the home it was
+        // owner-occupying becomes a buy-to-let listing (A.7.3). If it had
+        // instead listed the property FOR_SALE in `housing_preclear`, the
+        // occupant was already cleared there and this branch is not reached.
+        property.market_status = PROPERTY_FOR_RENT;
+        property.quarters_on_rent_market = 0;
+    } else if property.owner_household_id != NOT_LINKED
+        && property.market_status == PROPERTY_RENTAL
+    {
+        // A tenancy released back to the landlord's rental market.
+        property.market_status = PROPERTY_FOR_RENT;
+        property.quarters_on_rent_market = 0;
+    }
 }
 
 fn goods_market_system(
@@ -3162,6 +3267,43 @@ fn realised_accounting_system(
                 property.market_status = PROPERTY_FOR_SALE;
                 property.mortgage_bank_id = NOT_LINKED;
             }
+        }
+
+        // A.13 tenure invariants and the rent circuit.
+        {
+            let occupancy_capacity = properties
+                .iter()
+                .map(|p| p.occupant_household_id)
+                .filter(|&id| id != NOT_LINKED)
+                .map(|id| id as usize + 1)
+                .max()
+                .unwrap_or(0);
+            let mut occupancies = vec![0u32; occupancy_capacity];
+            let mut rent_paid = 0.0f64;
+            let mut rent_received = 0.0f64;
+            let mut for_rent = 0u32;
+            for property in properties.iter() {
+                if property.occupant_household_id != NOT_LINKED {
+                    if let Some(slot) = occupancies.get_mut(property.occupant_household_id as usize) {
+                        *slot += 1;
+                    }
+                }
+                if property.market_status == PROPERTY_FOR_RENT {
+                    for_rent += 1;
+                }
+                let let_out = property.occupant_household_id != NOT_LINKED
+                    && property.owner_household_id != NOT_LINKED
+                    && property.occupant_household_id != property.owner_household_id;
+                if let_out {
+                    rent_paid += property.rent;
+                    rent_received += property.rent;
+                }
+            }
+            state.audit.max_occupancies_per_household =
+                occupancies.iter().copied().max().unwrap_or(0);
+            state.audit.properties_for_rent = for_rent;
+            state.audit.rent_paid_total = rent_paid;
+            state.audit.rent_received_total = rent_received;
         }
 
         let total_wages = firms.iter().map(firm_wage_bill).sum::<f64>();
@@ -4430,7 +4572,11 @@ fn update_government_accounts(
             * account.income_tax_rate;
         let rental_income_tax = properties
             .iter()
-            .filter(|property| property.owner_household_id != property.occupant_household_id)
+            .filter(|property| {
+                property.occupant_household_id != NOT_LINKED
+                    && property.owner_household_id != NOT_LINKED
+                    && property.owner_household_id != property.occupant_household_id
+            })
             .map(|property| property.rent / 4.0)
             .sum::<f64>()
             * account.income_tax_rate;

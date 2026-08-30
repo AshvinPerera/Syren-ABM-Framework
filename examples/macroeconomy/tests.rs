@@ -580,6 +580,52 @@ fn household_bankruptcy_repossesses_properties() {
     }
 }
 
+/// A.7.3 / A.13-A.14: the rental market has live supply after t=0, rentals
+/// complete, every household occupies at most one property, and the rent circuit
+/// balances every quarter.
+#[test]
+fn rental_market_is_live_and_tenure_is_single() {
+    let mut example = build_macroeconomy_model(
+        MacroeconomyConfig {
+            firms_per_sector: 33,
+            ticks: 30,
+            ..MacroeconomyConfig::default()
+        },
+        FixtureDataProvider,
+    )
+    .unwrap();
+    let mut saw_for_rent_after_t0 = false;
+    let mut rentals_completed_late = 0;
+    for tick in 1..=30 {
+        example.model.tick().unwrap();
+        let s = macro_state(&example.model).unwrap();
+        assert!(
+            s.audit.max_occupancies_per_household <= 1,
+            "tick {tick}: a household occupies {} properties",
+            s.audit.max_occupancies_per_household
+        );
+        assert!(
+            (s.audit.rent_paid_total - s.audit.rent_received_total).abs()
+                <= 1e-9 * s.audit.rent_paid_total.max(1.0),
+            "tick {tick}: rent circuit open"
+        );
+        if s.audit.properties_for_rent > 0 {
+            saw_for_rent_after_t0 = true;
+        }
+        if tick >= 10 {
+            rentals_completed_late = s.audit.rentals_completed;
+        }
+    }
+    assert!(
+        saw_for_rent_after_t0,
+        "no property ever entered the rental market after t=0"
+    );
+    assert!(
+        rentals_completed_late > 0,
+        "no rentals completed over 30 quarters"
+    );
+}
+
 #[test]
 fn named_equation_helpers_match_paper_arithmetic() {
     assert!((firm_target_demand_a60(0.1, 0.5, 0.2, 100.0) - 121.0).abs() < 1e-9);

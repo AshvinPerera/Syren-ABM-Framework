@@ -715,6 +715,15 @@ pub struct MarketAudit {
     pub housing_listings: u32,
     pub housing_bids: u32,
     pub housing_sales: u32,
+    /// A.13 tenure invariants: the largest number of properties any one
+    /// household occupies (must be <= 1), how many properties are on the rental
+    /// market, completed rentals this quarter, and the two legs of the rent
+    /// circuit (must be equal).
+    pub max_occupancies_per_household: u32,
+    pub properties_for_rent: u32,
+    pub rentals_completed: u32,
+    pub rent_paid_total: f64,
+    pub rent_received_total: f64,
     /// Which of A.29/A.30/A.31 is the binding minimum on a mortgage application.
     pub mortgage_bind_ltv: u32,
     pub mortgage_bind_lti: u32,
@@ -843,6 +852,11 @@ impl Default for MarketAudit {
             housing_listings: 0,
             housing_bids: 0,
             housing_sales: 0,
+            max_occupancies_per_household: 0,
+            properties_for_rent: 0,
+            rentals_completed: 0,
+            rent_paid_total: 0.0,
+            rent_received_total: 0.0,
             mortgage_bind_ltv: 0,
             mortgage_bind_lti: 0,
             mortgage_bind_dsti: 0,
