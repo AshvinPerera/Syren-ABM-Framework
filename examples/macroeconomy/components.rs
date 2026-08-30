@@ -36,6 +36,14 @@ pub struct Firm {
     /// `w_f(t) = Σ_{i∈I_f(t)} w_i(t)`: the firm's **total** wage bill (A.50, A.77,
     /// A.89), summed from the `WagePayment` messages the labour market emits.
     pub wage_bill: f64,
+    /// `Σ_{i∈I_f(t−1)} w_{i'}(t−1) / Σ_{i'∈I_f(t−1)} H_{i'}(t−1)`: last quarter's
+    /// workforce wage per unit of labour, the base A.71 scales a prospective
+    /// hire's offer from. Set at the close of `realised_accounting`.
+    pub previous_wage_per_labour: f64,
+    /// `Σ_{i∈I_f} H_i`: the summed individual labour inputs of the current
+    /// workforce (A.65, A.66, A.71). Maintained by the labour market; distinct
+    /// from `employees` once any `H_i ≠ 1`.
+    pub labour_input_sum: f64,
     pub reservation_wage_anchor: f64,
     pub production: f64,
     pub previous_production: f64,
@@ -236,6 +244,8 @@ impl Default for Firm {
             base_wage: 0.0,
             wage_growth_factor: 1.0,
             wage_bill: 0.0,
+            previous_wage_per_labour: 0.0,
+            labour_input_sum: 0.0,
             reservation_wage_anchor: 0.0,
             production: 0.0,
             previous_production: 0.0,

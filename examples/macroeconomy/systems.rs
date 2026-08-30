@@ -648,11 +648,23 @@ fn labour_market_system(
             if needed == 0 {
                 continue;
             }
+            // A.71: the prospective wage is `(1 + μ^WN) φ^WE` times the previous
+            // workforce's wage *per unit of labour*, scaled by the candidate's
+            // own labour input `H_i`. `firm.wage` (the incumbent rate) is not
+            // what a new hire is offered. μ^WN = 0 while φ^WN = 0 (A.5.1).
+            let phi_we = if firm.initial_work_effort.abs() > 1e-12 {
+                firm.work_effort / firm.initial_work_effort
+            } else {
+                1.0
+            };
+            let mu_wn = 0.0;
+            let prospective_per_labour =
+                ((1.0 + mu_wn) * phi_we * firm.previous_wage_per_labour).max(0.0);
             buffers.emit(
                 messages.labour_offer,
                 LabourOffer {
                     firm_id: firm.id,
-                    wage: firm.wage,
+                    wage: prospective_per_labour,
                     slots: needed,
                 },
             )?;
@@ -663,11 +675,12 @@ fn labour_market_system(
                     remaining_seekers.push(worker_idx);
                     continue;
                 }
-                if firm.wage >= individuals[worker_idx].reservation_wage {
+                let offer = prospective_per_labour * individuals[worker_idx].labour_input;
+                if offer >= individuals[worker_idx].reservation_wage {
                     individuals[worker_idx].labour_status = LABOUR_EMPLOYED;
                     individuals[worker_idx].employer_firm_id = firm.id;
                     individuals[worker_idx].industry = firm.sector;
-                    individuals[worker_idx].wage = firm.wage;
+                    individuals[worker_idx].wage = offer;
                     firm.labour += firm.work_effort * individuals[worker_idx].labour_input;
                     firm.employees += 1;
                     hired += 1;
@@ -2566,6 +2579,16 @@ fn realised_accounting_system(
         // are dense, so the accumulators are Vecs.
         let mut intermediate_by_firm = vec![0.0; firms.len()];
         let mut capital_by_firm = vec![0.0; firms.len()];
+        // A.65/A.71: `Σ_{i∈I_f} H_i` over the workforce this quarter closed with.
+        let mut labour_input_by_firm = vec![0.0f64; firms.len()];
+        for individual in &individuals {
+            if individual.labour_status == LABOUR_EMPLOYED {
+                if let Some(slot) = labour_input_by_firm.get_mut(individual.employer_firm_id as usize)
+                {
+                    *slot += individual.labour_input;
+                }
+            }
+        }
         for receipt in &receipts {
             if receipt.buyer_kind != BUYER_FIRM {
                 continue;
@@ -2784,6 +2807,16 @@ fn realised_accounting_system(
             firm.previous_demand = firm.demand;
             firm.previous_production = previous_production;
             firm.previous_price = firm.price;
+            // A.71 base for next quarter: this workforce's wage per unit of
+            // labour, `w_f(t) / Σ_{i∈I_f(t)} H_i(t)`.
+            let labour_input_sum = labour_input_by_firm
+                .get(firm.id as usize)
+                .copied()
+                .unwrap_or(0.0);
+            firm.labour_input_sum = labour_input_sum;
+            if labour_input_sum > 1e-9 {
+                firm.previous_wage_per_labour = firm.wage_bill / labour_input_sum;
+            }
         })?;
         let mut write_offs = write_offs.into_inner().unwrap();
         // Re-read after the in-place pass: the aggregates below need this

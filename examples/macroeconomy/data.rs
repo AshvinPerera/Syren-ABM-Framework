@@ -607,6 +607,9 @@ pub fn synthetic_population(
             // Read by `firm_wage_bill` before the first labour market has run.
             wage_bill: LABOUR_SHARE * output,
             wage_growth_factor: 1.0,
+            // A.71 base: `w_f(0) / Σ_i H_i(0)`, with `H_i(0) = 1` (A.128).
+            previous_wage_per_labour: LABOUR_SHARE * output / headcount as f64,
+            labour_input_sum: headcount as f64,
             production: output,
             previous_production: output,
             initial_production: output,
