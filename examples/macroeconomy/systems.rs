@@ -485,7 +485,16 @@ fn target_setting_system(
             } else {
                 1.0
             };
-            let tightness_markup = params.wage_tightness_sensitivity * 0.0;
+            // A.70: mu^WN_f = phi^WN * (1/T^WN) Sum_{t'=1}^{T^WN}
+            //   [(H_hat_f(t-t') - H_f(t-t')) / H_hat_f(t-t')]^+
+            // over the recorded labour-shortfall window. phi^WN = 0 by default
+            // (A.5.1), so this is inert unless wage_tightness_sensitivity is set.
+            let window = params.wage_tightness_window.clamp(1, 8);
+            let recent_shortfall: f64 = firm.target_labour_gap_history[8 - window..]
+                .iter()
+                .sum::<f64>()
+                / window as f64;
+            let tightness_markup = params.wage_tightness_sensitivity * recent_shortfall;
             // A.69 sets `w_i(t)` on every individual `i ∈ I_f(t)`, compounding
             // each worker's *own* previous wage. `firm.wage` alone is only the
             // rate offered to a new hire (A.71); the multiplier actually applied
@@ -675,13 +684,17 @@ fn labour_market_system(
             // A.71: the prospective wage is `(1 + μ^WN) φ^WE` times the previous
             // workforce's wage *per unit of labour*, scaled by the candidate's
             // own labour input `H_i`. `firm.wage` (the incumbent rate) is not
-            // what a new hire is offered. μ^WN = 0 while φ^WN = 0 (A.5.1).
+            // what a new hire is offered. μ^WN is A.70's labour-shortfall markup
+            // (0 while φ^WN = 0, A.5.1).
             let phi_we = if firm.initial_work_effort.abs() > 1e-12 {
                 firm.work_effort / firm.initial_work_effort
             } else {
                 1.0
             };
-            let mu_wn = 0.0;
+            let window = state.params.wage_tightness_window.clamp(1, 8);
+            let mu_wn = state.params.wage_tightness_sensitivity
+                * firm.target_labour_gap_history[8 - window..].iter().sum::<f64>()
+                / window as f64;
             let prospective_per_labour =
                 ((1.0 + mu_wn) * phi_we * firm.previous_wage_per_labour).max(0.0);
             buffers.emit(
@@ -739,6 +752,14 @@ fn labour_market_system(
                 capital_constraint,
             );
             firm.labour = (firm.work_effort * labour_supply).max(0.0);
+            // A.70: record `[(H_hat_f - H_f) / H_hat_f]^+` -- the fraction of the
+            // labour target the firm failed to fill this quarter -- for the
+            // wage-markup window. `T^WN <= 8`.
+            let shortfall = positive_part(
+                (firm.target_labour - firm.labour) / firm.target_labour.max(1e-9),
+            );
+            firm.target_labour_gap_history.rotate_left(1);
+            firm.target_labour_gap_history[7] = shortfall;
         }
 
         for individual in &individuals {

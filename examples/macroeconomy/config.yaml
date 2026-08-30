@@ -53,6 +53,12 @@ scenarios:
   low_ltv_squeeze:
     mortgage_ltv: 0.25
 
+  # Switch on the A.70 labour-shortfall wage markup (phi^WN, inert by default
+  # per A.5.1) to check the channel is wired.
+  wage_tightness_on:
+    wage_tightness_sensitivity: 0.5
+    wage_tightness_window: 4
+
   # Credit-driven collapse: A.27 is disabled (return_on_assets negative) so the
   # credit market stays open, and the wage rule compounds, so firms borrow to
   # cover the widening wage bill and then default *with debt outstanding* --

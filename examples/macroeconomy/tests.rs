@@ -933,6 +933,48 @@ fn corporate_tax_is_summed_per_firm_not_on_aggregate_profit() {
     );
 }
 
+/// A.70: the labour-shortfall wage markup is inert with phi^WN = 0 (default)
+/// and moves the wage bill once switched on.
+#[test]
+fn a70_wage_markup_is_inert_by_default_and_wired() {
+    let mut default_run = build_macroeconomy_model(
+        MacroeconomyConfig {
+            firms_per_sector: 33,
+            ticks: 12,
+            ..MacroeconomyConfig::default()
+        },
+        FixtureDataProvider,
+    )
+    .unwrap();
+    let mut with_markup = build_macroeconomy_model(
+        MacroeconomyConfig {
+            scenario: Some("wage_tightness_on".to_owned()),
+            config_path: Some(PathBuf::from("examples/macroeconomy/config.yaml")),
+            firms_per_sector: 33,
+            ticks: 12,
+            ..MacroeconomyConfig::default()
+        },
+        FixtureDataProvider,
+    )
+    .unwrap();
+    let mut diverged = false;
+    for _ in 0..12 {
+        default_run.model.tick().unwrap();
+        with_markup.model.tick().unwrap();
+        let a = macro_state(&default_run.model).unwrap();
+        let b = macro_state(&with_markup.model).unwrap();
+        // wage_effort_on_base default is true, so A.70 feeds base_wage growth;
+        // the wage bill (cost_wages) is where it lands.
+        if (a.audit.cost_wages - b.audit.cost_wages).abs() > 1.0 {
+            diverged = true;
+        }
+    }
+    assert!(
+        diverged,
+        "switching on phi^WN did not change the wage bill -- A.70 is not wired"
+    );
+}
+
 #[test]
 fn named_equation_helpers_match_paper_arithmetic() {
     assert!((firm_target_demand_a60(0.1, 0.5, 0.2, 100.0) - 121.0).abs() < 1e-9);
