@@ -1076,6 +1076,171 @@ fn synthetic_population_is_dispersed_but_mean_preserving() {
     }
 }
 
+/// The whole-model verification matrix from the conformance brief (section F):
+/// determinism across thread counts and seeds, and every accounting identity /
+/// monetary circuit holding on every tick of a full 40-quarter run.
+#[test]
+fn wiese_conformance_verification_matrix() {
+    const SEEDS: [u64; 5] = [1, 7, 42, 99, 2024];
+
+    // 1. Determinism: the 40-quarter trajectory is bit-identical at 1, 2, 4 and
+    //    8 worker threads, for every seed.
+    for seed in SEEDS {
+        let baseline = trajectory_bits(seed, 40, 1);
+        assert_eq!(baseline.len(), 40);
+        for threads in [2usize, 4, 8] {
+            assert_eq!(
+                baseline,
+                trajectory_bits(seed, 40, threads),
+                "seed {seed}: trajectory diverges at {threads} threads"
+            );
+        }
+    }
+
+    // 2. Per-tick identities and circuits over a full run, every seed.
+    for seed in SEEDS {
+        let mut example = build_macroeconomy_model(
+            MacroeconomyConfig {
+                seed,
+                firms_per_sector: 20,
+                ticks: 40,
+                ..MacroeconomyConfig::default()
+            },
+            FixtureDataProvider,
+        )
+        .unwrap();
+        let mut total_imports = 0.0;
+        let mut saw_for_rent = false;
+        for quarter in 1..=40 {
+            example.model.tick().unwrap();
+            let s = macro_state(&example.model).unwrap();
+
+            // A.15 GDP triple identity -- the single most important check.
+            let gdp = s.accounting.gdp;
+            assert!(
+                gdp.holds(1e-6 * gdp.output.abs().max(1.0)),
+                "seed {seed} q{quarter}: GDP identity open by {}: {gdp:?}",
+                gdp.max_gap()
+            );
+            assert!(
+                !s.accounting.failed_gdp_identity,
+                "seed {seed} q{quarter}: failed_gdp_identity set"
+            );
+
+            // A.69 wage circuit: firm cost leg == household income leg.
+            let (firm_wage, hh_wage) = (s.audit.cost_wages, s.audit.individual_wage_total);
+            assert!(
+                (firm_wage - hh_wage).abs() <= 1e-6 * firm_wage.max(1.0),
+                "seed {seed} q{quarter}: wage circuit open ({firm_wage} vs {hh_wage})"
+            );
+
+            // B6 full wage circuit: firm labour cost == household net wage income
+            // + government labour-tax receipts. (Quarter 1's CPI anchor is the
+            // constructor default, not planning's -- skip it, as the dedicated
+            // test does.)
+            if quarter > 1 {
+                let firm_leg = s.audit.firm_labour_cost_total;
+                let down = s.audit.individual_labour_income_total + s.audit.gov_labour_tax_total;
+                assert!(
+                    (firm_leg - down).abs() <= 1e-6 * firm_leg.max(1.0),
+                    "seed {seed} q{quarter}: full wage circuit open ({firm_leg} vs {down})"
+                );
+            }
+
+            // A.13 rent circuit.
+            assert!(
+                (s.audit.rent_paid_total - s.audit.rent_received_total).abs()
+                    <= 1e-9 * s.audit.rent_paid_total.max(1.0),
+                "seed {seed} q{quarter}: rent circuit open"
+            );
+
+            // A.97 social-benefit circuit.
+            assert!(
+                (s.audit.social_benefits_household_total - s.audit.social_benefits_account).abs()
+                    <= 1e-6 * s.audit.social_benefits_account.max(1.0),
+                "seed {seed} q{quarter}: sb^O circuit open"
+            );
+
+            // A.41 loan volumes track the loan book.
+            let book: f64 = s.loan_book.loans.iter().map(|l| l.outstanding).sum();
+            assert!(
+                (book - s.aggregates.total_loans).abs() <= 1e-6 * book.max(1.0),
+                "seed {seed} q{quarter}: loan book {book} vs bank volumes {}",
+                s.aggregates.total_loans
+            );
+
+            // C6: corporate tax charged to firms is finite and non-negative; it
+            // is the figure passed straight into the government's receipts.
+            assert!(
+                s.audit.firm_corporate_tax_paid.is_finite()
+                    && s.audit.firm_corporate_tax_paid >= -1e-9,
+                "seed {seed} q{quarter}: corporate tax {}",
+                s.audit.firm_corporate_tax_paid
+            );
+
+            // A.13 single tenure.
+            assert!(
+                s.audit.max_occupancies_per_household <= 1,
+                "seed {seed} q{quarter}: a household occupies {} properties",
+                s.audit.max_occupancies_per_household
+            );
+
+            // A.10 imports clear; the audit flow matches the A.15 aggregate.
+            assert!(
+                s.aggregates.imports_nominal.is_finite() && s.aggregates.imports_nominal >= 0.0
+            );
+            assert!(
+                (s.audit.imports_realised_nominal - s.aggregates.imports_nominal).abs()
+                    <= 1e-6 * s.aggregates.imports_nominal.max(1.0),
+                "seed {seed} q{quarter}: import audit disagrees with the aggregate"
+            );
+            total_imports += s.audit.imports_realised_nominal;
+            if s.audit.properties_for_rent > 0 {
+                saw_for_rent = true;
+            }
+        }
+        assert!(
+            total_imports > 0.0,
+            "seed {seed}: the rest of the world never sold anything over 40 quarters"
+        );
+        assert!(
+            saw_for_rent,
+            "seed {seed}: the rental market never carried stock"
+        );
+    }
+
+    // 3. NPL is non-zero once households default with mortgage debt outstanding.
+    let mut example = build_macroeconomy_model(
+        MacroeconomyConfig {
+            scenario: Some("household_insolvency".to_owned()),
+            config_path: Some(PathBuf::from("examples/macroeconomy/config.yaml")),
+            firms_per_sector: 12,
+            ticks: 24,
+            ..MacroeconomyConfig::default()
+        },
+        FixtureDataProvider,
+    )
+    .unwrap();
+    let (mut saw_bankruptcy, mut saw_npl) = (false, false);
+    for _ in 0..24 {
+        example.model.tick().unwrap();
+        let s = macro_state(&example.model).unwrap();
+        if s.audit.households_bankrupt > 0 {
+            saw_bankruptcy = true;
+        }
+        if s.npl.consumption > 0.0
+            || s.npl.mortgage > 0.0
+            || s.npl.firm_by_sector.iter().any(|v| *v > 0.0)
+        {
+            saw_npl = true;
+        }
+    }
+    assert!(
+        saw_bankruptcy && saw_npl,
+        "NPL ratios never registered after household bankruptcies"
+    );
+}
+
 #[test]
 fn named_equation_helpers_match_paper_arithmetic() {
     assert!((firm_target_demand_a60(0.1, 0.5, 0.2, 100.0) - 121.0).abs() < 1e-9);
