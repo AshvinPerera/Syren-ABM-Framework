@@ -35,9 +35,12 @@ const SEGMENTS: usize = 256;
 #[repr(align(128))]
 struct Slot<S>(UnsafeCell<S>);
 
+/// One lazily allocated run of `SEGMENT_SLOTS` slots.
+type Segment<S> = OnceLock<Box<[Slot<S>]>>;
+
 /// Lazily grown, append-only table of per-worker slots.
 pub(crate) struct WorkerSlots<S> {
-    segments: Box<[OnceLock<Box<[Slot<S>]>>]>,
+    segments: Box<[Segment<S>]>,
 }
 
 // SAFETY: each slot is written only by the thread whose live worker id

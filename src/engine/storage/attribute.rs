@@ -16,6 +16,10 @@ pub(crate) const FIRST_CHUNK_ROWS: usize = 64;
 
 type Chunk<T> = Box<[MaybeUninit<T>]>;
 
+/// A value moved out by `swap_remove_raw`, and the position of the row that
+/// back-filled its slot, if any.
+pub(crate) type RawRemoval<T> = (MaybeUninit<T>, Option<(ChunkID, RowID)>);
+
 /// A chunked, contiguous, column-oriented storage container for elements of
 /// type `T`.
 ///
@@ -364,7 +368,7 @@ impl<T> Attribute<T> {
         &mut self,
         chunk: ChunkID,
         row: RowID,
-    ) -> Result<(MaybeUninit<T>, Option<(ChunkID, RowID)>), AttributeError> {
+    ) -> Result<RawRemoval<T>, AttributeError> {
         if !self.valid_position(chunk, row) {
             return Err(self.position_error(chunk, row));
         }

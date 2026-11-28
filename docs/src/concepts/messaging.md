@@ -25,9 +25,20 @@ emit or read that message type.
 ## Emitting and consuming
 
 A system emits with the message boundary's `emit`, or takes an `emitter` for a
-tight loop that produces many messages without re-locking per message. Emission
-during a parallel stage is staged per worker and finalised deterministically at
-the stage boundary, so the delivered set does not depend on thread scheduling.
+tight loop (it validates the handle once). Emission during a parallel stage is
+staged per worker thread without locks and finalised at the stage boundary.
+
+Messages are delivered in the order of where they were emitted: by system id,
+then by the query within the system's run, then by the data block of that query,
+and within a block in program order. The delivered order is therefore the same
+at any thread count, and keyed specialisations keep it inside each bucket, cell
+and inbox. Messages emitted from threads a system spawns itself share one
+position; give them an order with `emit_keyed`.
+
+Reading a message type through the wrong specialisation's reader returns
+`MessagingError::WrongSpecialisation`. A spatial query returns the messages in
+the cells overlapping the query circle's bounding box; positions outside the
+grid are clamped into the edge cells, and a NaN position lands in cell `(0, 0)`.
 
 A consuming system reads the finalised messages for its handle in a later stage.
 Because the message boundary owns a channel, the scheduler orders emitters before

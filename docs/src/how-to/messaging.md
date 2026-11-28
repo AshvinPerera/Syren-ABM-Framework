@@ -65,8 +65,8 @@ messages.emit(offers, Offer { /* ... */ })?;
 
 A consuming system in a later stage reads the finalised messages for its handle.
 Because the message boundary owns a channel, the scheduler orders emitters before
-consumers automatically, and the delivered set is independent of thread
-scheduling.
+consumers automatically, and the delivery order is independent of the thread
+count (see [messaging](../concepts/messaging.md)).
 
 For GPU-resident messages, see [add a GPU component and
 system](gpu.md).

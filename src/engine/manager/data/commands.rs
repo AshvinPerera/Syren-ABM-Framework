@@ -3,6 +3,13 @@
 
 use crate::engine::types::WordSet;
 
+/// `(source archetype, destination or `None` to despawn, targets)`.
+type RemovalGroup = (
+    ArchetypeID,
+    Option<ArchetypeID>,
+    Vec<(Entity, ChunkID, RowID)>,
+);
+
 use super::*;
 
 impl ECSData {
@@ -813,11 +820,7 @@ impl ECSData {
         }
 
         // (source, destination or `None` to despawn, targets)
-        let mut groups: Vec<(
-            ArchetypeID,
-            Option<ArchetypeID>,
-            Vec<(Entity, ChunkID, RowID)>,
-        )> = Vec::with_capacity(by_archetype.len());
+        let mut groups: Vec<RemovalGroup> = Vec::with_capacity(by_archetype.len());
         for (source_id, mut targets) in by_archetype {
             targets.sort_by_key(|&(_, chunk, row)| {
                 std::cmp::Reverse(chunk as usize * CHUNK_CAP + row as usize)

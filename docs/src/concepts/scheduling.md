@@ -11,12 +11,23 @@ no conflicting access; the systems in a stage run in parallel, and stages run in
 sequence. Packing is driven by:
 
 - **Access conflicts** — a write to a component that another system reads or
-  writes places the two in different stages.
+  writes places the two in different stages, and the lower system id runs
+  first unless a channel or an explicit ordering orders them the other way.
+  No command boundary is needed between them.
 - **Channel ordering** — a consumer of a channel runs in a later stage than the
-  channel's producers.
+  channel's producers, with a boundary in between where the channel is
+  finalised.
+- **Explicit ordering** — `Scheduler::add_ordering(dependent, dependency)` runs
+  the dependency in an earlier stage, with a boundary in between, so the
+  dependent sees the dependency's deferred commands.
 
-The plan is deterministic: the same set of systems and constraints produces the
-same stages every run.
+Among the systems that are ready, those on the longest remaining dependency
+chain are placed first (ties by system id). The plan is deterministic: the same
+set of systems and constraints produces the same stages every run.
+
+If a system fails, the error of the lowest-id failing system in its stage is
+returned, the stage's deferred commands are discarded, and later stages do not
+run.
 
 ## Channels
 
@@ -31,14 +42,18 @@ value runs after the systems that write it.
 A **boundary** is a model-owned resource written during a stage and made visible
 at the stage edge; the environment and the message buffers are boundaries.
 Boundary writes are staged per worker during parallel execution and merged at the
-stage edge in a fixed order, so concurrent writers do not contend and the merge
-is deterministic.
+stage edge in the order of where they were made (system, query, data block), so
+concurrent writers do not contend and the merge does not depend on the thread
+count.
 
 ## Activation order and the seed
 
-Within a stage, the **activation order** of systems is fixed and seeded, so an
-order-sensitive step is reproducible. The seed set with `ModelBuilder::with_seed`
-feeds both this activation order and each system's run context. See
+A system's **activation order** decides how its queries visit entities:
+`Sequential` (storage order), `ShuffleChunks`, or `ShuffleFull`. The shuffles
+draw a new order every tick from the seed, the tick, the system, the archetype
+and the chunk, so they are reproducible and independent of the thread count.
+The seed set with `ModelBuilder::with_seed` feeds both the activation order and
+each system's run context. See
 [reproducibility](../reproducibility/guarantees.md).
 
 ## Inspecting the plan

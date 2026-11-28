@@ -104,11 +104,12 @@ fn message_specialisation_benchmarks(c: &mut Criterion) {
                 (MessageBufferSet::new(Arc::new(registry)).unwrap(), handle)
             },
             |(buffers, handle)| {
-                let emitter = buffers.emitter(handle).unwrap();
-                for i in 0..1_000_000u32 {
-                    emitter.emit(BruteMsg { _value: i });
+                {
+                    let emitter = buffers.emitter(handle).unwrap();
+                    for i in 0..1_000_000u32 {
+                        emitter.emit(BruteMsg { _value: i });
+                    }
                 }
-                drop(emitter);
                 black_box(buffers)
             },
             BatchSize::LargeInput,

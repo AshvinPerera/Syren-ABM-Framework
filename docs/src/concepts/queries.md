@@ -27,17 +27,34 @@ system. The `for_each` family walks every matching chunk:
   results](../getting-started/results.md).
 
 Iteration parallelises across chunks. Each closure sees only the rows in one
-chunk, and reductions combine per-chunk partials, so the work distributes across
+chunk, and reductions combine per-block partials in block order, so the work distributes across
 threads without changing the result.
 
-## Runtime borrow checks
+## Declared access and runtime borrow checks
+
+A scheduled system declares the components it reads and writes in its
+`AccessSets` (best derived from its queries with `FnSystem::from_queries`).
+Every query the system issues, and every `read_entity_component`, is checked
+against that declaration: a written component must be declared as a write, a
+read one as a read or a write. An undeclared access returns
+`ExecutionError::UndeclaredAccess` before anything is locked. Because the
+scheduler never runs conflicting declarations together, this keeps systems from
+racing on undeclared components. `Scheduler::allow_undeclared_access(true)`
+switches the check off while a model's declarations are being corrected.
 
 The compile-time borrow checker cannot see which components a query touches, so
-Syren enforces the aliasing rules at runtime. A borrow tracker records the read
-and write borrows a system holds and rejects a conflicting one — two writes to
-the same component, or a read overlapping a write — with an error. Systems
-declare their access so the scheduler never places conflicting systems in the
-same parallel stage; the runtime check is the backstop.
+Syren also enforces the aliasing rules at runtime. A borrow tracker records the
+read and write borrows of every running query and rejects a conflicting one —
+two writes to the same component, or a read overlapping a write — immediately
+with `BorrowConflict`. With declarations enforced this only happens when one
+system runs two conflicting queries at the same time.
+
+## Errors in fallible queries
+
+A fallible query (`for_each_fallible`, `for_each_*_fallible`) stops at the first
+error of each block and reports the error of the lowest failing block in the
+plan's data order, so the same error is reported at any thread count. Blocks
+that ran before or alongside it keep their writes.
 
 ## Query shape and reductions
 

@@ -59,7 +59,7 @@ pub(crate) const REDUCTION_BLOCK_ROWS: usize = 2048;
 /// it changes how blocks are grouped into tasks, never results.
 pub(crate) const MIN_ROWS_PER_RANGE: usize = 2048;
 
-const _: () = assert!(CHUNK_CAP % REDUCTION_BLOCK_ROWS == 0);
+const _: () = assert!(CHUNK_CAP.is_multiple_of(REDUCTION_BLOCK_ROWS));
 
 /// Execution context of one query call.
 #[derive(Clone, Copy, Debug)]

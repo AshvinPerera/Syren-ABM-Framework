@@ -20,6 +20,15 @@ const MAX_HISTOGRAM_ENTRIES: usize = 1 << 22;
 /// destination slots.
 #[derive(Clone, Copy)]
 struct SendPtr(*mut u8);
+
+impl SendPtr {
+    /// Returns the pointer; a method call makes closures capture the whole
+    /// `Send` wrapper rather than the raw pointer field.
+    #[inline]
+    fn get(self) -> *mut u8 {
+        self.0
+    }
+}
 // SAFETY: see the scatter below - destinations written by different tasks
 // never overlap.
 unsafe impl Send for SendPtr {}
@@ -98,7 +107,6 @@ pub(crate) fn counting_scatter(
             .zip(keys.par_chunks(SORT_BLOCK))
             .enumerate()
             .for_each(|(b, (cursor, block))| {
-                let dst = dst;
                 for (j, &key) in block.iter().enumerate() {
                     let slot = &mut cursor[key as usize];
                     // SAFETY: the scan gives every (bucket, block) pair a
@@ -106,7 +114,7 @@ pub(crate) fn counting_scatter(
                     unsafe {
                         std::ptr::copy_nonoverlapping(
                             raw.as_ptr_at(b * SORT_BLOCK + j),
-                            dst.0.add(*slot as usize * item_size),
+                            dst.get().add(*slot as usize * item_size),
                             item_size,
                         );
                     }

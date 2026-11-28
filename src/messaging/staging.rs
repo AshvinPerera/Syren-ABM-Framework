@@ -142,7 +142,7 @@ impl Staging {
             .iter_mut()
             .filter_map(|w| w.types.get(mtid.index()))
             .filter(|t| t.buffer.as_ref().is_some_and(|b| !b.is_empty()))
-            .map(|t| &*t)
+            .map(|t| t as &TypeStage)
             .collect();
 
         // (key, user, stage, start, end); the stable sort keeps each stage's
