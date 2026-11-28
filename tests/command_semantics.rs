@@ -143,6 +143,7 @@ fn despawning_a_dead_entity_is_a_counted_no_op() {
     w.defer(Command::Despawn { entity: e2 });
     let events = w.ecs.apply_deferred_commands().unwrap();
     assert_eq!(events.despawned.len(), 2);
+    assert_eq!(events.stale.despawns, 1);
     assert_eq!(w.position_of(e2), None);
 }
 
@@ -171,8 +172,27 @@ fn commands_on_entities_killed_earlier_in_the_drain_are_counted_no_ops() {
         component_id: w.position,
         value: Box::new(Position(6)),
     });
-    w.ecs.apply_deferred_commands().unwrap();
+    let events = w.ecs.apply_deferred_commands().unwrap();
+    assert_eq!(events.stale.adds, 1);
+    assert_eq!(events.stale.removes, 1);
+    assert_eq!(events.stale.sets, 1);
     assert_eq!(w.position_of(survivor), Some(6));
+}
+
+#[test]
+fn strict_mode_rejects_commands_on_dead_entities() {
+    let w = world();
+    let e = w.spawn(Some(1), None);
+    w.ecs
+        .world_ref()
+        .with_exclusive(|data| {
+            data.set_strict_commands(true);
+            Ok(())
+        })
+        .unwrap();
+    w.defer(Command::Despawn { entity: e });
+    w.defer(Command::Despawn { entity: e });
+    assert!(w.ecs.apply_deferred_commands().is_err());
 }
 
 #[test]

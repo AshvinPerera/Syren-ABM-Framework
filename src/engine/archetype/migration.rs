@@ -58,7 +58,7 @@ use crate::engine::storage::{MovedStoragePosition, StoragePosition, TypeErasedAt
 
 use smallvec::SmallVec;
 
-type ColumnWriteGuard<'a> = std::sync::RwLockWriteGuard<'a, Box<dyn TypeErasedAttribute>>;
+type ColumnWriteGuard<'a> = parking_lot::RwLockWriteGuard<'a, Box<dyn TypeErasedAttribute>>;
 
 /// Values of the one destination-only component of a migration.
 pub(crate) enum AddedValues {

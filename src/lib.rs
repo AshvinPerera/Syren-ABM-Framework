@@ -113,7 +113,9 @@ pub use engine::scheduler::{Scheduler, Stage};
 // Deferred commands
 
 pub use engine::commands::Command;
-pub use engine::commands::{BatchColumn, SpawnBatch};
+pub use engine::commands::{
+    BatchColumn, CommandEvents, DespawnEvent, SpawnBatch, SpawnEvent, StaleCommands,
+};
 
 // Error types
 
@@ -122,7 +124,7 @@ pub use engine::error::{
 };
 
 // User-attributable error context for boundary access.
-pub use engine::error::BoundaryAccessFailure;
+pub use engine::error::{AccessKind, BoundaryAccessFailure, InvalidAccessReason};
 
 // Primitive type aliases and constants
 

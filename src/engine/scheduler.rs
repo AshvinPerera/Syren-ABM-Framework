@@ -12,7 +12,8 @@ use std::fmt;
 use rayon::prelude::*;
 
 use crate::engine::activation::{
-    with_activation_context, with_run_context, ActivationContext, ActivationOrder, RunContext,
+    order_key, with_activation_context, with_order_key, with_run_context, ActivationContext,
+    ActivationOrder, RunContext, SystemContext,
 };
 use crate::engine::boundary::BoundaryChannelProfile;
 use crate::engine::commands::CommandEvents;
@@ -178,10 +179,16 @@ pub struct Scheduler {
     validation_error: Option<ECSError>,
     /// Per-system activation orders.
     activation_orders: Vec<(SystemID, ActivationOrder)>,
+    /// Activation order of `systems[i]`, resolved by `rebuild`.
+    resolved_orders: Vec<ActivationOrder>,
     /// Global RNG seed for shuffle activation orders.
     seed: u64,
     /// Explicit ordering edges.
     ordering_edges: Vec<OrderingEdge>,
+    /// Tick passed to systems by the next [`run`](Scheduler::run).
+    next_tick: u64,
+    /// When set, systems may access components outside their declaration.
+    allow_undeclared_access: bool,
 }
 
 impl Default for Scheduler {
@@ -201,8 +208,11 @@ impl Scheduler {
             cycle_error: None,
             validation_error: None,
             activation_orders: Vec::new(),
+            resolved_orders: Vec::new(),
             seed: 0,
             ordering_edges: Vec::new(),
+            next_tick: 0,
+            allow_undeclared_access: false,
         }
     }
 
@@ -259,6 +269,7 @@ impl Scheduler {
 
     /// Sets the activation order for a specific system.
     pub fn set_activation_order(&mut self, system_id: SystemID, order: ActivationOrder) {
+        self.dirty = true;
         if let Some(entry) = self
             .activation_orders
             .iter_mut()
@@ -280,11 +291,37 @@ impl Scheduler {
     }
 
     /// Sets the global RNG seed used by shuffle activation orders.
-    pub fn seed(&mut self, global_seed: u64) {
+    pub fn set_seed(&mut self, global_seed: u64) {
         self.seed = global_seed;
     }
 
-    /// Adds an explicit ordering constraint.
+    /// Sets the global RNG seed used by shuffle activation orders.
+    #[deprecated(since = "0.7.0", note = "renamed to `set_seed`")]
+    pub fn seed(&mut self, global_seed: u64) {
+        self.set_seed(global_seed);
+    }
+
+    /// Lets systems access components outside their declared
+    /// [`AccessSets`] (`false` by default).
+    ///
+    /// By default every query a system issues, and every
+    /// `read_entity_component`, must stay within the system's declaration;
+    /// otherwise it returns
+    /// [`ExecutionError::UndeclaredAccess`](crate::ExecutionError::UndeclaredAccess).
+    /// The scheduler relies on declarations to keep conflicting systems out
+    /// of one stage, so enabling this can turn the error into blocking or
+    /// `BorrowConflict`s between concurrently running systems. Intended as a
+    /// migration aid while declarations are corrected.
+    pub fn allow_undeclared_access(&mut self, allow: bool) {
+        self.allow_undeclared_access = allow;
+    }
+
+    /// Adds an explicit ordering constraint: `dependent` runs in a later
+    /// stage than `dependency`.
+    ///
+    /// Every ordering edge places a command boundary between the two
+    /// systems, so `dependent` also observes `dependency`'s deferred
+    /// commands.
     pub fn add_ordering(&mut self, dependent: SystemID, dependency: SystemID) {
         self.ordering_edges.push(OrderingEdge {
             dependency,
@@ -306,6 +343,12 @@ impl Scheduler {
             self.dirty = false;
             return;
         }
+
+        self.resolved_orders = self
+            .systems
+            .iter()
+            .map(|system| self.activation_order(system.id()))
+            .collect();
 
         let mut indices: Vec<usize> = (0..self.systems.len()).collect();
         indices.sort_by_key(|&i| self.systems[i].id());
@@ -763,6 +806,11 @@ impl Scheduler {
     }
 
     /// Runs the schedule once.
+    ///
+    /// Systems observe the scheduler's seed and an internal tick counter
+    /// that starts at `0` and advances by one per run (also after
+    /// [`run_with_context`](Self::run_with_context), which sets it to the
+    /// tick after the one it was given).
     pub fn run(&mut self, ecs: ECSReference<'_>) -> ECSResult<()> {
         self.run_with_lifecycle_events(ecs, |_| Ok(()))
     }
@@ -783,11 +831,17 @@ impl Scheduler {
         ecs: ECSReference<'_>,
         on_lifecycle_events: impl FnMut(&CommandEvents) -> ECSResult<()>,
     ) -> ECSResult<()> {
-        self.run_with_context_and_lifecycle_events(ecs, self.seed, 0, on_lifecycle_events)
+        let tick = self.next_tick;
+        self.run_with_context_and_lifecycle_events(ecs, self.seed, tick, on_lifecycle_events)
     }
 
     /// Runs the schedule once with deterministic execution context and reports
     /// lifecycle events after each command drain.
+    ///
+    /// Systems of one stage run concurrently. If any of them fails, the error
+    /// of the system with the lowest id is returned, every command deferred
+    /// during that stage is discarded, and later stages do not run. Earlier
+    /// stages' effects remain applied.
     pub fn run_with_context_and_lifecycle_events(
         &mut self,
         ecs: ECSReference<'_>,
@@ -797,6 +851,7 @@ impl Scheduler {
     ) -> ECSResult<()> {
         let _g = profiler::span("Scheduler::run");
 
+        self.next_tick = tick.wrapping_add(1);
         self.rebuild();
 
         if let Some(ref e) = self.validation_error {
@@ -806,6 +861,7 @@ impl Scheduler {
             return Err(e.clone());
         }
 
+        #[cfg(feature = "profiling")]
         static BACKEND_CPU: &str = "CPU";
         #[cfg(feature = "gpu")]
         static BACKEND_GPU: &str = "GPU";
@@ -848,27 +904,60 @@ impl Scheduler {
                         profiler::Arg::U64(stage.system_indices.len() as u64),
                     );
 
-                    stage.system_indices.par_iter().try_for_each(|&i| {
+                    let run_one = |i: usize| -> ECSResult<()> {
                         let sys = &self.systems[i];
-                        profiler::next_arg("system_id", profiler::Arg::U64(sys.id() as u64));
-                        profiler::next_arg("backend", profiler::Arg::Str(BACKEND_CPU.to_string()));
+                        let id = sys.id();
+                        #[cfg(feature = "profiling")]
+                        {
+                            profiler::next_arg("system_id", profiler::Arg::U64(id as u64));
+                            profiler::next_arg(
+                                "backend",
+                                profiler::Arg::Str(BACKEND_CPU.to_string()),
+                            );
+                        }
                         let _sg = profiler::span_fmt(format_args!("System::{}", sys.name()));
                         let activation = ActivationContext {
-                            order: self.activation_order(sys.id()),
+                            order: self.resolved_orders[i],
                             seed: self.seed,
-                            system_id: sys.id(),
+                            tick,
+                            system_id: id,
                         };
                         let run_context = RunContext {
                             simulation_seed,
                             tick,
-                            system_id: sys.id(),
+                            system_id: id,
                         };
+                        let declared = (!self.allow_undeclared_access)
+                            .then(|| (sys.access().read, sys.access().write));
+                        let context = SystemContext::new(activation, run_context, declared);
                         let result = with_run_context(run_context, || {
-                            with_activation_context(activation, || sys.run(ecs))
+                            with_activation_context(activation, || {
+                                with_order_key(order_key(id, 0, 0), || {
+                                    sys.run(ecs.with_context(&context))
+                                })
+                            })
                         });
                         profiler::flush_thread();
                         result
-                    })?;
+                    };
+
+                    let outcome = match stage.system_indices.as_slice() {
+                        [only] => run_one(*only),
+                        indices => indices
+                            .par_iter()
+                            .map(|&i| run_one(i))
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            // Stage members are sorted by system id, so the
+                            // first error is the lowest id's.
+                            .find(Result::is_err)
+                            .unwrap_or(Ok(())),
+                    };
+                    if let Err(error) = outcome {
+                        ecs.clear_borrows();
+                        ecs.discard_deferred_commands();
+                        return Err(error);
+                    }
 
                     ecs.clear_borrows();
                 }

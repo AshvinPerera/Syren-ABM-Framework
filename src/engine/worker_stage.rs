@@ -97,6 +97,18 @@ impl<S: Default> WorkerSlots<S> {
         f(unsafe { &mut *self.local_ptr() })
     }
 
+    /// Returns pointers to every allocated slot, in worker-id order.
+    ///
+    /// Dereferencing them is sound only while the caller excludes every
+    /// writer by other means (for example an exclusive phase lock that every
+    /// writer's access is nested inside).
+    pub(crate) fn all_ptrs(&self) -> impl Iterator<Item = *mut S> + '_ {
+        self.segments
+            .iter()
+            .filter_map(|segment| segment.get())
+            .flat_map(|segment| segment.iter().map(|slot| slot.0.get()))
+    }
+
     /// Visits every allocated slot, in worker-id order.
     pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut S> {
         self.segments

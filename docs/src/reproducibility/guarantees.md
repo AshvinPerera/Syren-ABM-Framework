@@ -5,19 +5,68 @@ regardless of the number of threads.
 
 ## What the framework guarantees
 
-Given the same crate version, feature set, seed, and initial state:
+Given the same crate version, feature set, seed, shard count, and initial state:
 
 - **Thread-count invariance.** The trajectory is identical on one worker or many.
-  Work stealing assigns rows to workers, so no result may depend on the order
-  rows are visited.
-- **Deterministic scheduling.** The scheduler produces the same stages and the
-  same activation order every run.
+  Every query cuts its rows into blocks that depend only on the data (see
+  [execution blocks](#execution-blocks)); the thread count only decides which
+  worker runs which block.
+- **Deterministic reductions.** `reduce_read`, `reduce_read2` and
+  `reduce_abstraction` fold each block into its own partial and combine the
+  partials in block order, so a floating-point `Sum` is bit-identical at any
+  thread count.
+- **Deterministic structural changes.** Deferred commands are applied in the
+  order of where they were issued: by system id, then by query within the
+  system's run, then by block, and within a block in program order. Spawned
+  entities, their ids, and their storage order are therefore the same at any
+  thread count. When two commands conflict, the later one wins.
+- **Deterministic message delivery.** Messages are delivered in the same order
+  as commands are applied, and keyed specialisations keep that order inside
+  each bucket, cell and inbox.
+- **Deterministic entity ids.** Spawns are striped across a fixed number of
+  shards. Models that do not set a shard count use `DEFAULT_SHARDS` (64), which
+  does not depend on the thread pool. The shard count is part of a run's
+  provenance.
+- **Deterministic scheduling.** The scheduler produces the same stages every
+  run. Conflicting systems keep system-id order unless an explicit ordering says
+  otherwise. When a stage fails, the error of the lowest system id is reported
+  and the stage's deferred commands are discarded.
+- **Deterministic activation order.** `ShuffleChunks` and `ShuffleFull` draw a
+  new visit order every tick from `(seed, tick, system, archetype, chunk)`, the
+  same for a given tick in every run.
 - **Deterministic randomness.** Draws taken through `DetRng::from_context` depend
   only on `(seed, tick, system_id, salt)`.
+- **Deterministic errors.** A fallible query reports the error of the lowest
+  failing block. Blocks that ran before or alongside it keep their writes.
 
 The macroeconomy example's test suite checks this directly: the same seed
 produces an identical trajectory at one and eight threads, and distinct seeds
-diverge.
+diverge. The crate's `determinism_invariance` tests check each mechanism at
+1, 2, 4 and 8 threads.
+
+## Execution blocks
+
+A query visits its matched archetypes in ascending id order, each archetype's
+chunks in storage order (or the activation order), and each chunk in blocks of
+`REDUCTION_BLOCK_ROWS = 2048` rows. The block size is part of the numerical
+contract: changing it changes the low bits of floating-point reductions, so it
+is fixed and never derived from the machine. The minimum number of rows given
+to one parallel task is a separate tuning constant that does not affect
+results.
+
+## What is outside the guarantee
+
+- **Threads the model spawns itself.** Commands and messages issued from a
+  thread the model starts (for example inside `rayon::join` or
+  `std::thread::scope` within a system) share one position. Their relative order
+  is unspecified unless they carry a key: use `ECSReference::defer_keyed` and
+  `MessageBufferSet::emit_keyed`. Queries issued from such threads still use the
+  system's activation order and declared access.
+- **Per-worker scratch state.** `worker_id()` selects a scratch slot; it is not
+  an order. Combining per-worker partial results in worker order is not
+  reproducible. Combine per-entity values in entity order, or use a reduction.
+- **GPU execution.** GPU results depend on the adapter and driver; see
+  [sources of nondeterminism](nondeterminism.md).
 
 ## What the model must do
 
@@ -26,12 +75,13 @@ The guarantee holds only if model code follows these rules:
 - **Draw randomness through `DetRng`**, keyed on the run context. A thread-local
   or shared mutable generator produces draws in an order that changes with the
   thread count.
-- **Salt per-agent draws with the agent's identity**, not with the loop index, so
-  a draw does not depend on the order the agent is visited in.
-- **Keep parallel accumulations order-independent.** Sum per worker and combine in
-  a fixed worker order; floating-point addition is not associative, so summing in
-  completion order drifts with the thread count. Order-independent operations,
-  such as maxima, are already safe.
+- **Salt per-agent draws with the agent's identity** (`entity.to_raw()` or a
+  model id), not with the loop index, so a draw does not depend on the order the
+  agent is visited in.
+- **Keep parallel accumulations order-independent.** Use the reduction APIs for
+  sums. Floating-point addition is not associative, so summing into shared or
+  per-worker accumulators in completion order drifts with the thread count.
+  Order-independent operations, such as maxima, are already safe.
 - **Collect order-sensitive sets by a stable key.** When a system gathers rows
   whose order matters, sort by a model identifier rather than the order they were
   produced in.
@@ -45,5 +95,5 @@ let model = ModelBuilder::new().with_seed(config.seed) /* ... */ .build()?;
 ```
 
 The seed reaches every system as `RunContext::simulation_seed`. A run is
-described by its seed together with the version, features, and initial state; see
-[run provenance](provenance.md).
+described by its seed together with the version, features, shard count, and
+initial state; see [run provenance](provenance.md).

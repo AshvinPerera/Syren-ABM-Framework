@@ -517,10 +517,10 @@ impl ModelBuilder {
         Self::validate_unique_sub_scheduler_names(&self.sub_schedulers)?;
 
         self.scheduler.try_rebuild()?;
-        self.scheduler.seed(self.seed);
+        self.scheduler.set_seed(self.seed);
         for sub in &mut self.sub_schedulers {
             sub.scheduler_mut().try_rebuild()?;
-            sub.scheduler_mut().seed(self.seed);
+            sub.scheduler_mut().set_seed(self.seed);
         }
 
         Self::validate_channel_scope(

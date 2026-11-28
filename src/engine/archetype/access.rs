@@ -27,7 +27,7 @@
 //!
 //! [`RwLock`]: std::sync::RwLock
 
-use std::sync::{RwLockReadGuard, RwLockWriteGuard};
+use parking_lot::{RwLockReadGuard, RwLockWriteGuard};
 
 use smallvec::SmallVec;
 

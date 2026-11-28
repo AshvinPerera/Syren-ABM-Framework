@@ -250,13 +250,16 @@ fn spawn_children(threads: usize) -> (Vec<(u64, u64)>, Vec<u64>) {
         let mut mapping = mapping.into_inner().unwrap();
         mapping.sort_unstable();
 
-        let order = Mutex::new(Vec::new());
-        with_threads(1, || {
-            world_ref
-                .for_each_r1(children, |p: &Payload| order.lock().unwrap().push(p.0))
-                .unwrap()
-        });
-        (mapping, order.into_inner().unwrap())
+        // A reduction combines its per-block partials in storage order.
+        let order = world_ref
+            .reduce_read::<Payload, Vec<u64>>(
+                children,
+                Vec::new,
+                |acc, p| acc.push(p.0),
+                |a, b| a.extend(b),
+            )
+            .unwrap();
+        (mapping, order)
     })
 }
 

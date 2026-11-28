@@ -15,12 +15,14 @@
 //!
 //! `Sequential` is the default and incurs no cost. The shuffle variants use
 //! a Fisher-Yates pass driven by a `splitmix64` stream keyed on the global
-//! seed, system id, archetype id, and chunk index - deliberately *not* a
-//! thread-local RNG, so the visit order is reproducible for a fixed seed set
-//! via [`Scheduler::seed`](crate::engine::scheduler::Scheduler::seed)
-//! regardless of how Rayon assigns chunks to worker threads. Model code that
-//! needs per-agent randomness should use [`DetRng`](crate::DetRng) for the
-//! same reason.
+//! seed, the tick, the system id, the archetype id, and the chunk index -
+//! deliberately *not* a thread-local RNG. The visit order is therefore
+//! different on every tick, and reproducible for a fixed seed (set via
+//! [`Scheduler::set_seed`](crate::engine::scheduler::Scheduler::set_seed))
+//! regardless of the thread count. The order belongs to the system: queries
+//! the system issues from threads it spawns itself use it too. Model code
+//! that needs per-agent randomness should use [`DetRng`](crate::DetRng) for
+//! the same reason.
 //!
 //! ## Integration with the scheduler
 //!
@@ -54,8 +56,8 @@ pub enum ActivationOrder {
     /// Individual rows within every chunk are shuffled.
     ///
     /// Provides fine-grained randomisation at the cost of one Fisher-Yates
-    /// pass per chunk per system invocation. Appropriate when within-chunk
-    /// ordering would introduce systematic bias.
+    /// pass per chunk per query. Appropriate when within-chunk ordering
+    /// would introduce systematic bias.
     ShuffleFull,
 }
 
@@ -78,6 +80,7 @@ pub struct RunContext {
 pub(crate) struct ActivationContext {
     pub(crate) order: ActivationOrder,
     pub(crate) seed: u64,
+    pub(crate) tick: u64,
     pub(crate) system_id: crate::engine::types::SystemID,
 }
 
@@ -86,8 +89,48 @@ impl Default for ActivationContext {
         Self {
             order: ActivationOrder::Sequential,
             seed: 0,
+            tick: 0,
             system_id: 0,
         }
+    }
+}
+
+/// Everything a running system's queries need to know about the system,
+/// carried in the [`ECSReference`](crate::ECSReference) the system receives
+/// so that queries issued from threads the system spawns see it too.
+#[derive(Debug)]
+pub(crate) struct SystemContext {
+    pub(crate) activation: ActivationContext,
+    pub(crate) run: RunContext,
+    /// Declared component access, when the scheduler enforces it.
+    pub(crate) declared: Option<(crate::Signature, crate::Signature)>,
+    /// Index of the next query the system issues.
+    next_query: std::sync::atomic::AtomicU32,
+}
+
+impl SystemContext {
+    pub(crate) fn new(
+        activation: ActivationContext,
+        run: RunContext,
+        declared: Option<(crate::Signature, crate::Signature)>,
+    ) -> Self {
+        Self {
+            activation,
+            run,
+            declared,
+            next_query: std::sync::atomic::AtomicU32::new(0),
+        }
+    }
+
+    /// Claims the index of the next query.
+    pub(crate) fn next_query(&self) -> u32 {
+        self.next_query
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Index the next query will receive.
+    pub(crate) fn peek_query(&self) -> u32 {
+        self.next_query.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -96,6 +139,7 @@ thread_local! {
         const { std::cell::Cell::new(ActivationContext {
             order: ActivationOrder::Sequential,
             seed: 0,
+            tick: 0,
             system_id: 0,
         }) };
     static CURRENT_RUN_CONTEXT: std::cell::Cell<RunContext> =
@@ -235,12 +279,14 @@ mod context_tests {
         let outer = ActivationContext {
             order: ActivationOrder::ShuffleFull,
             seed: 5,
+            tick: 1,
             system_id: 2,
         };
         with_activation_context(outer, || {
             let inner = ActivationContext {
                 order: ActivationOrder::ShuffleChunks,
                 seed: 42,
+                tick: 2,
                 system_id: 8,
             };
             let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

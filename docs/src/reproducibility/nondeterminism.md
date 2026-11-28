@@ -13,9 +13,15 @@ check that the model is built with `with_seed` and that draws go through
 
 A correct model is thread-count invariant. If a trajectory changes with the
 number of workers, some step depends on visitation order. The usual culprits are
-a shared mutable RNG, a floating-point sum accumulated in completion order, or a
-collected set whose order was not stabilised. See
+a shared mutable RNG, a floating-point sum accumulated per worker or in
+completion order, commands or messages issued from threads the model spawned
+without a key, or a collected set whose order was not stabilised. See
 [reproducibility](guarantees.md).
+
+## Shard count
+
+Entity ids encode their shard, so two runs produce the same ids only with the
+same shard count. Models that do not set one use the fixed `DEFAULT_SHARDS`.
 
 ## Floating-point behaviour
 
@@ -51,6 +57,7 @@ environment, and validate the CPU/GPU equality tests on your hardware.
 | --- | --- |
 | Seed | Same seed, reaching draws via `DetRng` |
 | Thread count | Model is order-independent (always, if written correctly) |
+| Shard count | Same shard count (fixed by default) |
 | Floating point | Same architecture, compiler, and math library |
 | External I/O | Inputs are pinned |
 | GPU | Same adapter and driver |

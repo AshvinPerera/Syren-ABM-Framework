@@ -332,7 +332,7 @@ fn first_visit_error(order: ActivationOrder, seed: u64, n: usize) -> u32 {
     access.read.set(visit_id);
     let mut scheduler = Scheduler::new();
     scheduler.add_system(FirstVisitErrorSystem { access });
-    scheduler.seed(seed);
+    scheduler.set_seed(seed);
     scheduler.set_activation_order(77, order);
 
     let err = world.run(&mut scheduler).unwrap_err();
@@ -356,11 +356,13 @@ fn activation_order_is_deterministic_for_fixed_seed_and_changes_with_seed() {
 #[test]
 fn sequential_and_shuffled_activation_visit_different_first_work() {
     let sequential = first_visit_error(ActivationOrder::Sequential, 0, CHUNK_CAP + 1);
-    let shuffled_chunks = first_visit_error(ActivationOrder::ShuffleChunks, 2, CHUNK_CAP + 1);
     let shuffled_rows = first_visit_error(ActivationOrder::ShuffleFull, 7, 64);
 
     assert_eq!(sequential, 0);
-    assert_ne!(shuffled_chunks, sequential);
+    // With two chunks, a given seed keeps the identity order half the time.
+    assert!((1..32).any(|seed| {
+        first_visit_error(ActivationOrder::ShuffleChunks, seed, CHUNK_CAP + 1) != sequential
+    }));
     assert_ne!(shuffled_rows, sequential);
 }
 
@@ -657,4 +659,73 @@ fn from_queries_channels_order_producer_before_consumer() {
 
     world.run(&mut scheduler).unwrap();
     assert_eq!(*log.lock().unwrap(), vec![5, 4]);
+}
+
+/// Runs one system declared to read `DerivedA` that writes `DerivedB`.
+fn run_undeclared_writer(allow: bool) -> ECSResult<()> {
+    let (world, registry, a_id) = derived_fixture();
+    let mut bundle = Bundle::new();
+    bundle.insert(a_id, DerivedA(1));
+    bundle.insert(
+        registry.read().unwrap().id_of::<DerivedB>().unwrap(),
+        DerivedB(2),
+    );
+    world.world_ref().defer(Command::Spawn { bundle }).unwrap();
+    world.apply_deferred_commands().unwrap();
+
+    let write_b = QueryBuilder::with_registry(registry)
+        .write::<DerivedB>()
+        .unwrap()
+        .build()
+        .unwrap();
+    let mut access = AccessSets::default();
+    access.read.set(a_id);
+    let mut scheduler = Scheduler::new();
+    scheduler.add_system(FnSystem::new(4, "sneaky", access, move |ecs| {
+        ecs.for_each_w1(write_b.clone(), |b: &mut DerivedB| b.0 += 1)
+    }));
+    scheduler.allow_undeclared_access(allow);
+    world.run(&mut scheduler)
+}
+
+#[test]
+fn undeclared_component_access_is_rejected_unless_allowed() {
+    match run_undeclared_writer(false) {
+        Err(ECSError::Execute(ExecutionError::UndeclaredAccess {
+            system_id: 4,
+            kind: syren::AccessKind::Write,
+            ..
+        })) => {}
+        other => panic!("expected UndeclaredAccess, got {other:?}"),
+    }
+    run_undeclared_writer(true).unwrap();
+}
+
+#[test]
+fn structural_mutation_inside_a_query_fails_fast_and_nested_reads_work() {
+    let (world, registry, a_id) = derived_fixture();
+    let mut bundle = Bundle::new();
+    bundle.insert(a_id, DerivedA(5));
+    world.world_ref().defer(Command::Spawn { bundle }).unwrap();
+    let entity = world.apply_deferred_commands().unwrap().spawned[0].entity;
+    let read_a = QueryBuilder::with_registry(registry)
+        .read::<DerivedA>()
+        .unwrap()
+        .build()
+        .unwrap();
+    let ecs = world.world_ref();
+    ecs.for_each_r1(read_a, |a: &DerivedA| {
+        // A nested read on the query's thread reuses the held phase.
+        let again: DerivedA = ecs.read_entity_component(entity, a_id).unwrap();
+        assert_eq!(again.0, a.0);
+        // A structural change cannot start while the query runs.
+        assert!(matches!(
+            ecs.with_exclusive(|_| Ok(())),
+            Err(ECSError::Execute(
+                ExecutionError::StructuralMutationDuringIteration
+            ))
+        ));
+        assert!(world.apply_deferred_commands().is_err());
+    })
+    .unwrap();
 }

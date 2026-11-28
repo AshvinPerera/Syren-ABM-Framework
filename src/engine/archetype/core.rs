@@ -32,7 +32,9 @@
 //! ascending `ComponentID` order. The sorted `components` vec naturally
 //! enforces this ordering during iteration.
 
-use std::sync::{RwLock, RwLockWriteGuard};
+use std::sync::RwLock;
+
+use parking_lot::RwLockWriteGuard;
 
 use smallvec::SmallVec;
 
@@ -50,12 +52,12 @@ use crate::engine::entity::Entity;
 // Internal metadata
 // ---------------------------------------------------------------------------
 
-pub(super) struct ArchetypeMeta {
+pub(crate) struct ArchetypeMeta {
     pub(super) length: usize,
     /// Row -> owning entity back-map. Free slots hold
     /// `Entity::PLACEHOLDER` (8 bytes/slot; `Option<Entity>` would double
     /// this to 16 for one niche bit).
-    pub(super) entity_positions: Vec<Vec<Entity>>,
+    pub(crate) entity_positions: Vec<Vec<Entity>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -347,33 +349,11 @@ impl Archetype {
         Ok(lens)
     }
 
-    pub(crate) fn entity_chunks(&self, chunk_lens: &[usize]) -> ECSResult<Vec<Vec<Entity>>> {
-        let meta = self
-            .meta
+    /// Read-locks the archetype metadata (entity positions) for the duration
+    /// of a query, so entity slices can be lent without copying.
+    pub(crate) fn meta_view(&self) -> ECSResult<std::sync::RwLockReadGuard<'_, ArchetypeMeta>> {
+        self.meta
             .read()
-            .map_err(|_| ECSError::from(InternalViolation::ArchetypeMetaLockPoisoned))?;
-        let mut out = Vec::with_capacity(chunk_lens.len());
-        for (chunk, &len) in chunk_lens.iter().enumerate() {
-            let Some(positions) = meta.entity_positions.get(chunk) else {
-                return Err(ECSError::from(
-                    InternalViolation::ArchetypeEntityPositionMissing,
-                ));
-            };
-            let mut entities = Vec::with_capacity(len);
-            for row in 0..len {
-                let Some(entity) = positions
-                    .get(row)
-                    .copied()
-                    .filter(|entity| *entity != Entity::PLACEHOLDER)
-                else {
-                    return Err(ECSError::from(
-                        InternalViolation::ArchetypeEntityPositionMissing,
-                    ));
-                };
-                entities.push(entity);
-            }
-            out.push(entities);
-        }
-        Ok(out)
+            .map_err(|_| ECSError::from(InternalViolation::ArchetypeMetaLockPoisoned))
     }
 }

@@ -16,10 +16,19 @@
 //! - Execution is handled by a centralised command processor.
 //! - Commands may cause archetype transitions, including component row moves.
 //!
-//! ## Invariants
-//! - Commands must be executed in the order they are recorded.
-//! - Target entities must exist at execution time unless being spawned.
-//! - Component identifiers and values must be valid and registered.
+//! ## Order
+//! Commands are applied in the order of where they were deferred (see
+//! [`ECSReference::defer`](crate::ECSReference::defer)): by system id, then by
+//! query within the system's run, then by the data block that deferred them,
+//! and within a block in program order. Later commands win on conflict.
+//!
+//! ## Dead entities
+//! A per-entity command (`Despawn`, `DespawnTagged`, `Add`, `Remove`, `Set`)
+//! whose entity is already dead is a no-op, counted in
+//! [`CommandEvents::stale`]; so are dead entities in `DespawnBatchTagged`.
+//! `AddComponentBatch` and `RemoveComponentBatch` reject a dead entity and
+//! leave the world unchanged. Component identifiers and values must be valid
+//! and registered.
 //!
 //! ## Safety
 //! Command execution may involve structural changes such as archetype moves
@@ -161,6 +170,24 @@ pub struct TemplateLifecycleBatch {
     pub entities: Vec<Entity>,
 }
 
+/// Commands of one drain that targeted an entity that was already dead.
+///
+/// Such commands are no-ops: agent-based models routinely kill an agent
+/// twice in one tick, or update an agent that died earlier in the same
+/// drain. Enable [`ECSData::set_strict_commands`](crate::advanced::ECSData::set_strict_commands)
+/// to turn them into errors instead.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StaleCommands {
+    /// `Despawn`, `DespawnTagged`, and dead entities in `DespawnBatchTagged`.
+    pub despawns: usize,
+    /// `Add` commands.
+    pub adds: usize,
+    /// `Remove` commands.
+    pub removes: usize,
+    /// `Set` commands.
+    pub sets: usize,
+}
+
 /// Lifecycle events produced by one deferred command drain.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CommandEvents {
@@ -172,6 +199,8 @@ pub struct CommandEvents {
     pub spawned_batches: Vec<TemplateLifecycleBatch>,
     /// Despawned entities grouped by compact template ID.
     pub despawned_batches: Vec<TemplateLifecycleBatch>,
+    /// Commands that were no-ops because their entity was already dead.
+    pub stale: StaleCommands,
 }
 
 impl CommandEvents {
@@ -198,10 +227,9 @@ impl CommandEvents {
 /// Commands are typically produced by systems and consumed by a command
 /// processor that applies them to archetypes and entity storage.
 ///
-/// ## Invariants
-/// - Commands must be applied in the order they are issued.
-/// - Entity and component identifiers must be valid at execution time.
-/// - Component values must match the registered component type.
+/// ## Semantics
+/// See the module documentation for apply order and dead-entity handling.
+/// Component values must match the registered component type.
 pub enum Command {
     /// Spawns a new entity into a specific archetype.
     Spawn {
@@ -281,6 +309,9 @@ pub enum Command {
     /// ## Behaviour
     /// - Moves the entity to a new archetype that excludes the component.
     /// - The removed component value is dropped.
+    /// - Removing the entity's last component despawns it and reports a
+    ///   [`DespawnEvent`].
+    /// - An entity without the component is left unchanged.
     Remove {
         /// Target entity losing the component.
         entity: Entity,
@@ -311,11 +342,11 @@ pub enum Command {
 
     /// Removes one component from many entities in columnar migrations.
     ///
-    /// Entities may span archetypes (grouped internally; each group migrates
-    /// atomically). Entities that do not carry the component are skipped,
-    /// matching the per-entity [`Remove`](Command::Remove) no-op behaviour.
-    /// Removal that would leave an entity with no components is rejected -
-    /// use [`DespawnBatchTagged`](Command::DespawnBatchTagged) instead.
+    /// Entities may span archetypes. Entities that do not carry the component
+    /// are skipped, and entities left with no component are despawned with a
+    /// [`DespawnEvent`], both as for the per-entity [`Remove`](Command::Remove).
+    /// The batch is atomic: a dead or duplicate entity fails the whole
+    /// command before anything is changed.
     RemoveComponentBatch {
         /// Target entities.
         entities: Vec<Entity>,

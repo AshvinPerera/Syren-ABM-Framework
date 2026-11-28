@@ -188,6 +188,31 @@ pub enum ExecutionError {
         actual: &'static str,
     },
 
+    /// An entity's recorded location points past its chunk's rows.
+    RowOutOfRange {
+        /// Chunk of the recorded location.
+        chunk: crate::engine::types::ChunkID,
+        /// Row of the recorded location.
+        row: crate::engine::types::RowID,
+    },
+
+    /// A running system accessed a component outside its declared
+    /// [`AccessSets`](crate::AccessSets).
+    ///
+    /// A write must be declared as a write; a read may be declared as a read
+    /// or a write. The check runs on every query a scheduled system issues
+    /// and on every `read_entity_component`; it can be switched off per
+    /// scheduler with
+    /// [`Scheduler::allow_undeclared_access`](crate::Scheduler::allow_undeclared_access).
+    UndeclaredAccess {
+        /// The system that issued the access.
+        system_id: crate::engine::types::SystemID,
+        /// The component it accessed.
+        component_id: ComponentID,
+        /// How it accessed the component.
+        kind: AccessKind,
+    },
+
     /// The scheduler was given more than one system with the same ID.
     ///
     /// System IDs are used as stable ordering keys in the execution graph, so
@@ -336,6 +361,14 @@ impl fmt::Display for ExecutionError {
                 f,
                 "{method}: {:?} column {index} for component {component_id} was built for {expected}, got {actual}",
                 access
+            ),
+
+            ExecutionError::RowOutOfRange { chunk, row } =>
+                write!(f, "entity location ({chunk}, {row}) is outside its chunk"),
+
+            ExecutionError::UndeclaredAccess { system_id, component_id, kind } => write!(
+                f,
+                "system {system_id} accessed component {component_id} ({kind:?}) outside its declared access"
             ),
 
             ExecutionError::DuplicateSystemId { system_id } =>

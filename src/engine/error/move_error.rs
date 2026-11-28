@@ -92,16 +92,6 @@ pub enum MoveError {
         got: ArchetypeID,
     },
 
-    /// A batched remove-component would leave entities with no components.
-    ///
-    /// The per-entity `Command::Remove` despawns such entities; the batched
-    /// form refuses instead - use `Command::DespawnBatchTagged` to remove the
-    /// agents outright.
-    BatchWouldEmptyEntity {
-        /// Component whose removal would empty the signature.
-        component_id: ComponentID,
-    },
-
     /// Entity metadata could not be updated consistently after the move.
     MetadataFailure {
         /// The entity being moved, if known.
@@ -183,13 +173,6 @@ impl fmt::Display for MoveError {
                 write!(
                     f,
                     "add-component batch spans archetypes ({expected} and {got}); issue one batch per archetype"
-                )
-            }
-
-            MoveError::BatchWouldEmptyEntity { component_id } => {
-                write!(
-                    f,
-                    "removing component {component_id} would leave entities empty; despawn them instead"
                 )
             }
 
