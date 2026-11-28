@@ -13,7 +13,6 @@ use crate::engine::scheduler::Scheduler;
 use crate::engine::systems::System;
 use crate::engine::types::BoundaryID;
 use crate::engine::types::ChannelID;
-use crate::engine::workers::max_workers;
 use crate::environment::{EnvKey, EnvironmentBoundary, EnvironmentBuilder};
 
 #[cfg(feature = "messaging_gpu")]
@@ -495,7 +494,7 @@ impl ModelBuilder {
 
         let shards = match self.shards {
             Some(shards) => shards,
-            None => EntityShards::new(max_workers() as usize)?,
+            None => EntityShards::new(crate::engine::entity::DEFAULT_SHARDS)?,
         };
 
         let environment = self

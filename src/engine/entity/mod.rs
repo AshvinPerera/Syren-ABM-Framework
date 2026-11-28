@@ -23,8 +23,10 @@
 //! entities are despawned and reused.
 //!
 //! ## Sharding
-//! Entities are distributed across multiple shards (`EntityShards`) to reduce
-//! contention during concurrent spawning, despawning, and lookup operations.
+//! Entities are distributed across shards (`EntityShards`); each shard has its
+//! own index space, so the shard count sets the entity capacity. Spawns are
+//! striped across shards deterministically, and the shard count is part of a
+//! run's provenance: entity ids reproduce only for the same count.
 //!
 //! Each shard maintains:
 //! - A dense pool of entity slots
@@ -54,4 +56,4 @@ mod shards;
 
 pub use entity::Entity;
 pub use location::EntityLocation;
-pub use shards::EntityShards;
+pub use shards::{EntityShards, DEFAULT_SHARDS};

@@ -75,7 +75,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // so the walk is identical whatever the thread count.
                 let context = ecs.run_context();
                 ecs.for_each_entity_w1::<Position>(walk_query.clone(), move |entity, pos| {
-                    let mut rng = DetRng::from_context(context, u64::from(entity.index()));
+                    let mut rng = DetRng::from_context(context, entity.to_raw());
                     pos.x += if rng.next_below(2) == 0 { -1 } else { 1 };
                 })
             },

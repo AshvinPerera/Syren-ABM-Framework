@@ -90,7 +90,7 @@ pub enum SpawnError {
     /// the maximum representable count given `SHARD_BITS`.
     InvalidShardCount {
         /// Number of shards that was requested.
-        requested: u16,
+        requested: usize,
 
         /// Maximum number of shards supported by the current bit layout.
         max: u16,
