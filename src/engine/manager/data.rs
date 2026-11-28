@@ -47,7 +47,6 @@
 
 use std::any::TypeId;
 
-use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use crate::engine::archetype::Archetype;
@@ -74,12 +73,19 @@ use crate::engine::types::GPUResourceID;
 #[cfg(feature = "gpu")]
 use crate::gpu::{GPUResource, GPUResourceRegistry, GpuWorldState};
 
+use crate::engine::types::{WordMap, WordSet};
+
+/// Cached archetype-graph edge: `(component, added?, destination)`.
+type Edge = (ComponentID, bool, ArchetypeID);
+
 /// Core ECS storage and orchestration structure.
 pub struct ECSData {
     archetypes: Vec<Archetype>,
-    signature_map: HashMap<[u64; SIGNATURE_SIZE], ArchetypeID>,
+    signature_map: WordMap<[u64; SIGNATURE_SIZE], ArchetypeID>,
+    /// Per-archetype cache of "add or remove one component" destinations.
+    edges: Vec<smallvec::SmallVec<[Edge; 4]>>,
     archetype_generation: u64,
-    query_match_cache: RwLock<HashMap<QueryMatchKey, QueryMatchEntry>>,
+    query_match_cache: RwLock<WordMap<QueryMatchKey, QueryMatchEntry>>,
     shards: EntityShards,
     next_spawn_shard: ShardID,
     registry: Arc<RwLock<ComponentRegistry>>,
@@ -121,6 +127,14 @@ struct QueryMatchEntry {
     archetype_ids: Arc<[ArchetypeID]>,
 }
 
+/// Outcome of [`ECSData::coalesce`].
+enum Coalesced {
+    /// A run was applied; carries the touched archetypes.
+    Applied(ECSResult<Vec<ArchetypeID>>),
+    /// The command is to be applied on its own.
+    Single(Command),
+}
+
 /// What a component removal did to its entity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RemoveOutcome {
@@ -152,9 +166,10 @@ impl ECSData {
     pub fn new(shards: EntityShards, registry: Arc<RwLock<ComponentRegistry>>) -> Self {
         Self {
             archetypes: Vec::new(),
-            signature_map: HashMap::new(),
+            signature_map: WordMap::default(),
+            edges: Vec::new(),
             archetype_generation: 0,
-            query_match_cache: RwLock::new(HashMap::new()),
+            query_match_cache: RwLock::new(WordMap::default()),
             shards,
             next_spawn_shard: 0,
             registry,
@@ -280,10 +295,37 @@ impl ECSData {
         let arch = Archetype::new(id, *signature, &registry)?;
         drop(registry);
         self.archetypes.push(arch);
+        self.edges.push(smallvec::SmallVec::new());
         self.signature_map.insert(key, id);
         self.invalidate_query_match_cache();
 
         Ok(id)
+    }
+
+    /// Returns the archetype reached from `source` by adding (`add`) or
+    /// removing one component, creating it on first use and caching the
+    /// edge.
+    fn destination_for(
+        &mut self,
+        source: ArchetypeID,
+        component_id: ComponentID,
+        add: bool,
+    ) -> ECSResult<ArchetypeID> {
+        if let Some(&(_, _, destination)) = self.edges[source as usize]
+            .iter()
+            .find(|&&(cid, a, _)| cid == component_id && a == add)
+        {
+            return Ok(destination);
+        }
+        let mut signature = *self.archetypes[source as usize].signature();
+        if add {
+            signature.try_set(component_id)?;
+        } else {
+            signature.try_clear(component_id)?;
+        }
+        let destination = self.get_or_create_archetype(&signature)?;
+        self.edges[source as usize].push((component_id, add, destination));
+        Ok(destination)
     }
 
     fn invalidate_query_match_cache(&mut self) {
@@ -402,30 +444,10 @@ impl ECSData {
             .into());
         }
 
-        let mut new_signature = *self.archetypes[source_id as usize].signature();
-        new_signature.try_set(added_component_id)?;
-
-        let destination_id = self.get_or_create_archetype(&new_signature)?;
-        let source_sig = *self.archetypes[source_id as usize].signature();
+        let destination_id = self.destination_for(source_id, added_component_id, true)?;
         let shards = &self.shards;
-
         let (source, destination) =
             Self::get_archetype_pair_mut(&mut self.archetypes, source_id, destination_id)?;
-
-        let registry = self
-            .registry
-            .read()
-            .map_err(|_| ECSError::from(RegistryError::PoisonedLock))?;
-
-        let factory = || registry.make_empty_component(added_component_id);
-
-        destination
-            .ensure_component(added_component_id, factory)
-            .map_err(ECSError::from)?;
-
-        Self::ensure_shared_components(&source_sig, destination, added_component_id, &registry)?;
-
-        drop(registry);
 
         source.move_row_to_archetype(
             destination,
@@ -501,21 +523,10 @@ impl ECSData {
             return Ok(RemoveOutcome::Despawned);
         }
 
-        let destination_id = self.get_or_create_archetype(&new_signature)?;
-        let source_sig = *self.archetypes[source_id as usize].signature();
+        let destination_id = self.destination_for(source_id, removed_component_id, false)?;
         let shards = &self.shards;
-
         let (source_arch, dest_arch) =
             Self::get_archetype_pair_mut(&mut self.archetypes, source_id, destination_id)?;
-
-        let registry = self
-            .registry
-            .read()
-            .map_err(|_| ECSError::from(RegistryError::PoisonedLock))?;
-
-        Self::ensure_shared_components(&source_sig, dest_arch, removed_component_id, &registry)?;
-
-        drop(registry);
 
         source_arch.move_row_to_archetype(
             dest_arch,
@@ -635,9 +646,28 @@ impl ECSData {
         #[cfg(feature = "gpu")]
         let mut touched: std::collections::BTreeSet<ArchetypeID> =
             std::collections::BTreeSet::new();
-        let mut iter = commands.into_iter();
+        let mut iter = commands.into_iter().peekable();
 
         while let Some(command) = iter.next() {
+            let command = match self.coalesce(command, &mut iter, &mut events) {
+                Coalesced::Applied(result) => {
+                    #[cfg(feature = "gpu")]
+                    if let Ok(ids) = &result {
+                        touched.extend(ids.iter().copied());
+                    }
+                    if let Err(error) = result {
+                        #[cfg(feature = "gpu")]
+                        self.notify_touched_archetypes(&touched);
+                        return Err(CommandDrainFailure {
+                            error,
+                            unapplied: iter.collect(),
+                            events,
+                        });
+                    }
+                    continue;
+                }
+                Coalesced::Single(command) => command,
+            };
             let result = match command {
                 Command::Spawn { bundle } => {
                     let signature = bundle.signature();
@@ -839,6 +869,270 @@ impl ECSData {
         self.notify_touched_archetypes(&touched);
 
         Ok(events)
+    }
+
+    /// Tries to apply `first` together with the commands that follow it as
+    /// one batch.
+    ///
+    /// A run is a maximal sequence of `Add` (or `Remove`) commands for one
+    /// component on distinct live entities of one archetype, or of `Spawn` /
+    /// `SpawnTagged` commands with one signature, each of which would succeed
+    /// on its own. Applying the run as a batch gives exactly the world, the
+    /// entity ids and the events of applying it command by command, at a
+    /// fraction of the cost. Anything else is returned unchanged.
+    fn coalesce(
+        &mut self,
+        first: Command,
+        rest: &mut std::iter::Peekable<std::vec::IntoIter<Command>>,
+        events: &mut CommandEvents,
+    ) -> Coalesced {
+        match first {
+            Command::Add {
+                entity,
+                component_id,
+                value,
+            } => {
+                let Some(location) = self.add_target(entity, component_id, value.as_ref()) else {
+                    return Coalesced::Single(Command::Add {
+                        entity,
+                        component_id,
+                        value,
+                    });
+                };
+                let source = location.archetype;
+                let mut targets = vec![(entity, location.chunk, location.row)];
+                let mut values: Vec<Box<dyn std::any::Any + Send>> = vec![value];
+                let mut seen: WordSet<Entity> = WordSet::default();
+                seen.insert(entity);
+                let expected_type = self.registry.read().ok().and_then(|r| {
+                    r.description_by_component_id(component_id)
+                        .map(|d| d.type_id)
+                });
+                while let Some(Command::Add {
+                    entity: next,
+                    component_id: next_id,
+                    value: next_value,
+                }) = rest.peek()
+                {
+                    if *next_id != component_id
+                        || seen.contains(next)
+                        || Some(next_value.as_ref().type_id()) != expected_type
+                    {
+                        break;
+                    }
+                    let Some(at) = self
+                        .move_source(*next, component_id, true)
+                        .filter(|l| l.archetype == source)
+                    else {
+                        break;
+                    };
+                    let Some(Command::Add { entity, value, .. }) = rest.next() else {
+                        unreachable!("peeked an Add");
+                    };
+                    seen.insert(entity);
+                    targets.push((entity, at.chunk, at.row));
+                    values.push(value);
+                }
+                if targets.len() == 1 {
+                    return Coalesced::Single(Command::Add {
+                        entity,
+                        component_id,
+                        value: values.pop().expect("one value"),
+                    });
+                }
+                Coalesced::Applied(self.apply_move_run(
+                    source,
+                    component_id,
+                    true,
+                    &targets,
+                    vec![crate::engine::archetype::AddedValues::Boxed {
+                        component_id,
+                        values: values
+                            .into_iter()
+                            .map(|v| v as Box<dyn std::any::Any>)
+                            .collect(),
+                    }],
+                ))
+            }
+            Command::Remove {
+                entity,
+                component_id,
+            } => {
+                let Some(location) = self.move_source(entity, component_id, false) else {
+                    return Coalesced::Single(Command::Remove {
+                        entity,
+                        component_id,
+                    });
+                };
+                let source = location.archetype;
+                let mut targets = vec![(entity, location.chunk, location.row)];
+                let mut seen: WordSet<Entity> = WordSet::default();
+                seen.insert(entity);
+                while let Some(Command::Remove {
+                    entity: next,
+                    component_id: next_id,
+                }) = rest.peek()
+                {
+                    if *next_id != component_id || seen.contains(next) {
+                        break;
+                    }
+                    let Some(at) = self
+                        .move_source(*next, component_id, false)
+                        .filter(|l| l.archetype == source)
+                    else {
+                        break;
+                    };
+                    let next = *next;
+                    rest.next();
+                    seen.insert(next);
+                    targets.push((next, at.chunk, at.row));
+                }
+                if targets.len() == 1 {
+                    return Coalesced::Single(Command::Remove {
+                        entity,
+                        component_id,
+                    });
+                }
+                Coalesced::Applied(self.apply_move_run(
+                    source,
+                    component_id,
+                    false,
+                    &targets,
+                    Vec::new(),
+                ))
+            }
+            Command::Spawn { bundle } => self.coalesce_spawns(bundle, None, rest, events),
+            Command::SpawnTagged { bundle, tag } => {
+                self.coalesce_spawns(bundle, Some(tag), rest, events)
+            }
+            other => Coalesced::Single(other),
+        }
+    }
+
+    /// Source archetype of an `Add` that would succeed on its own.
+    fn add_target(
+        &self,
+        entity: Entity,
+        component_id: ComponentID,
+        value: &dyn std::any::Any,
+    ) -> Option<EntityLocation> {
+        let registry = self.registry.read().ok()?;
+        let desc = registry.description_by_component_id(component_id)?;
+        if desc.type_id != value.type_id() {
+            return None;
+        }
+        drop(registry);
+        self.move_source(entity, component_id, true)
+    }
+
+    /// Source archetype of an `Add` (`add`) or `Remove` of `component_id`
+    /// that would move, not fail or despawn, the live `entity`.
+    fn move_source(
+        &self,
+        entity: Entity,
+        component_id: ComponentID,
+        add: bool,
+    ) -> Option<EntityLocation> {
+        let location = self.shards.get_location(entity).ok()??;
+        let signature = self.archetypes[location.archetype as usize].signature();
+        let has = signature.try_has(component_id).ok()?;
+        if add {
+            return (!has).then_some(location);
+        }
+        if !has {
+            return None;
+        }
+        let mut remaining = *signature;
+        remaining.try_clear(component_id).ok()?;
+        (!remaining.components.iter().all(|&bits| bits == 0)).then_some(location)
+    }
+
+    /// Moves a coalesced run of entities from `source` across one edge.
+    fn apply_move_run(
+        &mut self,
+        source: ArchetypeID,
+        component_id: ComponentID,
+        add: bool,
+        targets: &[(Entity, ChunkID, RowID)],
+        added: Vec<crate::engine::archetype::AddedValues>,
+    ) -> ECSResult<Vec<ArchetypeID>> {
+        let destination_id = self.destination_for(source, component_id, add)?;
+        let shards = &self.shards;
+        let (from, to) =
+            Self::get_archetype_pair_mut(&mut self.archetypes, source, destination_id)?;
+        from.migrate_rows_batch(to, shards, targets, added)?;
+        Ok(vec![source, destination_id])
+    }
+
+    /// Coalesces a run of spawns that share `first`'s signature.
+    fn coalesce_spawns(
+        &mut self,
+        first: crate::engine::component::Bundle,
+        first_tag: Option<String>,
+        rest: &mut std::iter::Peekable<std::vec::IntoIter<Command>>,
+        events: &mut CommandEvents,
+    ) -> Coalesced {
+        let signature = first.signature();
+        let spawnable = |data: &Self, bundle: &crate::engine::component::Bundle| -> bool {
+            if bundle.signature() != signature || signature.components.iter().all(|&w| w == 0) {
+                return false;
+            }
+            let Ok(registry) = data.registry.read() else {
+                return false;
+            };
+            signature.iterate_over_components().all(|cid| {
+                registry
+                    .description_by_component_id(cid)
+                    .is_some_and(|desc| bundle.value_type(cid) == Some(desc.type_id))
+            })
+        };
+        let next_is_run = |data: &Self, command: Option<&Command>| match command {
+            Some(Command::Spawn { bundle }) | Some(Command::SpawnTagged { bundle, .. }) => {
+                spawnable(data, bundle)
+            }
+            _ => false,
+        };
+        if !spawnable(self, &first) || !next_is_run(self, rest.peek()) {
+            return Coalesced::Single(match first_tag {
+                Some(tag) => Command::SpawnTagged { bundle: first, tag },
+                None => Command::Spawn { bundle: first },
+            });
+        }
+        let mut bundles = vec![first];
+        let mut tags = vec![first_tag];
+        while next_is_run(self, rest.peek()) {
+            match rest.next() {
+                Some(Command::Spawn { bundle }) => {
+                    bundles.push(bundle);
+                    tags.push(None);
+                }
+                Some(Command::SpawnTagged { bundle, tag }) => {
+                    bundles.push(bundle);
+                    tags.push(Some(tag));
+                }
+                _ => unreachable!("peeked a spawn"),
+            }
+        }
+        let result = (|| {
+            let archetype_id = self.get_or_create_archetype(&signature)?;
+            let shard_ids: Vec<ShardID> = (0..bundles.len())
+                .map(|_| self.pick_spawn_shard())
+                .collect();
+            let entities = self.archetypes[archetype_id as usize].spawn_bundles(
+                &self.shards,
+                &shard_ids,
+                bundles,
+            )?;
+            events.spawned.reserve(entities.len());
+            for (entity, tag) in entities.into_iter().zip(tags) {
+                events.spawned.push(match tag {
+                    Some(tag) => SpawnEvent::tagged(entity, tag),
+                    None => SpawnEvent::untagged(entity),
+                });
+            }
+            Ok(vec![archetype_id])
+        })();
+        Coalesced::Applied(result)
     }
 
     /// Applies one `Despawn` / `DespawnTagged`; a dead entity is a counted
@@ -1060,30 +1354,7 @@ impl ECSData {
             return Err(MoveError::ComponentAlreadyPresent { component_id }.into());
         }
 
-        // Destination archetype: source signature plus the new component.
-        let mut new_signature = *self.archetypes[source_id as usize].signature();
-        new_signature.try_set(component_id)?;
-        let destination_id = self.get_or_create_archetype(&new_signature)?;
-        let source_signature = *self.archetypes[source_id as usize].signature();
-
-        {
-            let registry = self
-                .registry
-                .read()
-                .map_err(|_| ECSError::from(RegistryError::PoisonedLock))?;
-            let (_, destination) =
-                Self::get_archetype_pair_mut(&mut self.archetypes, source_id, destination_id)?;
-            let factory = || registry.make_empty_component(component_id);
-            destination
-                .ensure_component(component_id, factory)
-                .map_err(ECSError::from)?;
-            Self::ensure_shared_components(
-                &source_signature,
-                destination,
-                component_id,
-                &registry,
-            )?;
-        }
+        let destination_id = self.destination_for(source_id, component_id, true)?;
 
         // Descending linear row order; duplicates become adjacent equals.
         resolved.sort_by_key(|&(_, _, location)| {
@@ -1110,12 +1381,11 @@ impl ECSData {
             destination,
             shards,
             &targets,
-            Some(crate::engine::archetype::AddedValues::Column {
+            vec![crate::engine::archetype::AddedValues::Column {
                 component_id,
                 values,
                 order,
-            }),
-            None,
+            }],
         )?;
 
         Ok(vec![source_id, destination_id])
@@ -1183,8 +1453,7 @@ impl ECSData {
             let destination = if new_signature.components.iter().all(|&bits| bits == 0) {
                 None
             } else {
-                let destination_id = self.get_or_create_archetype(&new_signature)?;
-                Some(destination_id)
+                Some(self.destination_for(source_id, component_id, false)?)
             };
             groups.push((source_id, destination, targets));
         }
@@ -1208,13 +1477,7 @@ impl ECSData {
                         source_id,
                         destination_id,
                     )?;
-                    source.migrate_rows_batch(
-                        destination,
-                        shards,
-                        &targets,
-                        None,
-                        Some(component_id),
-                    )?;
+                    source.migrate_rows_batch(destination, shards, &targets, Vec::new())?;
                     touched.push(destination_id);
                 }
             }
@@ -1244,24 +1507,6 @@ impl ECSData {
         for &archetype_id in touched {
             self.gpu_dirty_chunks.notify_archetype_changed(archetype_id);
         }
-    }
-
-    fn ensure_shared_components(
-        source_sig: &Signature,
-        destination: &mut Archetype,
-        excluded: ComponentID,
-        registry: &ComponentRegistry,
-    ) -> ECSResult<()> {
-        for cid in source_sig.iterate_over_components() {
-            if cid == excluded {
-                continue;
-            }
-            let factory = || registry.make_empty_component(cid);
-            destination
-                .ensure_component(cid, factory)
-                .map_err(ECSError::from)?;
-        }
-        Ok(())
     }
 
     /// Reads a component value from a specific entity, cloning it.

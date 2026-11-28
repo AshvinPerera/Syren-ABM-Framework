@@ -29,6 +29,13 @@ pub enum MoveError {
     /// Component storage layouts were inconsistent between archetypes.
     InconsistentStorage,
 
+    /// A value was supplied for a component that the destination archetype
+    /// does not add (it is shared, absent, or supplied twice).
+    UnexpectedAddedComponent {
+        /// The component of the unexpected value.
+        component_id: ComponentID,
+    },
+
     /// Failed to move component data from the source archetype.
     PushFromFailed {
         /// Component being transferred.
@@ -111,6 +118,11 @@ impl fmt::Display for MoveError {
             MoveError::InconsistentStorage => {
                 f.write_str("component storage layouts are inconsistent between archetypes")
             }
+
+            MoveError::UnexpectedAddedComponent { component_id } => write!(
+                f,
+                "a value was supplied for component {component_id}, which the move does not add"
+            ),
 
             MoveError::PushFromFailed {
                 component_id,

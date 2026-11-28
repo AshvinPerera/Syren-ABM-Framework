@@ -146,7 +146,7 @@ pub trait TypeErasedAttribute: sealed::Sealed + Any + Send + Sync {
     /// (rollback). See the typed `Attribute::extend_from_rows` contract.
     ///
     /// # Safety
-    /// `rows` must be unique and sorted in strictly descending linear order.
+    /// `rows` must be unique.
     ///
     /// # Errors
     /// - [`AttributeError::TypeMismatch`] if `source` stores a different type.

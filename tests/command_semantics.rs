@@ -278,3 +278,161 @@ fn swapped_in_entities_keep_their_locations_through_migrations_and_despawns() {
         assert_eq!(w.position_of(e), None);
     }
 }
+
+/// Storage-order snapshot: per component, `(entity raw id, value)` in the
+/// order a one-thread query visits rows.
+fn snapshot(w: &World) -> Vec<Vec<(u64, u32)>> {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap()
+        .install(|| {
+            let world = w.ecs.world_ref();
+            let p = world
+                .query()
+                .unwrap()
+                .read::<Position>()
+                .unwrap()
+                .build()
+                .unwrap();
+            let v = world
+                .query()
+                .unwrap()
+                .read::<Velocity>()
+                .unwrap()
+                .build()
+                .unwrap();
+            let t = world
+                .query()
+                .unwrap()
+                .read::<Tag>()
+                .unwrap()
+                .build()
+                .unwrap();
+            let rows = std::sync::Mutex::new(Vec::new());
+            world
+                .for_each_entity_r1(p, |e, c: &Position| {
+                    rows.lock().unwrap().push((e.to_raw(), c.0))
+                })
+                .unwrap();
+            let positions = std::mem::take(&mut *rows.lock().unwrap());
+            world
+                .for_each_entity_r1(v, |e, c: &Velocity| {
+                    rows.lock().unwrap().push((e.to_raw(), c.0))
+                })
+                .unwrap();
+            let velocities = std::mem::take(&mut *rows.lock().unwrap());
+            world
+                .for_each_entity_r1(t, |e, c: &Tag| rows.lock().unwrap().push((e.to_raw(), c.0)))
+                .unwrap();
+            let tags = std::mem::take(&mut *rows.lock().unwrap());
+            vec![positions, velocities, tags]
+        })
+}
+
+/// A reproducible stream of commands over `entities`, each of which is valid
+/// when applied in order (commands on dead entities included, as no-ops).
+fn command_stream(w: &World, entities: &[Entity], seed: u64) -> Vec<Command> {
+    let mut state = seed;
+    let mut next = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) as u32
+    };
+    // (alive, position, velocity, tag) as each command would leave them.
+    let mut model: Vec<(bool, bool, bool, bool)> = (0..entities.len())
+        .map(|i| (true, true, i % 3 == 0, false))
+        .collect();
+    let mut out = Vec::new();
+    for i in 0..600u32 {
+        let k = (next() as usize) % entities.len();
+        let e = entities[k];
+        let (alive, p, v, t) = model[k];
+        // Long same-kind stretches so runs form, interleaved with others.
+        let kind = (i / 37 + next() % 2) % 6;
+        let command = match kind {
+            0 if !v => {
+                model[k].2 = alive;
+                Command::Add {
+                    entity: e,
+                    component_id: w.velocity,
+                    value: Box::new(Velocity(i)),
+                }
+            }
+            1 => {
+                if alive && v {
+                    model[k].2 = false;
+                    model[k].0 = p || t;
+                }
+                Command::Remove {
+                    entity: e,
+                    component_id: w.velocity,
+                }
+            }
+            2 if !t => {
+                model[k].3 = alive;
+                Command::Add {
+                    entity: e,
+                    component_id: w.tag,
+                    value: Box::new(Tag(i)),
+                }
+            }
+            3 => {
+                if alive && p {
+                    model[k].1 = false;
+                    model[k].0 = v || t;
+                }
+                Command::Remove {
+                    entity: e,
+                    component_id: w.position,
+                }
+            }
+            4 => {
+                let mut bundle = Bundle::new();
+                bundle.insert(w.position, Position(10_000 + i));
+                if next() % 2 == 0 {
+                    bundle.insert(w.tag, Tag(i));
+                }
+                Command::Spawn { bundle }
+            }
+            _ => {
+                model[k].0 = false;
+                Command::Despawn { entity: e }
+            }
+        };
+        out.push(command);
+    }
+    out
+}
+
+#[test]
+fn batched_and_one_by_one_application_build_identical_worlds() {
+    for seed in [1u64, 7, 42] {
+        let build = |one_by_one: bool| {
+            let w = world();
+            let entities: Vec<Entity> = (0..120)
+                .map(|i| w.spawn(Some(i), if i % 3 == 0 { Some(i) } else { None }))
+                .collect();
+            let mut stale = 0usize;
+            let mut despawned = Vec::new();
+            for command in command_stream(&w, &entities, seed) {
+                w.defer(command);
+                if one_by_one {
+                    let events = w.ecs.apply_deferred_commands().unwrap();
+                    stale += events.stale.adds + events.stale.removes + events.stale.despawns;
+                    despawned.extend(events.despawned.iter().map(|e| e.entity));
+                }
+            }
+            if !one_by_one {
+                let events = w.ecs.apply_deferred_commands().unwrap();
+                stale += events.stale.adds + events.stale.removes + events.stale.despawns;
+                despawned.extend(events.despawned.iter().map(|e| e.entity));
+            }
+            (snapshot(&w), stale, despawned)
+        };
+        let batched = build(false);
+        let single = build(true);
+        assert!(batched == single, "seed {seed}: worlds differ");
+    }
+}

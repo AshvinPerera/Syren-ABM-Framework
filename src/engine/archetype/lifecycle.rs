@@ -304,6 +304,76 @@ impl Archetype {
         Ok(())
     }
 
+    /// Spawns one entity per bundle, locking each column once.
+    ///
+    /// Every bundle must carry exactly this archetype's components with the
+    /// registered types (the caller checks this). Entity `k` is allocated in
+    /// `shard_ids[k]`, so ids and storage order are those of spawning the
+    /// bundles one at a time. On failure nothing is spawned.
+    pub(crate) fn spawn_bundles(
+        &mut self,
+        shards: &EntityShards,
+        shard_ids: &[ShardID],
+        mut bundles: Vec<crate::engine::component::Bundle>,
+    ) -> ECSResult<Vec<Entity>> {
+        let count = bundles.len();
+        let start = self.length()?;
+        let last = start + count - 1;
+        if ChunkID::try_from(last / CHUNK_CAP).is_err() {
+            return Err(
+                SpawnError::StoragePushFailedWith(AttributeError::IndexOverflow("ChunkID")).into(),
+            );
+        }
+        self.reserve_additional_rows(count)?;
+
+        let ids: Vec<ComponentID> = self.components.iter().map(|(cid, _)| *cid).collect();
+        for (written, (component_id, attr)) in self.components.iter().enumerate() {
+            let mut guard = Self::lock_write_spawn(attr)?;
+            for bundle in bundles.iter_mut() {
+                let pushed = match bundle.take(*component_id) {
+                    Some(value) => guard.push_dyn(value).map(|_| ()),
+                    None => Err(AttributeError::InternalInvariant(
+                        crate::engine::error::AttributeInvariantViolation::LengthMismatch,
+                    )),
+                };
+                if let Err(error) = pushed {
+                    let _ = guard.truncate_to(start);
+                    drop(guard);
+                    self.truncate_columns_to(&ids[..written], start);
+                    return Err(SpawnError::StoragePushFailedWith(error).into());
+                }
+            }
+        }
+
+        let mut entities = Vec::with_capacity(count);
+        for (k, &shard_id) in shard_ids.iter().enumerate().take(count) {
+            let index = start + k;
+            let location = EntityLocation {
+                archetype: self.archetype_id,
+                chunk: (index / CHUNK_CAP) as ChunkID,
+                row: (index % CHUNK_CAP) as RowID,
+            };
+            match shards.spawn_on(shard_id, location) {
+                Ok(entity) => entities.push(entity),
+                Err(error) => {
+                    for entity in entities {
+                        let _ = shards.despawn(entity);
+                    }
+                    self.truncate_columns_to(&ids, start);
+                    return Err(error.into());
+                }
+            }
+        }
+        if let Err(error) = self.commit_batch_rows(start, &entities) {
+            for &entity in &entities {
+                let _ = shards.despawn(entity);
+            }
+            self.truncate_columns_to(&ids, start);
+            return Err(error);
+        }
+        Ok(entities)
+    }
+
     fn rollback_written_positions(
         components: &[(ComponentID, LockedAttribute)],
         positions: &[(usize, ChunkID, RowID)],

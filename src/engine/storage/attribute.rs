@@ -578,9 +578,8 @@ impl<T> Attribute<T> {
     /// (rollback).
     ///
     /// # Safety
-    /// `rows` must be unique and sorted in strictly descending linear order,
-    /// so each commit-phase swap-remove back-fills from a row that is not a
-    /// pending target.
+    /// `rows` must be unique: each source value may be copied at most once,
+    /// or the commit would leave two owners.
     ///
     /// # Errors
     /// Positions and addressability are validated before any mutation.
@@ -590,8 +589,12 @@ impl<T> Attribute<T> {
         rows: &[(ChunkID, RowID)],
     ) -> Result<(usize, usize), AttributeError> {
         debug_assert!(
-            rows.windows(2).all(|w| (w[0].0, w[0].1) > (w[1].0, w[1].1)),
-            "rows must be unique and strictly descending"
+            {
+                let mut sorted = rows.to_vec();
+                sorted.sort_unstable();
+                sorted.windows(2).all(|w| w[0] != w[1])
+            },
+            "rows must be unique"
         );
         let count = rows.len();
         let start = self.length;

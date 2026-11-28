@@ -109,9 +109,15 @@ impl Bundle {
     /// Returns `true` if all components required by `required` are present in this bundle.
     #[inline]
     pub fn is_complete_for(&self, required: &Signature) -> bool {
-        required
-            .iterate_over_components()
-            .all(|cid| self.signature.has(cid))
+        self.signature.contains_all(required)
+    }
+
+    /// Returns the `TypeId` of the value stored for `component_id`, if any.
+    pub(crate) fn value_type(&self, component_id: ComponentID) -> Option<std::any::TypeId> {
+        self.values
+            .iter()
+            .find(|(cid, _)| *cid == component_id)
+            .map(|(_, value)| value.as_ref().type_id())
     }
 
     /// Builds a signature representing the components present in this bundle.
@@ -155,6 +161,7 @@ impl DynamicBundle for Bundle {
             .position(|(cid, _)| *cid == component_id)?;
 
         let (_, value) = self.values.swap_remove(index);
+        self.signature.clear(component_id);
         Some(value)
     }
 }
@@ -162,6 +169,21 @@ impl DynamicBundle for Bundle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn take_removes_the_component_from_the_signature() {
+        let mut bundle = Bundle::new();
+        bundle.insert(3, 7_u32);
+        bundle.insert(5, 1_u8);
+        assert!(bundle.take(3).is_some());
+        assert!(!bundle.signature().has(3));
+        assert!(bundle.signature().has(5));
+        let mut required = Signature::default();
+        required.set(5);
+        assert!(bundle.is_complete_for(&required));
+        required.set(3);
+        assert!(!bundle.is_complete_for(&required));
+    }
     use crate::engine::error::RegistryError;
     use crate::engine::types::COMPONENT_CAP;
 
