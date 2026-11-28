@@ -231,13 +231,7 @@ pub(crate) fn plan<'a>(
 ) -> Result<Plan<'a>, ExecutionError> {
     let n_reads = query.reads().len();
     let n_writes = query.writes().len();
-    let mut lock_order: SmallVec<[(ComponentID, bool); 8]> = query
-        .read_ids()
-        .iter()
-        .map(|&cid| (cid, false))
-        .chain(query.write_ids().iter().map(|&cid| (cid, true)))
-        .collect();
-    lock_order.sort_unstable_by_key(|&(cid, _)| cid);
+    let lock_order = query.access_order();
 
     let mut guards = Guards::default();
     let mut views = Vec::new();
@@ -258,7 +252,7 @@ pub(crate) fn plan<'a>(
 
         let mut read_locked: SmallVec<[(ComponentID, ReadGuard<'a>); 8]> = SmallVec::new();
         let mut write_locked: SmallVec<[(ComponentID, WriteGuard<'a>); 8]> = SmallVec::new();
-        for &(cid, is_write) in &lock_order {
+        for &(cid, is_write) in lock_order {
             let locked = archetype
                 .component_locked(cid)
                 .ok_or(ExecutionError::MissingComponent { component_id: cid })?;

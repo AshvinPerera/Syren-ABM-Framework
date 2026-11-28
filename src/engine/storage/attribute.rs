@@ -36,7 +36,7 @@ type Chunk<T> = Box<[MaybeUninit<T>]>;
 ///   chunks).
 /// - Only chunk 0 may have a capacity below `CHUNK_CAP`, and only while it is
 ///   the sole chunk. Its capacity grows geometrically from
-///   [`FIRST_CHUNK_ROWS`] as rows are appended.
+///   64 rows as rows are appended.
 /// - Slots at or beyond the initialised prefix are never read as `T`.
 /// - `length` is updated **before** any drop glue runs. A panicking `Drop`
 ///   therefore leaks the values that were not yet dropped but never drops a

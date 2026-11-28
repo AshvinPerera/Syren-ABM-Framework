@@ -32,6 +32,8 @@
 
 use std::fmt;
 
+use smallvec::SmallVec;
+
 use super::tracker::BorrowTracker;
 use crate::engine::error::{ExecutionError, InvalidAccessReason};
 use crate::engine::types::ComponentID;
@@ -50,8 +52,8 @@ use crate::engine::types::ComponentID;
 /// Writes are always acquired before reads.
 pub struct BorrowGuard<'a> {
     tracker: &'a BorrowTracker,
-    reads: Vec<ComponentID>,
-    writes: Vec<ComponentID>,
+    reads: SmallVec<[ComponentID; 8]>,
+    writes: SmallVec<[ComponentID; 8]>,
 }
 
 impl fmt::Debug for BorrowGuard<'_> {
@@ -88,8 +90,8 @@ impl<'a> BorrowGuard<'a> {
         reads: &[ComponentID],
         writes: &[ComponentID],
     ) -> Result<Self, ExecutionError> {
-        let mut r = reads.to_vec();
-        let mut w = writes.to_vec();
+        let mut r: SmallVec<[ComponentID; 8]> = reads.iter().copied().collect();
+        let mut w: SmallVec<[ComponentID; 8]> = writes.iter().copied().collect();
 
         r.sort_unstable();
         w.sort_unstable();
@@ -108,8 +110,8 @@ impl<'a> BorrowGuard<'a> {
 
         // Acquire writes first, then reads.
         // On failure, release everything acquired so far.
-        let mut acquired_writes: Vec<ComponentID> = Vec::with_capacity(w.len());
-        let mut acquired_reads: Vec<ComponentID> = Vec::with_capacity(r.len());
+        let mut acquired_writes: SmallVec<[ComponentID; 8]> = SmallVec::new();
+        let mut acquired_reads: SmallVec<[ComponentID; 8]> = SmallVec::new();
 
         let rollback = |aw: &[ComponentID], ar: &[ComponentID]| {
             for &id in ar.iter().rev() {

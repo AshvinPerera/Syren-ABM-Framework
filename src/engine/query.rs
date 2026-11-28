@@ -141,6 +141,9 @@ pub struct BuiltQuery {
     writes: Vec<QueryComponent>,
     read_ids: Vec<ComponentID>,
     write_ids: Vec<ComponentID>,
+    /// Every accessed component with its mode (`true` = write), sorted by
+    /// id: the lock and borrow order, computed once at build time.
+    access_order: smallvec::SmallVec<[(ComponentID, bool); 8]>,
 }
 
 impl BuiltQuery {
@@ -148,6 +151,12 @@ impl BuiltQuery {
     #[inline]
     pub(crate) fn signature(&self) -> &QuerySignature {
         &self.signature
+    }
+
+    /// Every accessed component and whether it is written, ascending by id.
+    #[inline]
+    pub(crate) fn access_order(&self) -> &[(ComponentID, bool)] {
+        &self.access_order
     }
 
     /// Component IDs accessed in read-only mode, in declaration order.
@@ -500,12 +509,19 @@ impl QueryBuilder {
             }
         }
 
+        let mut access_order: smallvec::SmallVec<[(ComponentID, bool); 8]> = read_ids
+            .iter()
+            .map(|&cid| (cid, false))
+            .chain(write_ids.iter().map(|&cid| (cid, true)))
+            .collect();
+        access_order.sort_unstable_by_key(|&(cid, _)| cid);
         Ok(BuiltQuery {
             signature: self.signature,
             reads: self.reads,
             writes: self.writes,
             read_ids,
             write_ids,
+            access_order,
         })
     }
 
