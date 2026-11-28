@@ -158,7 +158,7 @@ impl Archetype {
                 .write()
                 .map_err(|_| ECSError::from(InternalViolation::ArchetypeMetaLockPoisoned))?;
 
-            Self::ensure_capacity(&mut meta, chunk as usize + 1);
+            Self::ensure_row(&mut meta, chunk as usize, row as usize);
 
             if meta.entity_positions[chunk as usize][row as usize] != Entity::PLACEHOLDER {
                 drop(meta);
@@ -266,10 +266,10 @@ impl Archetype {
                 .meta
                 .write()
                 .map_err(|_| ECSError::from(InternalViolation::ArchetypeMetaLockPoisoned))?;
-            Self::ensure_capacity(&mut meta, entity_chunk as usize + 1);
+            Self::ensure_row(&mut meta, entity_chunk as usize, entity_row as usize);
 
             if let Some((moved_chunk, moved_row)) = moved_from {
-                Self::ensure_capacity(&mut meta, moved_chunk as usize + 1);
+                Self::ensure_row(&mut meta, moved_chunk as usize, moved_row as usize);
                 let moved_entity = meta.entity_positions[moved_chunk as usize][moved_row as usize];
                 if moved_entity == Entity::PLACEHOLDER {
                     return Err(InternalViolation::DespawnMovedSlotMissingEntity.into());
@@ -518,9 +518,7 @@ impl Archetype {
             .write()
             .map_err(|_| ECSError::from(InternalViolation::ArchetypeMetaLockPoisoned))?;
 
-        let end = start + entities.len();
-        let last_chunk = if end == 0 { 0 } else { (end - 1) / CHUNK_CAP };
-        Self::ensure_capacity(&mut meta, last_chunk + 1);
+        Self::ensure_rows(&mut meta, start + entities.len());
 
         for (offset, &entity) in entities.iter().enumerate() {
             let index = start + offset;
@@ -596,7 +594,7 @@ impl Archetype {
                 }
             }
 
-            Self::ensure_capacity(&mut meta, chunk as usize + 1);
+            Self::ensure_row(&mut meta, chunk as usize, row as usize);
             if let Some((moved_chunk, moved_row)) = moved_from {
                 let moved_entity = meta.entity_positions[moved_chunk as usize][moved_row as usize];
                 if moved_entity == Entity::PLACEHOLDER {

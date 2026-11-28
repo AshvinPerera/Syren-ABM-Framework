@@ -207,19 +207,38 @@ impl Archetype {
         self.signature.has(component_id)
     }
 
-    /// Ensures that `entity_positions` contains at least `chunk_count` chunks.
+    /// Ensures `entity_positions` can hold rows `0..rows`.
     ///
-    /// ## Purpose
-    /// Expands chunk metadata storage to match component column allocations.
-    ///
-    /// ## Invariants
-    /// - Each added chunk contains exactly `CHUNK_CAP` rows.
-    /// - Does not allocate component data; only entity metadata.
-    pub(super) fn ensure_capacity(meta: &mut ArchetypeMeta, chunk_count: usize) {
-        while meta.entity_positions.len() < chunk_count {
-            meta.entity_positions
-                .push(vec![Entity::PLACEHOLDER; CHUNK_CAP]);
+    /// Every chunk but the last is sized to `CHUNK_CAP`; the last grows
+    /// geometrically from 64 slots, so a small archetype's metadata stays
+    /// small. Does not change `length`.
+    pub(super) fn ensure_rows(meta: &mut ArchetypeMeta, rows: usize) {
+        let chunks = rows.div_ceil(CHUNK_CAP);
+        let first = meta.entity_positions.len().saturating_sub(1);
+        while meta.entity_positions.len() < chunks {
+            meta.entity_positions.push(Vec::new());
         }
+        for c in first..chunks {
+            let needed = (rows - c * CHUNK_CAP).min(CHUNK_CAP);
+            let positions = &mut meta.entity_positions[c];
+            if positions.len() < needed {
+                let target = if c + 1 < chunks {
+                    CHUNK_CAP
+                } else {
+                    needed
+                        .next_power_of_two()
+                        .max(positions.len() * 2)
+                        .clamp(64, CHUNK_CAP)
+                };
+                positions.resize(target, Entity::PLACEHOLDER);
+            }
+        }
+    }
+
+    /// Ensures `entity_positions[chunk][row]` exists.
+    #[inline]
+    pub(super) fn ensure_row(meta: &mut ArchetypeMeta, chunk: usize, row: usize) {
+        Self::ensure_rows(meta, chunk * CHUNK_CAP + row + 1);
     }
 
     /// Reserves storage for at least `additional_rows` more appended rows.
@@ -234,11 +253,7 @@ impl Archetype {
             ((current_len - 1) / CHUNK_CAP) + 1
         };
         let needed_len = current_len.saturating_add(additional_rows);
-        let needed_chunks = if needed_len == 0 {
-            0
-        } else {
-            ((needed_len - 1) / CHUNK_CAP) + 1
-        };
+        let needed_chunks = needed_len.div_ceil(CHUNK_CAP);
         let additional_chunks = needed_chunks.saturating_sub(current_chunks);
 
         for (_, attr) in &self.components {
@@ -250,7 +265,7 @@ impl Archetype {
             .meta
             .write()
             .map_err(|_| ECSError::from(InternalViolation::ArchetypeMetaLockPoisoned))?;
-        Self::ensure_capacity(&mut meta, needed_chunks);
+        Self::ensure_rows(&mut meta, needed_len);
         Ok(())
     }
 

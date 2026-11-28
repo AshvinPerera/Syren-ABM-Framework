@@ -366,7 +366,7 @@ impl Archetype {
                     }
                 }
 
-                Self::ensure_capacity(&mut meta, chunk as usize + 1);
+                Self::ensure_row(&mut meta, chunk as usize, row as usize);
                 if let Some((moved_chunk, moved_row)) = moved_from {
                     let moved_entity =
                         meta.entity_positions[moved_chunk as usize][moved_row as usize];
