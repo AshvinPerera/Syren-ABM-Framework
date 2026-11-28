@@ -1,4 +1,4 @@
-﻿//! Scoped borrow guard for coordinating component access across systems.
+//! Scoped borrow guard for coordinating component access across systems.
 //!
 //! This module provides [`BorrowGuard`], a RAII type that acquires and releases
 //! read/write borrows on [`ComponentID`]s through a shared [`BorrowTracker`].
@@ -28,7 +28,7 @@
 //!
 //! Attempting to include the same [`ComponentID`] in both the read and write
 //! sets, or acquiring a borrow that conflicts with one held by another system,
-//! will return an [`ExecutionError`] without leaving the tracker in a dirty state.
+//! will return an [`ExecutionError`] and leave the tracker unchanged.
 
 use std::fmt;
 
@@ -113,7 +113,7 @@ impl<'a> BorrowGuard<'a> {
 
         let rollback = |aw: &[ComponentID], ar: &[ComponentID]| {
             for &id in ar.iter().rev() {
-                tracker.release_read(id);
+                let _ = tracker.release_read(id);
             }
             for &id in aw.iter().rev() {
                 tracker.release_write(id);
@@ -148,7 +148,11 @@ impl Drop for BorrowGuard<'_> {
     /// Releases all acquired borrows in reverse order.
     fn drop(&mut self) {
         for &component_id in self.reads.iter().rev() {
-            self.tracker.release_read(component_id);
+            let released = self.tracker.release_read(component_id);
+            debug_assert!(
+                released.is_ok(),
+                "read borrow of {component_id} was not held"
+            );
         }
         for &component_id in self.writes.iter().rev() {
             self.tracker.release_write(component_id);

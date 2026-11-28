@@ -25,20 +25,22 @@
 //! ## Synchronization Strategy
 //!
 //! - Uses atomic operations with acquire/release ordering.
-//! - The same thread re-acquiring the same component will deadlock.
-//! - Both `acquire_read` and `acquire_write` enforce a bounded spin limit
-//!   (default [`DEFAULT_SPIN_LIMIT`]) and return
-//!   [`ExecutionError::BorrowConflict`] if the limit is exceeded, converting
-//!   potential hangs into actionable errors.
+//! - Scheduled systems only issue queries within their declared access, and
+//!   the scheduler never runs conflicting systems together, so a conflicting
+//!   borrow is a bug in the caller (for example two conflicting queries run
+//!   concurrently inside one system). By default acquisition therefore does
+//!   not wait: a conflict returns [`ExecutionError::BorrowConflict`]
+//!   immediately and deterministically. A tracker built with a spin limit
+//!   waits that many iterations for a writer to leave first.
 //!
 //! ## RAII Integration
 //!
 //! The [`BorrowGuard`] type provides RAII-style acquisition and release
-//! of multiple component borrows for the full lifetime of a query or system.
+//! of multiple component borrows for the full lifetime of a query, including
+//! on early return and unwind, so no state outlives a query.
 //!
-//! `clear()` uses a **dirty bitset** to avoid resetting all 4096 atomics on
-//! every stage boundary. Only components that were actually borrowed during
-//! the stage are touched during clear.
+//! The tracker holds one atomic per possible component (`COMPONENT_CAP` =
+//! 256 slots, about 2 KB).
 
 mod guard;
 mod tracker;

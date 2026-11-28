@@ -12,7 +12,7 @@
 //! - [`begin_tick`](BoundaryResource::begin_tick) - before any system runs
 //!   in a tick.
 //! - [`finalise`](BoundaryResource::finalise) - at each scheduler boundary
-//!   stage, after `clear_borrows`, GPU sync, and `apply_deferred_commands`,
+//!   stage, after GPU sync and `apply_deferred_commands`,
 //!   for the channels whose last producer just completed.
 //! - [`end_tick`](BoundaryResource::end_tick) - after the final stage and
 //!   the final `apply_deferred_commands`.

@@ -265,10 +265,10 @@ impl ECSManager {
     /// 1. `begin_tick` on every registered boundary resource (no systems
     ///    running).
     /// 2. Scheduler executes all stages; boundary stages internally
-    ///    invoke `clear_borrows`, GPU sync (if enabled),
-    ///    `apply_deferred_commands`, and `finalise_boundaries`.
-    /// 3. A final `clear_borrows` and `apply_deferred_commands` drain any
-    ///    tail state produced in the last stage.
+    ///    invoke GPU sync (if enabled), `apply_deferred_commands`, and
+    ///    `finalise_boundaries`.
+    /// 3. A final `apply_deferred_commands` drains any commands produced
+    ///    in the last stage.
     /// 4. `end_tick` on every registered boundary resource.
     ///
     /// If any step fails, the error is returned immediately and subsequent
@@ -280,7 +280,6 @@ impl ECSManager {
 
         let world = self.world_ref();
         scheduler.run(world)?;
-        world.clear_borrows();
         let _spawned = self.apply_deferred_commands()?;
 
         self.end_tick()?;
@@ -508,7 +507,7 @@ impl ECSManager {
     }
 
     /// Called by the scheduler at each boundary stage, after
-    /// `clear_borrows`, GPU sync, and `apply_deferred_commands`.
+    /// GPU sync and `apply_deferred_commands`.
     ///
     /// Routes the call to each resource that owns at least one of
     /// `channels`. A resource that owns no listed channel is skipped.

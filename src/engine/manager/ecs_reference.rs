@@ -88,12 +88,6 @@ impl<'a> ECSReference<'a> {
         }
     }
 
-    /// Clears all component borrows. Must only be called when no systems are running.
-    #[inline]
-    pub(crate) fn clear_borrows(&self) {
-        self.manager.borrows.clear();
-    }
-
     #[inline]
     #[allow(clippy::result_large_err)]
     pub(crate) fn apply_deferred_commands_with_events(

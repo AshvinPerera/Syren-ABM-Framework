@@ -968,8 +968,6 @@ impl Scheduler {
                 StageType::Boundary => {
                     let _s = profiler::span("Stage::Boundary");
 
-                    ecs.clear_borrows();
-
                     #[cfg(feature = "gpu")]
                     {
                         let _g0 = profiler::span("GPU::sync_pending_to_cpu");
@@ -1051,12 +1049,9 @@ impl Scheduler {
                             .unwrap_or(Ok(())),
                     };
                     if let Err(error) = outcome {
-                        ecs.clear_borrows();
                         ecs.discard_deferred_commands();
                         return Err(error);
                     }
-
-                    ecs.clear_borrows();
                 }
 
                 StageType::Gpu => {
@@ -1102,8 +1097,6 @@ impl Scheduler {
                                     )
                                 })?;
                             }
-
-                            ecs.clear_borrows();
                         }
                     }
                 }

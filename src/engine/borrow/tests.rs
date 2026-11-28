@@ -4,7 +4,7 @@
 //!
 //! - **BorrowTracker** - initial state, single and multiple readers, write
 //!   acquisition and release, conflict detection (read-write, write-read,
-//!   write-write), dirty-tracked [`BorrowTracker::clear`], and the atomicity
+//!   write-write), release errors, and the atomicity
 //!   guarantee that the last reader transitions directly `2 -> 0` without
 //!   passing through the transient write-lock state `1`.
 //!
@@ -60,7 +60,7 @@ fn single_read_acquire_and_release() {
     tracker.acquire_read(id).unwrap();
     assert_eq!(tracker.states[id as usize].load(Ordering::Relaxed), 2);
 
-    tracker.release_read(id);
+    tracker.release_read(id).unwrap();
     assert_eq!(tracker.states[id as usize].load(Ordering::Relaxed), 0);
 }
 
@@ -75,15 +75,15 @@ fn multiple_readers() {
     // 3 readers -> state = 4
     assert_eq!(tracker.states[id as usize].load(Ordering::Relaxed), 4);
 
-    tracker.release_read(id);
+    tracker.release_read(id).unwrap();
     // 2 readers -> state = 3
     assert_eq!(tracker.states[id as usize].load(Ordering::Relaxed), 3);
 
-    tracker.release_read(id);
+    tracker.release_read(id).unwrap();
     // 1 reader -> state = 2
     assert_eq!(tracker.states[id as usize].load(Ordering::Relaxed), 2);
 
-    tracker.release_read(id);
+    tracker.release_read(id).unwrap();
     // 0 readers -> state = 0 (unlocked, not 1)
     assert_eq!(tracker.states[id as usize].load(Ordering::Relaxed), 0);
 }
@@ -112,7 +112,7 @@ fn write_blocked_by_reader_returns_borrow_conflict() {
     assert_borrow_conflict!(result, id, AccessKind::Read, AccessKind::Write);
 
     // Clean up.
-    tracker.release_read(id);
+    tracker.release_read(id).unwrap();
 }
 
 #[test]
@@ -146,51 +146,31 @@ fn write_blocked_by_writer_returns_borrow_conflict() {
 }
 
 #[test]
-fn clear_resets_all_states() {
+fn release_without_a_read_borrow_is_an_error_and_changes_nothing() {
     let tracker = BorrowTracker::new();
-
-    tracker.acquire_read(0).unwrap();
-    tracker.acquire_read(1).unwrap();
-    tracker.acquire_write(2).unwrap();
-
-    tracker.clear();
-
-    // Verify touched components are cleared.
-    assert_eq!(tracker.states[0].load(Ordering::Relaxed), 0);
-    assert_eq!(tracker.states[1].load(Ordering::Relaxed), 0);
-    assert_eq!(tracker.states[2].load(Ordering::Relaxed), 0);
-
-    // Verify dirty bitset is also cleared.
-    for word in &tracker.dirty {
-        assert_eq!(word.load(Ordering::Relaxed), 0);
-    }
+    assert!(tracker.release_read(5).is_err());
+    assert_eq!(tracker.states[5].load(Ordering::Acquire), 0);
+    tracker.acquire_write(5).unwrap();
+    assert!(tracker.release_read(5).is_err());
+    assert_eq!(tracker.states[5].load(Ordering::Acquire), 1);
+    tracker.release_write(5);
 }
 
 #[test]
-fn clear_only_touches_dirty_components() {
-    // This test verifies that clear() uses dirty tracking:
-    // components that were never borrowed should remain untouched.
-    let tracker = BorrowTracker::new();
-
-    // Borrow a few specific components.
-    tracker.acquire_read(100).unwrap();
-    tracker.acquire_write(200).unwrap();
-
-    // Manually set a non-dirty component to a sentinel value to verify
-    // clear() doesn't touch it. This is a white-box test.
-    tracker.states[255].store(42, Ordering::Relaxed);
-
-    tracker.clear();
-
-    // Borrowed components should be cleared.
-    assert_eq!(tracker.states[100].load(Ordering::Relaxed), 0);
-    assert_eq!(tracker.states[200].load(Ordering::Relaxed), 0);
-
-    // Non-dirty component should still have sentinel value.
-    assert_eq!(tracker.states[255].load(Ordering::Relaxed), 42);
-
-    // Clean up the sentinel so it doesn't affect other tests.
-    tracker.states[255].store(0, Ordering::Relaxed);
+fn concurrent_readers_never_report_a_conflict() {
+    // Reader-count retries do not count toward the spin limit.
+    let tracker = BorrowTracker::with_spin_limit(0);
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| {
+                for _ in 0..10_000 {
+                    tracker.acquire_read(9).unwrap();
+                    tracker.release_read(9).unwrap();
+                }
+            });
+        }
+    });
+    assert_eq!(tracker.states[9].load(Ordering::Acquire), 0);
 }
 
 #[test]
@@ -205,7 +185,7 @@ fn release_read_last_reader_goes_to_zero_not_one() {
     tracker.acquire_read(id).unwrap();
     assert_eq!(tracker.states[id as usize].load(Ordering::Relaxed), 2);
 
-    tracker.release_read(id);
+    tracker.release_read(id).unwrap();
     // Must be 0, not 1.
     assert_eq!(tracker.states[id as usize].load(Ordering::Relaxed), 0);
 }
@@ -220,7 +200,7 @@ fn reacquire_after_release() {
 
     // Should be acquirable again.
     tracker.acquire_read(id).unwrap();
-    tracker.release_read(id);
+    tracker.release_read(id).unwrap();
 
     tracker.acquire_write(id).unwrap();
     tracker.release_write(id);
@@ -239,7 +219,7 @@ fn independent_components_do_not_interfere() {
     assert_eq!(tracker.states[2].load(Ordering::Relaxed), 1);
 
     tracker.release_write(0);
-    tracker.release_read(1);
+    tracker.release_read(1).unwrap();
     tracker.release_write(2);
 }
 
