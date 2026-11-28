@@ -78,7 +78,6 @@ pub trait TargetedMessage: Message {
 /// [`AccessSets`](crate::AccessSets) declarations. Runtime emission and reads
 /// pass the same handle back to [`MessageBufferSet`](crate::messaging::MessageBufferSet),
 /// which keeps the raw type index private to the messaging module.
-#[derive(Debug, PartialEq, Eq, Hash)]
 pub struct MessageHandle<M: Message> {
     pub(crate) message_type_id: MessageTypeID,
     pub(crate) registry_id: u64,
@@ -114,6 +113,64 @@ impl<M: Message> Clone for MessageHandle<M> {
 }
 
 impl<M: Message> Copy for MessageHandle<M> {}
+
+// The trait impls below are written by hand so they hold for every message
+// type `M`, not only for types that implement the trait themselves.
+impl<M: Message> std::fmt::Debug for MessageHandle<M> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MessageHandle")
+            .field("message", &std::any::type_name::<M>())
+            .field("message_type_id", &self.message_type_id)
+            .field("registry_id", &self.registry_id)
+            .field("channel_id", &self.channel_id)
+            .finish()
+    }
+}
+
+impl<M: Message> PartialEq for MessageHandle<M> {
+    fn eq(&self, other: &Self) -> bool {
+        self.message_type_id == other.message_type_id
+            && self.registry_id == other.registry_id
+            && self.channel_id == other.channel_id
+    }
+}
+
+impl<M: Message> Eq for MessageHandle<M> {}
+
+impl<M: Message> std::hash::Hash for MessageHandle<M> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.message_type_id.hash(state);
+        self.registry_id.hash(state);
+        self.channel_id.hash(state);
+    }
+}
+
+#[cfg(test)]
+mod handle_tests {
+    use super::*;
+
+    #[derive(Clone, Copy)]
+    struct Plain(u8);
+    impl Message for Plain {}
+
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct Holder {
+        handle: MessageHandle<Plain>,
+    }
+
+    #[test]
+    fn handles_of_plain_types_derive_through_containers() {
+        let a = Holder {
+            handle: MessageHandle::new(MessageTypeID(1), 7, 3),
+        };
+        let b = Holder {
+            handle: MessageHandle::new(MessageTypeID(1), 7, 3),
+        };
+        assert_eq!(a, b);
+        assert!(format!("{a:?}").contains("MessageHandle"));
+        let _ = Plain(0).0;
+    }
+}
 
 /// An opaque, dense index assigned to each message type at registration time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

@@ -1,4 +1,9 @@
 //! Runtime storage and boundary lifecycle for typed messages.
+//!
+//! Emission stages messages per worker thread (see the staging module); the
+//! boundary that finalises a channel drains them in delivery order and builds
+//! the specialisation's index. Readers then borrow the finalised buffers until
+//! the next tick begins.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -14,12 +19,12 @@ use super::message::{
     BruteForceMessage, BucketMessage, Message, MessageHandle, MessageTypeID, SpatialMessage,
     TargetedMessage,
 };
-use super::registry::{MessageRegistry, Specialisation};
+use super::registry::{MessageDescriptor, MessageRegistry, Specialisation};
 use super::specialisations::brute_force::{BruteForceBuffer, BruteForceIter};
 use super::specialisations::bucket::{BucketBuffer, BucketIter};
 use super::specialisations::spatial::{SpatialBuffer, SpatialQueryIter};
 use super::specialisations::targeted::{InboxIter, TargetedBuffer};
-use super::thread_local_emit::{self, MessageEmitter, MessageRuntimeID};
+use super::staging::{ItemLayout, MessageEmitter, Staging};
 
 #[cfg(feature = "messaging_gpu")]
 use super::gpu::{targeted_index_words, GpuFinaliseOutput, GpuMessageResource};
@@ -35,10 +40,10 @@ pub(crate) struct MessageBufferSetInner {
     bucket: Vec<Option<BucketBuffer>>,
     spatial: Vec<Option<SpatialBuffer>>,
     targeted: Vec<Option<TargetedBuffer>>,
+    /// Drain target for keyed specialisations, reused across ticks.
+    raw: Vec<AlignedBuffer>,
     channel_to_mtid: HashMap<ChannelID, MessageTypeID>,
 }
-
-unsafe impl Sync for MessageBufferSetInner {}
 
 impl MessageBufferSetInner {
     fn new(registry: &MessageRegistry) -> Self {
@@ -48,6 +53,11 @@ impl MessageBufferSetInner {
             bucket: (0..n).map(|_| None).collect(),
             spatial: (0..n).map(|_| None).collect(),
             targeted: (0..n).map(|_| None).collect(),
+            raw: registry
+                .descriptors()
+                .iter()
+                .map(|d| AlignedBuffer::new(d.item_size, d.item_align))
+                .collect(),
             channel_to_mtid: HashMap::new(),
         };
 
@@ -56,87 +66,43 @@ impl MessageBufferSetInner {
             inner
                 .channel_to_mtid
                 .insert(desc.channel_id, desc.message_type_id);
+            let (size, align, cap) = (desc.item_size, desc.item_align, desc.capacity.initial);
             match desc.specialisation {
                 Specialisation::BruteForce => {
-                    inner.brute_force[idx] = Some(BruteForceBuffer::new(
-                        desc.item_size,
-                        desc.item_align,
-                        desc.capacity.initial,
-                    ));
+                    inner.brute_force[idx] = Some(BruteForceBuffer::new(size, align, cap));
                 }
                 Specialisation::Bucket { max_buckets } => {
-                    inner.bucket[idx] = Some(BucketBuffer::new(
-                        desc.item_size,
-                        desc.item_align,
-                        max_buckets,
-                        desc.capacity.initial,
-                    ));
+                    inner.bucket[idx] = Some(BucketBuffer::new(size, align, max_buckets, cap));
                 }
                 Specialisation::Spatial(cfg) => {
-                    inner.spatial[idx] = Some(SpatialBuffer::new(
-                        desc.item_size,
-                        desc.item_align,
-                        cfg,
-                        desc.capacity.initial,
-                    ));
+                    inner.spatial[idx] = Some(SpatialBuffer::new(size, align, cfg, cap));
                 }
                 Specialisation::Targeted => {
-                    inner.targeted[idx] = Some(TargetedBuffer::new(
-                        desc.item_size,
-                        desc.item_align,
-                        desc.capacity.initial,
-                    ));
+                    inner.targeted[idx] = Some(TargetedBuffer::new(size, align, cap));
                 }
             }
         }
-
         inner
-    }
-
-    fn brute_force_iter<M: BruteForceMessage>(&self, mtid: MessageTypeID) -> BruteForceIter<'_, M> {
-        match self.brute_force.get(mtid.index()).and_then(|s| s.as_ref()) {
-            Some(buf) => BruteForceIter::new(buf),
-            None => BruteForceIter::empty(),
-        }
-    }
-
-    fn bucket_iter<M: BucketMessage>(&self, mtid: MessageTypeID, key: u32) -> BucketIter<'_, M> {
-        match self.bucket.get(mtid.index()).and_then(|s| s.as_ref()) {
-            Some(buf) => BucketIter::new(buf, key),
-            None => BucketIter::empty(),
-        }
-    }
-
-    fn spatial_query<M: SpatialMessage>(
-        &self,
-        mtid: MessageTypeID,
-        cx: f32,
-        cy: f32,
-        r: f32,
-    ) -> SpatialQueryIter<'_, M> {
-        match self.spatial.get(mtid.index()).and_then(|s| s.as_ref()) {
-            Some(buf) => SpatialQueryIter::new(buf, cx, cy, r),
-            None => SpatialQueryIter::empty(),
-        }
-    }
-
-    fn inbox_iter<M: TargetedMessage>(
-        &self,
-        mtid: MessageTypeID,
-        recipient: Entity,
-    ) -> InboxIter<'_, M> {
-        match self.targeted.get(mtid.index()).and_then(|s| s.as_ref()) {
-            Some(buf) => InboxIter::new(buf, recipient),
-            None => InboxIter::empty(),
-        }
     }
 }
 
 /// Runtime container for all message buffers in one model.
+///
+/// # Delivery order
+///
+/// Messages are delivered in the order of where they were emitted: by system
+/// id, then by the query within the system's run, then by the data block of
+/// that query (blocks follow storage order, or the system's activation
+/// order), and within a block in program order. Messages emitted from a
+/// system body between queries come after the previous query's messages.
+/// This order does not depend on the thread count or on work stealing.
+/// Messages emitted from threads the caller spawns, or outside any system,
+/// share one position; [`emit_keyed`](Self::emit_keyed) orders those. Keyed
+/// specialisations keep delivery order inside each bucket, cell and inbox.
 pub struct MessageBufferSet {
     registry: Arc<MessageRegistry>,
     inner: MessageBufferSetInner,
-    runtime_id: MessageRuntimeID,
+    staging: Staging,
     channels: Vec<ChannelID>,
 }
 
@@ -154,7 +120,7 @@ impl MessageBufferSet {
         Ok(Self {
             inner: MessageBufferSetInner::new(&registry),
             registry,
-            runtime_id: thread_local_emit::alloc_runtime_id(),
+            staging: Staging::default(),
             channels,
         })
     }
@@ -164,71 +130,105 @@ impl MessageBufferSet {
         &self.registry
     }
 
-    /// Emits one message into this model's per-worker staging buffers.
+    fn layout(desc: &MessageDescriptor) -> ItemLayout {
+        ItemLayout {
+            size: desc.item_size,
+            align: desc.item_align,
+            initial_capacity: desc.capacity.initial,
+        }
+    }
+
+    /// Emits one message into the calling thread's staging buffer.
     ///
-    /// Each call re-resolves the calling thread's staging slot (thread-local
-    /// lookup plus an `Arc` upgrade). Fine for occasional messages; for
-    /// per-agent hot loops obtain a [`MessageEmitter`] via
-    /// [`emitter`](Self::emitter), which resolves once and then pushes
-    /// directly.
+    /// Validates the handle on every call; an [`emitter`](Self::emitter)
+    /// validates once. Both deliver in the same order.
+    #[inline]
     pub fn emit<M: Message>(&self, handle: MessageHandle<M>, msg: M) -> ECSResult<()> {
-        self.validate_handle(handle)?;
-        let desc = self.registry.descriptor(handle.message_type_id);
-        thread_local_emit::emit(
-            self.runtime_id,
-            self.registry.descriptors().len(),
-            handle.message_type_id,
-            desc.item_size,
-            desc.item_align,
-            desc.capacity.initial,
-            msg,
-        )?;
+        self.emit_keyed(handle, 0, msg)
+    }
+
+    /// Emits one message with a caller-chosen ordering key.
+    ///
+    /// Messages emitted at the same position (see the type-level delivery
+    /// order) are delivered in ascending `key` order; [`emit`](Self::emit)
+    /// uses key `0`. Emission from caller-spawned threads, which all share
+    /// one position, is deterministic when the keys are.
+    #[inline]
+    pub fn emit_keyed<M: Message>(
+        &self,
+        handle: MessageHandle<M>,
+        key: u64,
+        msg: M,
+    ) -> ECSResult<()> {
+        let desc = self.validate_handle(handle)?;
+        // SAFETY: `M` is the type registered for this handle, whose layout is
+        // `desc`'s.
+        unsafe {
+            self.staging
+                .emit(handle.message_type_id, Self::layout(desc), key, msg)
+        };
         Ok(())
     }
 
     /// Returns a cached per-thread emitter for `handle`'s message type.
     ///
-    /// The emitter performs the per-thread slot resolution **once**; each
-    /// subsequent [`MessageEmitter::emit`] is a direct buffer push. It is
-    /// `!Send`: construct it on the thread that emits (at the top of a
-    /// sequential system body, or inside each parallel closure) and let it
-    /// drop before the boundary stage finalises this channel.
+    /// The emitter resolves the calling thread's staging slot once; each
+    /// [`MessageEmitter::emit`] is then a direct buffer push. It is `!Send`:
+    /// construct it on the thread that emits.
     pub fn emitter<M: Message>(
         &self,
         handle: MessageHandle<M>,
     ) -> ECSResult<MessageEmitter<'_, M>> {
-        self.validate_handle(handle)?;
-        let desc = self.registry.descriptor(handle.message_type_id);
-        MessageEmitter::new(
-            self.runtime_id,
-            self.registry.descriptors().len(),
+        let desc = self.validate_handle(handle)?;
+        Ok(MessageEmitter::new(
+            &self.staging,
             handle.message_type_id,
-            desc.item_size,
-            desc.item_align,
-            desc.capacity.initial,
-        )
+            Self::layout(desc),
+        ))
     }
 
     /// Iterates all messages for a brute-force message type.
+    ///
+    /// # Errors
+    /// [`MessagingError::WrongSpecialisation`] if the type was registered
+    /// under another specialisation.
     pub fn brute_force<M: BruteForceMessage>(
         &self,
         handle: MessageHandle<M>,
     ) -> ECSResult<BruteForceIter<'_, M>> {
-        self.validate_handle(handle)?;
-        Ok(self.inner.brute_force_iter(handle.message_type_id))
+        self.check_specialisation(handle, "BruteForce")?;
+        let buf = self.inner.brute_force[handle.message_type_id.index()]
+            .as_ref()
+            .ok_or(MessagingError::NotRegistered(std::any::type_name::<M>()))?;
+        // SAFETY: the handle's type is the buffer's type.
+        Ok(BruteForceIter::from_slice(unsafe { buf.messages::<M>() }))
     }
 
-    /// Iterates all messages in one bucket.
+    /// Iterates all messages in one bucket (empty for a key outside
+    /// `0..max_buckets`).
+    ///
+    /// # Errors
+    /// [`MessagingError::WrongSpecialisation`] if the type was registered
+    /// under another specialisation.
     pub fn bucket<M: BucketMessage>(
         &self,
         handle: MessageHandle<M>,
         key: u32,
     ) -> ECSResult<BucketIter<'_, M>> {
-        self.validate_handle(handle)?;
-        Ok(self.inner.bucket_iter(handle.message_type_id, key))
+        self.check_specialisation(handle, "Bucket")?;
+        let buf = self.inner.bucket[handle.message_type_id.index()]
+            .as_ref()
+            .ok_or(MessagingError::NotRegistered(std::any::type_name::<M>()))?;
+        // SAFETY: the handle's type is the buffer's type.
+        Ok(BucketIter::from_slice(unsafe { buf.bucket::<M>(key) }))
     }
 
-    /// Queries spatial messages by radius.
+    /// Returns the messages in the cells overlapping the bounding box of the
+    /// circle at `(cx, cy)` with radius `r` (no exact distance filter).
+    ///
+    /// # Errors
+    /// [`MessagingError::WrongSpecialisation`] if the type was registered
+    /// under another specialisation.
     pub fn spatial<M: SpatialMessage>(
         &self,
         handle: MessageHandle<M>,
@@ -236,26 +236,52 @@ impl MessageBufferSet {
         cy: f32,
         r: f32,
     ) -> ECSResult<SpatialQueryIter<'_, M>> {
-        self.validate_handle(handle)?;
-        Ok(self.inner.spatial_query(handle.message_type_id, cx, cy, r))
+        self.check_specialisation(handle, "Spatial")?;
+        let buf = self.inner.spatial[handle.message_type_id.index()]
+            .as_ref()
+            .ok_or(MessagingError::NotRegistered(std::any::type_name::<M>()))?;
+        Ok(SpatialQueryIter::new(buf, cx, cy, r))
     }
 
     /// Iterates all messages addressed to `recipient`.
+    ///
+    /// # Errors
+    /// [`MessagingError::WrongSpecialisation`] if the type was registered
+    /// under another specialisation.
     pub fn inbox<M: TargetedMessage>(
         &self,
         handle: MessageHandle<M>,
         recipient: Entity,
     ) -> ECSResult<InboxIter<'_, M>> {
-        self.validate_handle(handle)?;
-        Ok(self.inner.inbox_iter(handle.message_type_id, recipient))
+        self.check_specialisation(handle, "Targeted")?;
+        let buf = self.inner.targeted[handle.message_type_id.index()]
+            .as_ref()
+            .ok_or(MessagingError::NotRegistered(std::any::type_name::<M>()))?;
+        // SAFETY: the handle's type is the buffer's type.
+        Ok(InboxIter::from_slice(unsafe { buf.inbox::<M>(recipient) }))
     }
 
-    fn validate_handle<M: Message>(&self, handle: MessageHandle<M>) -> ECSResult<()> {
+    fn validate_handle<M: Message>(
+        &self,
+        handle: MessageHandle<M>,
+    ) -> ECSResult<&MessageDescriptor> {
         if handle.registry_id != self.registry.registry_id() {
             return Err(MessagingError::WrongRegistry.into());
         }
-        if handle.message_type_id.index() >= self.registry.descriptors().len() {
-            return Err(MessagingError::WrongRegistry.into());
+        self.registry
+            .descriptors()
+            .get(handle.message_type_id.index())
+            .ok_or_else(|| MessagingError::WrongRegistry.into())
+    }
+
+    fn check_specialisation<M: Message>(
+        &self,
+        handle: MessageHandle<M>,
+        requested: &'static str,
+    ) -> ECSResult<()> {
+        let actual = self.validate_handle(handle)?.specialisation.name();
+        if actual != requested {
+            return Err(MessagingError::WrongSpecialisation { requested, actual }.into());
         }
         Ok(())
     }
@@ -264,9 +290,9 @@ impl MessageBufferSet {
         #[cfg(not(feature = "messaging_gpu"))]
         let _ = ctx;
 
+        self.staging.clear();
+        #[cfg(feature = "messaging_gpu")]
         for desc in self.registry.descriptors() {
-            thread_local_emit::clear_for_tick(self.runtime_id, desc.message_type_id)?;
-            #[cfg(feature = "messaging_gpu")]
             if let Some(resource_id) = desc.gpu_resource_id {
                 if let Some(gpu_resources) = ctx.gpu_resources_mut() {
                     if let Some(resource) =
@@ -308,98 +334,122 @@ impl MessageBufferSet {
             };
             let idx = mtid.index();
             let desc = self.registry.descriptor(mtid);
-            let mut raw = AlignedBuffer::with_capacity(
-                desc.item_size,
-                desc.item_align,
-                desc.capacity.initial,
-            );
-            thread_local_emit::drain_into(self.runtime_id, mtid, &mut raw)?;
-            #[cfg(feature = "messaging_gpu")]
-            let cpu_raw_bytes_for_gpu = raw.as_bytes().to_vec();
 
-            #[cfg(feature = "messaging_gpu")]
-            if let Some(GpuRoute::GpuFinalised(output)) =
-                Self::try_gpu_route(ctx, channel_id, desc, &mut raw)?
-            {
-                if let Some(output) = output {
-                    Self::apply_gpu_finalised(&mut self.inner, idx, desc.specialisation, output);
-                }
-                continue;
-            }
-
-            #[cfg(feature = "messaging_gpu")]
-            Self::publish_gpu_cpu_raw(ctx, desc.gpu_resource_id, &cpu_raw_bytes_for_gpu);
-
+            // The per-tick cap is checked before anything is copied.
             if let Some(max) = desc.capacity.max {
-                if raw.len() > max {
+                let len = self.staging.pending(mtid);
+                if len > max {
                     return Err(MessagingError::EmitCapacityExceeded {
                         channel_id,
-                        len: raw.len(),
+                        len,
                         max,
                     }
                     .into());
                 }
             }
 
+            #[cfg(feature = "messaging_gpu")]
+            let gpu_backed = desc.gpu_resource_id.is_some();
+            #[cfg(not(feature = "messaging_gpu"))]
+            let gpu_backed = false;
+
+            if matches!(desc.specialisation, Specialisation::BruteForce) && !gpu_backed {
+                if let Some(buf) = self.inner.brute_force[idx].as_mut() {
+                    buf.data.clear();
+                    self.staging.drain_into(mtid, &mut buf.data)?;
+                }
+                continue;
+            }
+
+            let raw = &mut self.inner.raw[idx];
+            raw.clear();
+            self.staging.drain_into(mtid, raw)?;
+
+            #[cfg(feature = "messaging_gpu")]
+            if gpu_backed {
+                // SAFETY: GPU message types are `bytemuck::Pod`, so they have
+                // no padding bytes.
+                let cpu_raw_bytes = unsafe { raw.as_bytes() }.to_vec();
+                if let Some(GpuRoute::GpuFinalised(output)) =
+                    Self::try_gpu_route(ctx, channel_id, desc, raw)?
+                {
+                    if let Some(output) = output {
+                        Self::apply_gpu_finalised(
+                            &mut self.inner,
+                            idx,
+                            desc.specialisation,
+                            output,
+                        );
+                    }
+                    continue;
+                }
+                Self::publish_gpu_cpu_raw(ctx, desc.gpu_resource_id, &cpu_raw_bytes);
+            }
+
+            let raw = &self.inner.raw[idx];
             match desc.specialisation {
                 Specialisation::BruteForce => {
                     if let Some(buf) = self.inner.brute_force[idx].as_mut() {
-                        buf.data.extend_from(&raw);
-                        buf.finalise();
+                        buf.data.clear();
+                        buf.data.extend_from(raw);
                         #[cfg(feature = "messaging_gpu")]
                         Self::publish_gpu_finalised(
                             ctx,
                             desc.gpu_resource_id,
-                            buf.data.as_bytes(),
+                            // SAFETY: GPU-backed types are `Pod`.
+                            unsafe { buf.data.as_bytes() },
                             &[0, buf.data.len() as u32],
                         );
                     }
                 }
                 Specialisation::Bucket { .. } => {
                     if let Some(buf) = self.inner.bucket[idx].as_mut() {
-                        unsafe { buf.finalise(&raw, &desc.erased_fns)? };
+                        // SAFETY: the erased accessors match this type.
+                        unsafe { buf.finalise(raw, &desc.erased_fns)? };
                         #[cfg(feature = "messaging_gpu")]
-                        Self::publish_gpu_finalised(
-                            ctx,
-                            desc.gpu_resource_id,
-                            buf.data.as_bytes(),
-                            &buf.bucket_starts,
-                        );
+                        if gpu_backed {
+                            Self::publish_gpu_finalised(
+                                ctx,
+                                desc.gpu_resource_id,
+                                // SAFETY: GPU-backed types are `Pod`.
+                                unsafe { buf.data.as_bytes() },
+                                &buf.bucket_starts,
+                            );
+                        }
                     }
                 }
                 Specialisation::Spatial(_) => {
                     if let Some(buf) = self.inner.spatial[idx].as_mut() {
-                        unsafe { buf.finalise(&raw, &desc.erased_fns)? };
+                        // SAFETY: the erased accessors match this type.
+                        unsafe { buf.finalise(raw, &desc.erased_fns)? };
                         #[cfg(feature = "messaging_gpu")]
-                        Self::publish_gpu_finalised(
-                            ctx,
-                            desc.gpu_resource_id,
-                            buf.data.as_bytes(),
-                            &buf.cell_starts,
-                        );
+                        if gpu_backed {
+                            Self::publish_gpu_finalised(
+                                ctx,
+                                desc.gpu_resource_id,
+                                // SAFETY: GPU-backed types are `Pod`.
+                                unsafe { buf.data.as_bytes() },
+                                &buf.cell_starts,
+                            );
+                        }
                     }
                 }
                 Specialisation::Targeted => {
                     if let Some(buf) = self.inner.targeted[idx].as_mut() {
-                        unsafe { buf.finalise(&raw, &desc.erased_fns)? };
+                        // SAFETY: the erased accessors match this type.
+                        unsafe { buf.finalise(raw, &desc.erased_fns)? };
                         #[cfg(feature = "messaging_gpu")]
-                        {
-                            let mut rows: Vec<_> = buf
-                                .inbox_index
-                                .iter()
-                                .map(|(&entity, range)| (entity.to_raw(), range.start, range.end))
-                                .collect();
-                            rows.sort_unstable_by_key(|row| row.0);
-                            let mut index_words = Vec::with_capacity(rows.len() * 4);
-                            for (entity_raw, start, end) in rows {
-                                index_words.extend_from_slice(&targeted_index_words(
-                                    entity_raw, start, end,
-                                ));
+                        if gpu_backed {
+                            let mut index_words = Vec::with_capacity(buf.recipients.len() * 4);
+                            for (&raw_id, &(start, end)) in buf.recipients.iter().zip(&buf.ranges) {
+                                index_words
+                                    .extend_from_slice(&targeted_index_words(raw_id, start, end));
                             }
                             Self::publish_gpu_finalised(
                                 ctx,
                                 desc.gpu_resource_id,
-                                buf.data.as_bytes(),
+                                // SAFETY: GPU-backed types are `Pod`.
+                                unsafe { buf.data.as_bytes() },
                                 &index_words,
                             );
                         }
@@ -480,7 +530,9 @@ impl MessageBufferSet {
                 profile.gpu_consumer,
             );
             if prefer_gpu {
-                resource.publish_cpu_raw(raw.as_bytes());
+                // SAFETY: GPU message types are `bytemuck::Pod`, so they
+                // have no padding bytes.
+                resource.publish_cpu_raw(unsafe { raw.as_bytes() });
                 let output = resource.finalise_gpu(dispatch, needs_cpu_download)?;
                 return Ok(Some(GpuRoute::GpuFinalised(
                     needs_cpu_download.then_some(output),
@@ -540,12 +592,13 @@ impl MessageBufferSet {
                 if let Some(buf) = inner.targeted[idx].as_mut() {
                     buf.data.clear();
                     buf.data.extend_from_bytes(&final_bytes);
-                    buf.inbox_index.clear();
-                    for row in index_words.chunks_exact(4) {
-                        let raw = row[0] as u64 | ((row[1] as u64) << 32);
-                        buf.inbox_index
-                            .insert(Entity::from_raw(raw), row[2]..row[3]);
-                    }
+                    let mut rows: Vec<(u64, (u32, u32))> = index_words
+                        .chunks_exact(4)
+                        .map(|row| (row[0] as u64 | ((row[1] as u64) << 32), (row[2], row[3])))
+                        .collect();
+                    rows.sort_unstable_by_key(|row| row.0);
+                    buf.recipients = rows.iter().map(|row| row.0).collect();
+                    buf.ranges = rows.iter().map(|row| row.1).collect();
                 }
             }
         }
@@ -553,12 +606,6 @@ impl MessageBufferSet {
 
     fn tick_end(&self) -> ECSResult<()> {
         Ok(())
-    }
-}
-
-impl Drop for MessageBufferSet {
-    fn drop(&mut self) {
-        thread_local_emit::deregister_runtime(self.runtime_id);
     }
 }
 
@@ -854,38 +901,6 @@ mod tests {
 
         assert_eq!(a.brute_force(handle_a).unwrap().count(), 1);
         assert_eq!(b.brute_force(handle_b).unwrap().count(), 0);
-    }
-
-    #[test]
-    fn drop_deregisters_thread_local_emit_runtime() {
-        let mut alloc = ChannelAllocator::new();
-        let mut registry = MessageRegistry::new();
-        let handle = registry
-            .register_brute_force::<GlobalMsg>(&mut alloc, Capacity::unbounded(4))
-            .unwrap();
-        registry.freeze();
-
-        let buffers = MessageBufferSet::new(Arc::new(registry)).unwrap();
-        let runtime_id = buffers.runtime_id;
-
-        buffers.emit(handle, GlobalMsg(1)).unwrap();
-        assert_eq!(
-            thread_local_emit::registered_worker_count_for_test(runtime_id),
-            1
-        );
-        assert!(thread_local_emit::current_thread_has_worker_for_test(
-            runtime_id
-        ));
-
-        drop(buffers);
-
-        assert_eq!(
-            thread_local_emit::registered_worker_count_for_test(runtime_id),
-            0
-        );
-        assert!(!thread_local_emit::current_thread_has_worker_for_test(
-            runtime_id
-        ));
     }
 
     #[test]

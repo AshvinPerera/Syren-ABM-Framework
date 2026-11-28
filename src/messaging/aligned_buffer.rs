@@ -40,8 +40,9 @@ pub(crate) struct AlignedBuffer {
 // exclusive (see `thread_local_emit` phase-discipline notes).
 // -----------------------------------------------------------------------------
 unsafe impl Send for AlignedBuffer {}
-// SAFETY: The buffer is only read via shared references during the consumption
-// phase, when no writers are active (scheduler enforces phase ordering).
+// SAFETY: shared references only read. Writers need `&mut`, which the owning
+// `MessageBufferSet` obtains under its boundary resource's write lock, held
+// by the scheduler's boundary stage while no system runs.
 unsafe impl Sync for AlignedBuffer {}
 
 impl AlignedBuffer {
@@ -50,8 +51,10 @@ impl AlignedBuffer {
     /// The buffer will allocate on the first [`push`](AlignedBuffer::push).
     #[inline]
     pub(crate) fn new(item_size: usize, align: usize) -> Self {
-        debug_assert!(align.is_power_of_two(), "align must be a power of two");
-        debug_assert!(item_size > 0, "item_size must be > 0");
+        assert!(align.is_power_of_two(), "align must be a power of two");
+        // Zero-sized message types are rejected at registration; a zero item
+        // size here would request zero-size allocations.
+        assert!(item_size > 0, "item_size must be > 0");
         AlignedBuffer {
             // SAFETY: align is a power of two and > 0, so this is a valid
             // dangling pointer for the given alignment.
@@ -76,6 +79,19 @@ impl AlignedBuffer {
     #[inline]
     pub(crate) fn len(&self) -> usize {
         self.len
+    }
+
+    /// Returns the size of one item in bytes.
+    #[inline]
+    pub(crate) fn item_size(&self) -> usize {
+        self.item_size
+    }
+
+    /// Returns a pointer to the start of the allocation, valid for `cap`
+    /// items of writes.
+    #[inline]
+    pub(crate) fn as_mut_base_ptr(&mut self) -> *mut u8 {
+        self.ptr.as_ptr()
     }
 
     /// Returns `true` if no items are stored.
@@ -154,19 +170,6 @@ impl AlignedBuffer {
         unsafe { self.ptr.as_ptr().add(index * self.item_size) }
     }
 
-    /// Returns a mutable raw pointer to the item at position `index`.
-    ///
-    /// # Safety
-    ///
-    /// `index` must be less than `self.cap` and the caller must ensure
-    /// exclusive access (no concurrent reads or writes).
-    #[inline]
-    pub(crate) unsafe fn as_mut_ptr_at(&mut self, index: usize) -> *mut u8 {
-        debug_assert!(index < self.cap);
-        // SAFETY: index < cap, so this offset is within the allocation.
-        unsafe { self.ptr.as_ptr().add(index * self.item_size) }
-    }
-
     /// Ensures the buffer can hold at least `new_cap` items, reallocating if
     /// necessary without changing `len`.
     pub(crate) fn reserve(&mut self, new_cap: usize) {
@@ -185,7 +188,10 @@ impl AlignedBuffer {
         if other.len == 0 {
             return;
         }
-        let needed = self.len + other.len;
+        let needed = self
+            .len
+            .checked_add(other.len)
+            .expect("AlignedBuffer: capacity overflow");
         if needed > self.cap {
             self.grow_to(needed);
         }
@@ -199,10 +205,43 @@ impl AlignedBuffer {
         self.len += other.len;
     }
 
-    /// Returns the initialized bytes backing the stored items.
+    /// Appends items `start..end` of `other`.
+    pub(crate) fn extend_from_range(&mut self, other: &AlignedBuffer, start: usize, end: usize) {
+        debug_assert_eq!(self.item_size, other.item_size);
+        assert!(start <= end && end <= other.len, "range out of bounds");
+        let items = end - start;
+        if items == 0 {
+            return;
+        }
+        let needed = self
+            .len
+            .checked_add(items)
+            .expect("AlignedBuffer: capacity overflow");
+        if needed > self.cap {
+            self.grow_to(needed.max(self.cap.saturating_mul(2)));
+        }
+        // SAFETY: the source range lies within `other`'s initialised items;
+        // the destination has room after the reserve; the buffers are
+        // distinct allocations.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                other.ptr.as_ptr().add(start * self.item_size),
+                self.ptr.as_ptr().add(self.len * self.item_size),
+                items * self.item_size,
+            );
+        }
+        self.len += items;
+    }
+
+    /// Returns the bytes backing the stored items.
+    ///
+    /// # Safety
+    /// The stored type must have no padding bytes (for example a
+    /// `bytemuck::NoUninit` type); otherwise the slice exposes uninitialised
+    /// memory.
     #[cfg_attr(not(feature = "messaging_gpu"), allow(dead_code))]
     #[inline]
-    pub(crate) fn as_bytes(&self) -> &[u8] {
+    pub(crate) unsafe fn as_bytes(&self) -> &[u8] {
         if self.len == 0 {
             return &[];
         }
@@ -220,7 +259,10 @@ impl AlignedBuffer {
             return;
         }
         let items = bytes.len() / self.item_size;
-        let needed = self.len + items;
+        let needed = self
+            .len
+            .checked_add(items)
+            .expect("AlignedBuffer: capacity overflow");
         if needed > self.cap {
             self.grow_to(needed);
         }
@@ -238,20 +280,33 @@ impl AlignedBuffer {
 
     /// Doubles capacity (or sets to 4 if currently 0).
     fn grow(&mut self) {
-        let new_cap = if self.cap == 0 { 4 } else { self.cap * 2 };
+        let new_cap = if self.cap == 0 {
+            4
+        } else {
+            self.cap
+                .checked_mul(2)
+                .expect("AlignedBuffer: capacity overflow")
+        };
         self.grow_to(new_cap);
+    }
+
+    /// Returns the allocation layout for `cap` items, or `None` when the
+    /// size overflows `isize::MAX`.
+    pub(crate) fn layout_for(cap: usize, item_size: usize, align: usize) -> Option<Layout> {
+        let bytes = cap.checked_mul(item_size)?;
+        Layout::from_size_align(bytes, align).ok()
     }
 
     fn grow_to(&mut self, new_cap: usize) {
         debug_assert!(new_cap > self.cap);
-        let new_layout = Layout::from_size_align(new_cap * self.item_size, self.align)
-            .expect("AlignedBuffer: layout overflow");
+        let new_layout = Self::layout_for(new_cap, self.item_size, self.align)
+            .expect("AlignedBuffer: capacity overflow");
 
         let new_ptr = if self.cap == 0 {
             // SAFETY: new_layout has non-zero size (new_cap > 0, item_size > 0).
             unsafe { alloc(new_layout) }
         } else {
-            let old_layout = Layout::from_size_align(self.cap * self.item_size, self.align)
+            let old_layout = Self::layout_for(self.cap, self.item_size, self.align)
                 .expect("AlignedBuffer: old layout overflow");
             // SAFETY: ptr was allocated with old_layout; new_layout has a
             // larger size.
@@ -266,7 +321,7 @@ impl AlignedBuffer {
 impl Drop for AlignedBuffer {
     fn drop(&mut self) {
         if self.cap > 0 {
-            let layout = Layout::from_size_align(self.cap * self.item_size, self.align)
+            let layout = Self::layout_for(self.cap, self.item_size, self.align)
                 .expect("AlignedBuffer: drop layout overflow");
             // SAFETY: ptr was allocated with this layout and cap > 0.
             unsafe { dealloc(self.ptr.as_ptr(), layout) };

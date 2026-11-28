@@ -54,12 +54,29 @@ pub enum MessagingError {
         max: usize,
     },
 
+    /// The message type has size zero. Use a one-byte payload (for example
+    /// `struct Tick(u8);`) for signal-like messages.
+    #[error("message type {type_name} is zero-sized")]
+    ZeroSizedMessage {
+        /// Message type name.
+        type_name: &'static str,
+    },
+
+    /// The requested capacity cannot be allocated for this message type.
+    #[error("capacity of {capacity} messages of {type_name} overflows the address space")]
+    CapacityOverflow {
+        /// Message type name.
+        type_name: &'static str,
+        /// Requested capacity, in messages.
+        capacity: usize,
+    },
+
     /// Bucket registration used an invalid bucket count.
     #[error("bucket config invalid: max_buckets must be greater than zero")]
     InvalidBucketConfig,
 
-    /// The spatial configuration provided is invalid (e.g. non-positive
-    /// cell_size, or zero-area world).
+    /// The spatial configuration is invalid: a dimension or the cell size is
+    /// not finite and positive, or the grid has more than `u32::MAX` cells.
     #[error("spatial config invalid: cell_size={cell_size}, width={width}, height={height}")]
     InvalidSpatialConfig {
         /// Size of a spatial cell in world units.

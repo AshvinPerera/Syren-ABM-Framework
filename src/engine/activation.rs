@@ -144,6 +144,54 @@ pub(crate) fn with_activation_context<R>(context: ActivationContext, f: impl FnO
     })
 }
 
+/// Logical position of the code running on a thread, used to order deferred
+/// commands and messages independently of thread scheduling.
+///
+/// Layout, most significant first: system id (16 bits), the index of the
+/// query within the system's run (16 bits), and a slot (32 bits). Slot `0`
+/// is the system body between queries; slot `ordinal + 1` is the work block
+/// with that global ordinal inside the query. Sorting by the key therefore
+/// orders items by system id, then by query, then by data position, and the
+/// order of items sharing a key is the program order of the one thread that
+/// produced them.
+pub(crate) type OrderKey = u64;
+
+/// Builds an [`OrderKey`].
+#[inline]
+pub(crate) fn order_key(
+    system_id: crate::engine::types::SystemID,
+    query: u32,
+    slot: u32,
+) -> OrderKey {
+    ((system_id as u64) << 48) | ((query.min(u16::MAX as u32) as u64) << 32) | slot as u64
+}
+
+thread_local! {
+    static CURRENT_ORDER_KEY: std::cell::Cell<OrderKey> = const { std::cell::Cell::new(0) };
+}
+
+/// Returns the calling thread's current [`OrderKey`] (`0` outside any system).
+#[inline]
+pub(crate) fn current_order_key() -> OrderKey {
+    CURRENT_ORDER_KEY.with(std::cell::Cell::get)
+}
+
+/// Replaces the calling thread's [`OrderKey`] and returns the previous one.
+#[inline]
+pub(crate) fn replace_order_key(key: OrderKey) -> OrderKey {
+    CURRENT_ORDER_KEY.with(|cell| cell.replace(key))
+}
+
+/// Runs `f` with `key` installed as the calling thread's [`OrderKey`],
+/// restoring the previous key afterwards (also on unwind).
+#[inline]
+pub(crate) fn with_order_key<R>(key: OrderKey, f: impl FnOnce() -> R) -> R {
+    CURRENT_ORDER_KEY.with(|cell| {
+        let _restore = RestoreOnDrop::install(cell, key);
+        f()
+    })
+}
+
 pub(crate) fn current_run_context() -> RunContext {
     CURRENT_RUN_CONTEXT.with(std::cell::Cell::get)
 }
