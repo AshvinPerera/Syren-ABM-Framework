@@ -40,7 +40,6 @@
 //! }
 //! ```
 
-use std::any::TypeId;
 use std::fmt;
 
 use crate::engine::types::{ChunkID, ComponentID, RowID};
@@ -114,17 +113,14 @@ pub enum SpawnError {
     },
 
     /// Failed while swap-removing a component from storage.
-    StorageSwapRemoveFailed(AttributeError),
+    StorageSwapRemoveFailed(Box<AttributeError>),
 
     /// Failed while pushing component data into storage.
-    StoragePushFailedWith(AttributeError),
+    StoragePushFailedWith(Box<AttributeError>),
 
     /// A required component was missing during entity construction.
     MissingComponent {
-        /// Runtime type identifier of the missing component.
-        type_id: TypeId,
-
-        /// Human-readable component name.
+        /// Type name of the missing component.
         name: &'static str,
     },
 
@@ -164,7 +160,7 @@ pub enum SpawnError {
     InvalidComponentId,
 
     /// Component registry / factory error encountered during spawn or structural mutation.
-    Registry(RegistryError),
+    Registry(Box<RegistryError>),
 }
 
 impl fmt::Display for SpawnError {
@@ -248,12 +244,12 @@ impl From<StaleEntityError> for SpawnError {
 
 impl From<AttributeError> for SpawnError {
     fn from(e: AttributeError) -> Self {
-        SpawnError::StoragePushFailedWith(e)
+        SpawnError::StoragePushFailedWith(Box::new(e))
     }
 }
 
 impl From<RegistryError> for SpawnError {
     fn from(e: RegistryError) -> Self {
-        SpawnError::Registry(e)
+        SpawnError::Registry(Box::new(e))
     }
 }

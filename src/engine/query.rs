@@ -1,4 +1,4 @@
-﻿//! ECS query description and construction.
+//! ECS query description and construction.
 //!
 //! This module defines data structures and a builder-style API for
 //! *describing* ECS queries: which components are required, which are read,
@@ -225,19 +225,21 @@ impl BuiltQuery {
         let Some(column) = columns.get(index) else {
             return Err(ECSError::from(InternalViolation::QueryShapeMismatch {
                 method,
-                expected_reads: self.reads.len(),
-                expected_writes: self.writes.len(),
+                expected_reads: self.reads.len() as u16,
+                expected_writes: self.writes.len() as u16,
             }));
         };
         if column.type_id != TypeId::of::<T>() {
-            return Err(ECSError::from(ExecutionError::QueryTypeMismatch {
-                method,
-                access: access.into(),
-                index,
-                component_id: column.component_id,
-                expected: column.type_name,
-                actual: type_name::<T>(),
-            }));
+            return Err(ECSError::from(ExecutionError::from(
+                crate::engine::error::QueryTypeMismatchError {
+                    method,
+                    access: access.into(),
+                    index,
+                    component_id: column.component_id,
+                    expected: column.type_name,
+                    actual: type_name::<T>(),
+                },
+            )));
         }
         Ok(())
     }

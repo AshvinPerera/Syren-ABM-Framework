@@ -93,10 +93,10 @@ pub enum InternalViolation {
         method: &'static str,
 
         /// Number of read components the helper expects.
-        expected_reads: usize,
+        expected_reads: u16,
 
         /// Number of write components the helper expects.
-        expected_writes: usize,
+        expected_writes: u16,
     },
 
     /// `reduce_abstraction` was called with a query that declares write

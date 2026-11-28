@@ -225,7 +225,7 @@ impl<T> Attribute<T> {
     }
 
     fn position_error(&self, chunk: ChunkID, row: RowID) -> AttributeError {
-        AttributeError::Position(PositionOutOfBoundsError {
+        AttributeError::from(PositionOutOfBoundsError {
             chunk,
             row,
             chunks: self.chunks.len(),

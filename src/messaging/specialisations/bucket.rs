@@ -132,7 +132,7 @@ mod tests {
         let err = unsafe { buf.finalise(&raw, &fns) }.unwrap_err();
         assert!(matches!(
             err,
-            ECSError::Messaging(MessagingError::MissingErasedFunction {
+            ECSError::Messaging(ref inner) if matches!(**inner, MessagingError::MissingErasedFunction {
                 specialisation: "Bucket",
                 function: "bucket_key"
             })

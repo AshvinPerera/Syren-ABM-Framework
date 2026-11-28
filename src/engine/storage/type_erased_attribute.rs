@@ -414,7 +414,7 @@ impl<T: 'static + Send + Sync> TypeErasedAttribute for Attribute<T> {
             return Ok((chunk, row));
         }
 
-        Err(AttributeError::TypeMismatch(TypeMismatchError {
+        Err(AttributeError::from(TypeMismatchError {
             expected: TypeId::of::<T>(),
             actual,
             expected_name: type_name::<T>(),
@@ -429,7 +429,7 @@ impl<T: 'static + Send + Sync> TypeErasedAttribute for Attribute<T> {
         let actual = values.as_ref().type_id();
         match values.downcast::<Vec<T>>() {
             Ok(vec) => self.extend_from_vec(*vec),
-            Err(_) => Err(AttributeError::TypeMismatch(TypeMismatchError {
+            Err(_) => Err(AttributeError::from(TypeMismatchError {
                 expected: TypeId::of::<Vec<T>>(),
                 actual,
                 expected_name: type_name::<Vec<T>>(),
@@ -450,7 +450,7 @@ impl<T: 'static + Send + Sync> TypeErasedAttribute for Attribute<T> {
         let actual = source.element_type_id();
         let actual_name = source.element_type_name();
         let Some(source) = source.as_any().downcast_ref::<Attribute<T>>() else {
-            return Err(AttributeError::TypeMismatch(TypeMismatchError {
+            return Err(AttributeError::from(TypeMismatchError {
                 expected: TypeId::of::<T>(),
                 actual,
                 expected_name: type_name::<T>(),
@@ -469,7 +469,7 @@ impl<T: 'static + Send + Sync> TypeErasedAttribute for Attribute<T> {
         let actual = values.as_ref().type_id();
         match values.downcast::<Vec<T>>() {
             Ok(vec) => self.extend_permuted_from_vec(*vec, order),
-            Err(_) => Err(AttributeError::TypeMismatch(TypeMismatchError {
+            Err(_) => Err(AttributeError::from(TypeMismatchError {
                 expected: TypeId::of::<Vec<T>>(),
                 actual,
                 expected_name: type_name::<Vec<T>>(),
@@ -516,7 +516,7 @@ impl<T: 'static + Send + Sync> TypeErasedAttribute for Attribute<T> {
         let source_attribute = match source.as_any_mut().downcast_mut::<Attribute<T>>() {
             Some(attr) => attr,
             None => {
-                return Err(AttributeError::TypeMismatch(TypeMismatchError {
+                return Err(AttributeError::from(TypeMismatchError {
                     expected: TypeId::of::<T>(),
                     actual: actual_type,
                     expected_name: type_name::<T>(),
@@ -546,7 +546,7 @@ impl<T: 'static + Send + Sync> TypeErasedAttribute for Attribute<T> {
     ) -> Result<(), AttributeError> {
         let actual_type = value.as_ref().type_id();
         let value = value.downcast::<T>().map_err(|_| {
-            AttributeError::TypeMismatch(TypeMismatchError {
+            AttributeError::from(TypeMismatchError {
                 expected: TypeId::of::<T>(),
                 actual: actual_type,
                 expected_name: type_name::<T>(),
@@ -577,7 +577,7 @@ impl<T: 'static + Send + Sync> TypeErasedAttribute for Attribute<T> {
         // Type-check first; on mismatch the slot is untouched.
         let actual_type = value.as_ref().type_id();
         if actual_type != TypeId::of::<T>() {
-            return Err(AttributeError::TypeMismatch(TypeMismatchError {
+            return Err(AttributeError::from(TypeMismatchError {
                 expected: TypeId::of::<T>(),
                 actual: actual_type,
                 expected_name: type_name::<T>(),
@@ -587,7 +587,7 @@ impl<T: 'static + Send + Sync> TypeErasedAttribute for Attribute<T> {
 
         // Bounds check - the caller promises the slot is live, but verify.
         if !self.valid_position(chunk, row) {
-            return Err(AttributeError::Position(
+            return Err(AttributeError::from(
                 crate::engine::error::PositionOutOfBoundsError {
                     chunk,
                     row,
@@ -604,7 +604,7 @@ impl<T: 'static + Send + Sync> TypeErasedAttribute for Attribute<T> {
             Ok(b) => b,
             Err(_) => {
                 // Unreachable given the TypeId check above; defensive path.
-                return Err(AttributeError::TypeMismatch(TypeMismatchError {
+                return Err(AttributeError::from(TypeMismatchError {
                     expected: TypeId::of::<T>(),
                     actual: actual_type,
                     expected_name: type_name::<T>(),

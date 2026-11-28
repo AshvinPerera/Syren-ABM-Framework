@@ -90,7 +90,7 @@ fn small_world() -> (ECSManager, Arc<RwLock<ComponentRegistry>>) {
 
 fn assert_type_mismatch(result: syren::ECSResult<()>) {
     match result {
-        Err(ECSError::Execute(ExecutionError::QueryTypeMismatch { .. })) => {}
+        Err(ECSError::Execute(ExecutionError::QueryTypeMismatch(_))) => {}
         other => panic!("expected QueryTypeMismatch, got {other:?}"),
     }
 }

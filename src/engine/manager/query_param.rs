@@ -383,8 +383,8 @@ macro_rules! impl_query_param_tuple {
                 if query.reads().len() != expected_reads || query.writes().len() != expected_writes {
                     return Err(ECSError::from(InternalViolation::QueryShapeMismatch {
                         method: $method,
-                        expected_reads,
-                        expected_writes,
+                        expected_reads: expected_reads as u16,
+                        expected_writes: expected_writes as u16,
                     }));
                 }
                 $(

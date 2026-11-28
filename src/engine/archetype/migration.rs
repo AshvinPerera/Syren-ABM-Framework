@@ -210,14 +210,14 @@ impl Archetype {
             if !a.matches(guard.as_ref()) {
                 return Err(MoveError::PushFailed {
                     component_id: a.component_id(),
-                    source_error: AttributeError::TypeMismatch(
+                    source_error: Box::new(AttributeError::from(
                         crate::engine::error::TypeMismatchError {
                             expected: guard.element_type_id(),
                             actual: std::any::TypeId::of::<()>(),
                             expected_name: guard.element_type_name(),
                             actual_name: "",
                         },
-                    ),
+                    )),
                 }
                 .into());
             }
@@ -247,7 +247,7 @@ impl Archetype {
                     failure = Some(
                         MoveError::PushFromFailed {
                             component_id: *component_id,
-                            source_error,
+                            source_error: Box::new(source_error),
                         }
                         .into(),
                     );
@@ -276,7 +276,7 @@ impl Archetype {
                         failure = Some(
                             MoveError::PushFailed {
                                 component_id,
-                                source_error,
+                                source_error: Box::new(source_error),
                             }
                             .into(),
                         );
@@ -357,7 +357,7 @@ impl Archetype {
                     }
                     .map_err(|source_error| MoveError::SwapRemoveError {
                         component_id: *component_id,
-                        source_error,
+                        source_error: Box::new(source_error),
                     })?;
                     if k == 0 {
                         moved_from = position;

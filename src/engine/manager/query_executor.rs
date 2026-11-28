@@ -210,14 +210,14 @@ fn mismatch(
     index: usize,
     column: &dyn TypeErasedAttribute,
 ) -> ExecutionError {
-    ExecutionError::QueryTypeMismatch {
+    ExecutionError::from(crate::engine::error::QueryTypeMismatchError {
         method: "query column",
         access,
         index,
         component_id: component.component_id(),
         expected: component.type_name(),
         actual: column.element_type_name(),
-    }
+    })
 }
 
 /// Locks and plans a query over `matches` (ascending archetype ids).

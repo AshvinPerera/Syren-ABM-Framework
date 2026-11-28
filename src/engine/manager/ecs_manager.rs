@@ -759,12 +759,10 @@ mod tests {
 
         assert!(matches!(
             err,
-            ECSError::Execute(ExecutionError::QueryTypeMismatch {
-                method: "for_each<(Read,)>",
-                access: crate::engine::error::AccessKind::Read,
-                index: 0,
-                ..
-            })
+            ECSError::Execute(ExecutionError::QueryTypeMismatch(ref e))
+                if e.method == "for_each<(Read,)>"
+                    && e.access == crate::engine::error::AccessKind::Read
+                    && e.index == 0
         ));
     }
 
@@ -784,12 +782,10 @@ mod tests {
 
         assert!(matches!(
             err,
-            ECSError::Execute(ExecutionError::QueryTypeMismatch {
-                method: "for_each<(Write,)>",
-                access: crate::engine::error::AccessKind::Write,
-                index: 0,
-                ..
-            })
+            ECSError::Execute(ExecutionError::QueryTypeMismatch(ref e))
+                if e.method == "for_each<(Write,)>"
+                    && e.access == crate::engine::error::AccessKind::Write
+                    && e.index == 0
         ));
     }
 
@@ -816,12 +812,10 @@ mod tests {
 
         assert!(matches!(
             err,
-            ECSError::Execute(ExecutionError::QueryTypeMismatch {
-                method: "reduce_read",
-                access: crate::engine::error::AccessKind::Read,
-                index: 0,
-                ..
-            })
+            ECSError::Execute(ExecutionError::QueryTypeMismatch(ref e))
+                if e.method == "reduce_read"
+                    && e.access == crate::engine::error::AccessKind::Read
+                    && e.index == 0
         ));
     }
 

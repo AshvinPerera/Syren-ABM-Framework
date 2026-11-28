@@ -189,10 +189,9 @@ fn first_failure(threads: usize) -> String {
         let err = world_ref
             .for_each_w1_fallible(query, |m: &mut Marker| {
                 if m.0 == 70_000 || m.0 == 20_000 {
-                    return Err(ECSError::from(ExecutionError::SystemRuntime(format!(
-                        "row {}",
-                        m.0
-                    ))));
+                    return Err(ECSError::from(ExecutionError::SystemRuntime(
+                        format!("row {}", m.0).into(),
+                    )));
                 }
                 Ok(())
             })

@@ -78,15 +78,38 @@ pub enum BoundaryAccessFailure {
     TypeMismatch,
 }
 
+/// Details of [`ExecutionError::QueryTypeMismatch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryTypeMismatchError {
+    /// Name of the helper or step that detected the mismatch.
+    pub method: &'static str,
+    /// Whether the mismatched column was read-only or writable.
+    pub access: AccessKind,
+    /// Column index within the query declaration order.
+    pub index: usize,
+    /// Runtime component identifier for the mismatched column.
+    pub component_id: ComponentID,
+    /// Type name recorded when the query was built.
+    pub expected: &'static str,
+    /// Type name found instead (requested by the helper, or stored in the
+    /// column).
+    pub actual: &'static str,
+}
+
+impl From<QueryTypeMismatchError> for ExecutionError {
+    fn from(error: QueryTypeMismatchError) -> Self {
+        ExecutionError::QueryTypeMismatch(Box::new(error))
+    }
+}
+
 /// Errors that occur during ECS execution and iteration.
 ///
 /// These errors represent **violations of ECS runtime safety rules**
-/// detected dynamically by the engine.
-///
-/// ## Characteristics
-/// * Caused by incorrect API usage
-/// * Always deterministic
-/// * Never indicate partial ECS mutation
+/// detected dynamically by the engine, caused by incorrect API use. The error
+/// a query or stage reports is deterministic. Errors returned before any
+/// work starts (validation, access checks) leave the world unchanged; a
+/// fallible query or a failing stage may already have applied writes from
+/// other blocks or systems.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecutionError {
@@ -173,20 +196,7 @@ pub enum ExecutionError {
 
     /// A typed query helper was invoked with a Rust type that does not match
     /// the component type bound into the built query.
-    QueryTypeMismatch {
-        /// Name of the helper that detected the mismatch.
-        method: &'static str,
-        /// Whether the mismatched column was read-only or writable.
-        access: AccessKind,
-        /// Column index within the query declaration order.
-        index: usize,
-        /// Runtime component identifier for the mismatched column.
-        component_id: ComponentID,
-        /// Type name recorded when the query was built.
-        expected: &'static str,
-        /// Type name requested by the typed helper.
-        actual: &'static str,
-    },
+    QueryTypeMismatch(Box<QueryTypeMismatchError>),
 
     /// An entity's recorded location points past its chunk's rows.
     RowOutOfRange {
@@ -269,14 +279,14 @@ pub enum ExecutionError {
     #[cfg(feature = "gpu")]
     GpuInitFailed {
         /// initialization failure reason.
-        message: std::borrow::Cow<'static, str>,
+        message: Box<str>,
     },
 
     /// GPU dispatch failed.
     #[cfg(feature = "gpu")]
     GpuDispatchFailed {
         /// dispatch failure reason.
-        message: std::borrow::Cow<'static, str>,
+        message: Box<str>,
     },
 
     /// A required GPU buffer was missing during dispatch.
@@ -295,7 +305,7 @@ pub enum ExecutionError {
 
     /// A system's runtime logic produced an error (e.g. a Python script failure).
     /// The contained string carries the formatted error message.
-    SystemRuntime(String),
+    SystemRuntime(Box<str>),
 }
 
 impl fmt::Display for ExecutionError {
@@ -350,17 +360,10 @@ impl fmt::Display for ExecutionError {
             ExecutionError::MissingComponent { component_id } =>
                 write!(f, "query attempted to access missing component {}", component_id),
 
-            ExecutionError::QueryTypeMismatch {
-                method,
-                access,
-                index,
-                component_id,
-                expected,
-                actual,
-            } => write!(
+            ExecutionError::QueryTypeMismatch(e) => write!(
                 f,
-                "{method}: {:?} column {index} for component {component_id} was built for {expected}, got {actual}",
-                access
+                "{}: {:?} column {} for component {} was built for {}, got {}",
+                e.method, e.access, e.index, e.component_id, e.expected, e.actual
             ),
 
             ExecutionError::RowOutOfRange { chunk, row } =>

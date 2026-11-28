@@ -91,20 +91,20 @@ impl Archetype {
             let name = guard.as_ref().element_type_name();
 
             let Some(value) = bundle.take(component_id) else {
-                return Err(SpawnError::MissingComponent { type_id, name }.into());
+                return Err(SpawnError::MissingComponent { name }.into());
             };
 
             let actual = value.as_ref().type_id();
             if actual != type_id {
                 return Err(
-                    SpawnError::StoragePushFailedWith(AttributeError::TypeMismatch(
+                    SpawnError::StoragePushFailedWith(Box::new(AttributeError::from(
                         TypeMismatchError {
                             expected: type_id,
                             actual,
                             expected_name: name,
                             actual_name: "",
                         },
-                    ))
+                    )))
                     .into(),
                 );
             }
@@ -126,7 +126,7 @@ impl Archetype {
                 Ok(p) => p,
                 Err(e) => {
                     Self::rollback_written_positions(&self.components, &written_positions);
-                    return Err(SpawnError::StoragePushFailedWith(e).into());
+                    return Err(SpawnError::StoragePushFailedWith(Box::new(e)).into());
                 }
             };
 
@@ -241,7 +241,7 @@ impl Archetype {
             let pos = guard
                 .as_mut()
                 .swap_remove_dyn(entity_chunk, entity_row)
-                .map_err(SpawnError::StorageSwapRemoveFailed)?;
+                .map_err(|e| SpawnError::StorageSwapRemoveFailed(Box::new(e)))?;
 
             if let Some(expected) = moved_from {
                 if pos != Some(expected) {
@@ -320,9 +320,10 @@ impl Archetype {
         let start = self.length()?;
         let last = start + count - 1;
         if ChunkID::try_from(last / CHUNK_CAP).is_err() {
-            return Err(
-                SpawnError::StoragePushFailedWith(AttributeError::IndexOverflow("ChunkID")).into(),
-            );
+            return Err(SpawnError::StoragePushFailedWith(Box::new(
+                AttributeError::IndexOverflow("ChunkID"),
+            ))
+            .into());
         }
         self.reserve_additional_rows(count)?;
 
@@ -340,7 +341,7 @@ impl Archetype {
                     let _ = guard.truncate_to(start);
                     drop(guard);
                     self.truncate_columns_to(&ids[..written], start);
-                    return Err(SpawnError::StoragePushFailedWith(error).into());
+                    return Err(SpawnError::StoragePushFailedWith(Box::new(error)).into());
                 }
             }
         }
@@ -455,7 +456,7 @@ impl Archetype {
                 .and_then(|mut guard| {
                     guard
                         .extend_from_vec_any(column.values)
-                        .map_err(|e| ECSError::from(SpawnError::StoragePushFailedWith(e)))
+                        .map_err(|e| ECSError::from(SpawnError::StoragePushFailedWith(Box::new(e))))
                 });
 
             match result {
@@ -582,10 +583,9 @@ impl Archetype {
             let mut moved_from: Option<(ChunkID, RowID)> = None;
             let mut first = true;
             for (_, guard) in guards.iter_mut() {
-                let pos = guard
-                    .as_mut()
-                    .swap_remove_dyn(chunk, row)
-                    .map_err(|e| ECSError::from(SpawnError::StorageSwapRemoveFailed(e)))?;
+                let pos = guard.as_mut().swap_remove_dyn(chunk, row).map_err(|e| {
+                    ECSError::from(SpawnError::StorageSwapRemoveFailed(Box::new(e)))
+                })?;
                 if first {
                     moved_from = pos;
                     first = false;

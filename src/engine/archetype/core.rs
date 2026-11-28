@@ -310,7 +310,8 @@ impl Archetype {
     pub(super) fn lock_write_spawn<'a>(
         attr: &'a LockedAttribute,
     ) -> Result<RwLockWriteGuard<'a, Box<dyn TypeErasedAttribute>>, SpawnError> {
-        attr.write().map_err(SpawnError::StoragePushFailedWith)
+        attr.write()
+            .map_err(|e| SpawnError::StoragePushFailedWith(Box::new(e)))
     }
 
     #[inline]
@@ -320,7 +321,7 @@ impl Archetype {
     ) -> Result<RwLockWriteGuard<'a, Box<dyn TypeErasedAttribute>>, MoveError> {
         attr.write().map_err(|e| MoveError::PushFromFailed {
             component_id,
-            source_error: e,
+            source_error: Box::new(e),
         })
     }
 

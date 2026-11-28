@@ -105,7 +105,7 @@ mod tests {
         let ecs: ECSError = e.into();
         assert!(matches!(
             ecs,
-            ECSError::Environment(EnvironmentError::KeyNotFound(_))
+            ECSError::Environment(ref inner) if matches!(**inner, EnvironmentError::KeyNotFound(_))
         ));
     }
 
@@ -119,7 +119,7 @@ mod tests {
         let ecs: ECSError = e.into();
         assert!(matches!(
             ecs,
-            ECSError::Environment(EnvironmentError::TypeMismatch { .. })
+            ECSError::Environment(ref inner) if matches!(**inner, EnvironmentError::TypeMismatch { .. })
         ));
         // Verify the Display output retains the original message.
         assert!(ecs.to_string().contains("rate"));

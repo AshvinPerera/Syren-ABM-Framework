@@ -1560,14 +1560,16 @@ impl ECSData {
             }))?;
 
         if col.element_type_id() != TypeId::of::<T>() {
-            return Err(ECSError::from(ExecutionError::QueryTypeMismatch {
-                method: "read_component",
-                access: AccessKind::Read,
-                index: 0,
-                component_id,
-                expected: col.element_type_name(),
-                actual: std::any::type_name::<T>(),
-            }));
+            return Err(ECSError::from(ExecutionError::from(
+                crate::engine::error::QueryTypeMismatchError {
+                    method: "read_component",
+                    access: AccessKind::Read,
+                    index: 0,
+                    component_id,
+                    expected: col.element_type_name(),
+                    actual: std::any::type_name::<T>(),
+                },
+            )));
         }
 
         let chunk_len = arch.chunk_valid_length(loc.chunk as usize)?;

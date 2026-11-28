@@ -760,7 +760,7 @@ mod tests {
         };
         assert!(matches!(
             err,
-            ECSError::Messaging(MessagingError::RegistryNotFrozen)
+            ECSError::Messaging(ref inner) if matches!(**inner, MessagingError::RegistryNotFrozen)
         ));
     }
 
@@ -923,7 +923,7 @@ mod tests {
         let err = buffers_b.emit(handle_a, GlobalMsg(1)).unwrap_err();
         assert!(matches!(
             err,
-            ECSError::Messaging(MessagingError::WrongRegistry)
+            ECSError::Messaging(ref inner) if matches!(**inner, MessagingError::WrongRegistry)
         ));
     }
 }

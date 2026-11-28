@@ -120,7 +120,8 @@ pub use engine::commands::{
 // Error types
 
 pub use engine::error::{
-    AttributeError, ECSError, ECSResult, ExecutionError, MoveError, RegistryError, SpawnError,
+    AttributeError, ECSError, ECSResult, ExecutionError, MoveError, QueryTypeMismatchError,
+    RegistryError, SpawnError,
 };
 
 // User-attributable error context for boundary access.

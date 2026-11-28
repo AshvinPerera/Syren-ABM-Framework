@@ -314,7 +314,7 @@ fn concurrent_readers_do_not_block() {
                 t.acquire_read(id).unwrap();
                 b.wait();
                 // All threads should be here simultaneously with read locks held.
-                t.release_read(id);
+                t.release_read(id).unwrap();
             })
         })
         .collect();
@@ -361,7 +361,7 @@ fn concurrent_release_read_never_produces_state_one() {
             std::thread::spawn(move || {
                 for _ in 0..iterations {
                     t.acquire_read(id).unwrap();
-                    t.release_read(id);
+                    t.release_read(id).unwrap();
                 }
             })
         })
