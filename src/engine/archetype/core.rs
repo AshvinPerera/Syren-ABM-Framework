@@ -34,6 +34,8 @@
 
 use std::sync::{RwLock, RwLockWriteGuard};
 
+use smallvec::SmallVec;
+
 use crate::engine::types::{ArchetypeID, ComponentID, CHUNK_CAP};
 
 use crate::engine::storage::{LockedAttribute, TypeErasedAttribute};
@@ -321,26 +323,28 @@ impl Archetype {
 
     /// Returns the number of valid rows in the specified chunk.
     ///
-    /// ## Behaviour
-    /// - Returns `0` if the chunk is unused.
-    /// - Returns `CHUNK_CAP` for fully populated chunks.
-    /// - Returns remaining entity count for the final partial chunk.
-    ///
-    /// ## Invariants
-    /// Must reflect row count across all component attributes.
+    /// `CHUNK_CAP` for a full chunk, the remainder for the final partial
+    /// chunk, and `0` for any chunk at or beyond the end (including every
+    /// chunk of an empty archetype).
     pub fn chunk_valid_length(&self, chunk_index: usize) -> ECSResult<usize> {
-        let max_chunk = self.chunk_count()?.saturating_sub(1);
-        if chunk_index > max_chunk {
-            return Ok(0);
-        }
+        let len = self.length()?;
+        Ok(len
+            .saturating_sub(chunk_index.saturating_mul(CHUNK_CAP))
+            .min(CHUNK_CAP))
+    }
 
-        if chunk_index < max_chunk {
-            Ok(CHUNK_CAP)
-        } else {
-            let len = self.length()?;
-            let used = len % CHUNK_CAP;
-            Ok(if used == 0 { CHUNK_CAP } else { used })
+    /// Returns the valid row count of every chunk, taking the metadata lock
+    /// once.
+    pub fn chunk_lens(&self) -> ECSResult<SmallVec<[usize; 8]>> {
+        let len = self.length()?;
+        let mut lens = SmallVec::with_capacity(len.div_ceil(CHUNK_CAP));
+        let mut remaining = len;
+        while remaining > 0 {
+            let n = remaining.min(CHUNK_CAP);
+            lens.push(n);
+            remaining -= n;
         }
+        Ok(lens)
     }
 
     pub(crate) fn entity_chunks(&self, chunk_lens: &[usize]) -> ECSResult<Vec<Vec<Entity>>> {

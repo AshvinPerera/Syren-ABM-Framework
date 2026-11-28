@@ -829,7 +829,11 @@ impl Archetype {
                 .map_err(|_| MoveError::InconsistentStorage)?;
             let mut destination_guard = Self::lock_write_move(destination_attr, component_id)?;
 
-            match destination_guard.extend_from_rows_dyn(source_guard.as_ref(), &rows) {
+            // SAFETY: `targets` (and so `rows`) is unique and sorted in
+            // descending linear order; see the contract above.
+            let copied =
+                unsafe { destination_guard.extend_from_rows_dyn(source_guard.as_ref(), &rows) };
+            match copied {
                 Ok((start, appended)) if start == destination_start && appended == count => {
                     copied_shared.push(component_id);
                 }
@@ -906,7 +910,9 @@ impl Archetype {
                 let pos = if removed_here {
                     guard.as_mut().swap_remove_dyn(chunk, row)
                 } else {
-                    guard.as_mut().swap_remove_forgotten_dyn(chunk, row)
+                    // SAFETY: the copy phase moved this row's bytes into the
+                    // destination column, which now owns them.
+                    unsafe { guard.as_mut().swap_remove_forgotten_dyn(chunk, row) }
                 }
                 .map_err(|source_error| MoveError::SwapRemoveError {
                     component_id: *component_id,

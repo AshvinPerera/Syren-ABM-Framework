@@ -72,8 +72,9 @@ pub struct ChunkBorrow<'a> {
     pub length: usize,
     /// Immutable component views as `(ptr, byte_len)` pairs.
     pub reads: SmallVec<[(*const u8, usize); 8]>,
-    /// Mutable component data pointers for write access.
-    pub writes: SmallVec<[*mut u8; 8]>,
+    /// Mutable component views as `(ptr, byte_len)` pairs covering the
+    /// chunk's initialised rows.
+    pub writes: SmallVec<[(*mut u8, usize); 8]>,
 
     /// Holds the read locks alive for the lifetime of this borrow.
     _read_guards: ReadGuardSet<'a>,
@@ -90,7 +91,7 @@ impl Archetype {
     ///
     /// ## Behaviour
     /// - Read components are exposed as immutable byte slices.
-    /// - Write components are exposed as raw mutable pointers.
+    /// - Write components are exposed as raw mutable `(ptr, byte_len)` views.
     /// - Read and write component sets must not overlap.
     ///
     /// ## Panics
@@ -183,7 +184,7 @@ impl Archetype {
             reads.push((ptr, bytes));
         }
 
-        let mut writes: SmallVec<[*mut u8; 8]> = SmallVec::with_capacity(write_ids.len());
+        let mut writes: SmallVec<[(*mut u8, usize); 8]> = SmallVec::with_capacity(write_ids.len());
         for &cid in write_ids {
             let guard = write_guards
                 .iter_mut()
@@ -191,12 +192,12 @@ impl Archetype {
                 .map(|(_, g)| g)
                 .ok_or(ExecutionError::InternalExecutionError)?;
 
-            let (ptr, _bytes) = guard
+            let view = guard
                 .as_mut()
                 .chunk_bytes_mut(chunk, length)
                 .ok_or(ExecutionError::InternalExecutionError)?;
 
-            writes.push(ptr);
+            writes.push(view);
         }
 
         Ok(ChunkBorrow {
