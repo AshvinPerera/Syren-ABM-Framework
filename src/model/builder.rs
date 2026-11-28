@@ -1201,7 +1201,7 @@ mod tests {
 
     #[cfg(feature = "messaging")]
     #[derive(Clone, Copy)]
-    struct TestMsg;
+    struct TestMsg(#[allow(dead_code)] u8);
     #[cfg(feature = "messaging")]
     impl Message for TestMsg {}
     #[cfg(feature = "messaging")]

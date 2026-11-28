@@ -227,16 +227,20 @@ impl ECSData {
             return Ok(id);
         }
 
-        let id = self.archetypes.len() as ArchetypeID;
-        self.signature_map.insert(key, id);
+        let id = ArchetypeID::try_from(self.archetypes.len()).map_err(|_| {
+            ECSError::from(SpawnError::ArchetypeCapacityExceeded {
+                capacity: ArchetypeID::MAX as usize + 1,
+            })
+        })?;
 
         let registry = self
             .registry
             .read()
             .map_err(|_| ECSError::from(RegistryError::PoisonedLock))?;
         let arch = Archetype::new(id, *signature, &registry)?;
-        self.archetypes.push(arch);
         drop(registry);
+        self.archetypes.push(arch);
+        self.signature_map.insert(key, id);
         self.invalidate_query_match_cache();
 
         Ok(id)
@@ -1035,7 +1039,11 @@ impl ECSData {
             destination,
             shards,
             &targets,
-            Some((component_id, values, order)),
+            Some(crate::engine::archetype::AddedValues::Column {
+                component_id,
+                values,
+                order,
+            }),
             None,
         )?;
 
@@ -2212,5 +2220,62 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod archetype_capacity_tests {
+    use super::*;
+    use crate::engine::entity::EntityShards;
+
+    #[derive(Clone, Copy)]
+    #[allow(dead_code)]
+    struct Tag<const N: usize>(u8);
+
+    macro_rules! register_tags {
+        ($registry:expr, $($n:literal)*) => {
+            vec![$($registry.register::<Tag<$n>>().unwrap()),*]
+        };
+    }
+
+    #[test]
+    fn the_archetype_after_the_last_id_is_rejected() {
+        let mut registry = ComponentRegistry::new();
+        let ids: Vec<ComponentID> = register_tags!(registry,
+            0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31
+            32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63);
+        registry.freeze();
+        let mut data = ECSData::new(
+            EntityShards::new(1).unwrap(),
+            Arc::new(RwLock::new(registry)),
+        );
+        let capacity = ArchetypeID::MAX as usize + 1;
+        let mut made = 0usize;
+        let mut signatures = (0..64).flat_map(|a| {
+            ((a + 1)..64).flat_map(move |b| {
+                ((b + 1)..64).flat_map(move |c| ((c + 1)..64).map(move |d| [a, b, c, d]))
+            })
+        });
+        for combo in signatures.by_ref().take(capacity) {
+            let mut signature = Signature::default();
+            for i in combo {
+                signature.set(ids[i]);
+            }
+            data.get_or_create_archetype(&signature).unwrap();
+            made += 1;
+        }
+        let mut signature = Signature::default();
+        for i in signatures.next().unwrap() {
+            signature.set(ids[i]);
+        }
+        let err = data.get_or_create_archetype(&signature).unwrap_err();
+        assert!(matches!(
+            err,
+            ECSError::Spawn(SpawnError::ArchetypeCapacityExceeded { .. })
+        ));
+        assert_eq!(made, capacity);
+        // Existing archetypes keep their own signatures.
+        let first = *data.archetypes[0].signature();
+        assert_eq!(data.get_or_create_archetype(&first).unwrap(), 0);
     }
 }

@@ -54,7 +54,59 @@ use crate::engine::entity::{Entity, EntityLocation, EntityShards};
 use crate::engine::component::iter_bits_from_words;
 
 use crate::engine::error::{ECSError, ECSResult, InternalViolation, MoveError};
-use crate::engine::storage::{MovedStoragePosition, StoragePosition};
+use crate::engine::storage::{MovedStoragePosition, StoragePosition, TypeErasedAttribute};
+
+use smallvec::SmallVec;
+
+type ColumnWriteGuard<'a> = std::sync::RwLockWriteGuard<'a, Box<dyn TypeErasedAttribute>>;
+
+/// Values of the one destination-only component of a migration.
+pub(crate) enum AddedValues {
+    /// A type-erased `Vec<T>` with one value per target, and `order[k]`, the
+    /// index in that vector of the value for the `k`-th processed target.
+    Column {
+        /// Component the values belong to.
+        component_id: ComponentID,
+        /// The type-erased `Vec<T>`.
+        values: Box<dyn Any + Send>,
+        /// Processed-target order into `values`.
+        order: Vec<usize>,
+    },
+    /// One boxed value for a single-target migration.
+    Single {
+        /// Component the value belongs to.
+        component_id: ComponentID,
+        /// The boxed value.
+        value: Box<dyn Any>,
+    },
+}
+
+impl AddedValues {
+    fn component_id(&self) -> ComponentID {
+        match self {
+            AddedValues::Column { component_id, .. } | AddedValues::Single { component_id, .. } => {
+                *component_id
+            }
+        }
+    }
+
+    /// Appends the values to `column` and returns `(start, count)`.
+    fn append_to(
+        self,
+        column: &mut dyn TypeErasedAttribute,
+    ) -> Result<(usize, usize), crate::engine::error::AttributeError> {
+        match self {
+            AddedValues::Column { values, order, .. } => {
+                column.extend_permuted_from_vec_any(values, &order)
+            }
+            AddedValues::Single { value, .. } => {
+                let start = column.length();
+                column.push_dyn(value)?;
+                Ok((start, 1))
+            }
+        }
+    }
+}
 
 use super::core::Archetype;
 
@@ -748,221 +800,238 @@ impl Archetype {
     ///
     /// ## Contract (enforced by the caller, `ECSData`)
     /// - `targets` is sorted **descending** by linear row index and free of
-    ///   duplicates, so each commit-phase swap-remove's backfill row (always
-    ///   the current last row) can never itself be a pending target and the
-    ///   preflighted positions stay valid throughout (same proof as
-    ///   `despawn_rows_batch`).
-    /// - For an add-migration, `added_column` carries the new component's
-    ///   values as one type-erased `Vec<T>` plus `order`, mapping the k-th
-    ///   processed target to its index in the caller's input order.
-    /// - For a remove-migration, `removed_component` names the column whose
-    ///   values are dropped; every other source column is shared.
+    ///   duplicates, so each commit-phase swap-remove's back-fill row (always
+    ///   the current last row) is never itself a pending target and the
+    ///   preflighted positions stay valid throughout.
+    /// - `added` carries the values of the one destination-only component, if
+    ///   any; `removed` names the one source-only component, if any. Every
+    ///   other column is shared.
     ///
     /// ## Transaction
-    /// **Copy phase (fallible):** every shared column is bitwise gather-copied
-    /// onto the destination tail (`extend_from_rows_dyn`; ownership stays with
-    /// the source), then the added column (if any) is appended
-    /// (`extend_permuted_from_vec_any`; ownership moves). On any failure the
-    /// destination tail is discarded - `truncate_forgotten` for bitwise
-    /// copies, `truncate_to` for the owned added column - and the source is
-    /// untouched: the batch is a no-op.
+    /// Every source and destination column lock is taken first, in ascending
+    /// component order.
     ///
-    /// **Commit phase:** source rows are removed in target order -
-    /// `swap_remove_forgotten_dyn` for shared columns (destination now owns
-    /// the values), plain dropping `swap_remove_dyn` for a removed column -
-    /// with per-target backfill agreement checks; then source metadata,
-    /// destination metadata, and grouped shard location updates are applied.
-    /// Copy-phase validation makes commit failures internal-invariant
-    /// violations, consistent with the per-entity migration path.
+    /// **Copy phase (fallible):** each shared column is gather-copied onto the
+    /// destination tail (ownership stays with the source), then the added
+    /// values are appended (ownership moves). On failure the destination is
+    /// truncated back and the source is untouched: the batch is a no-op.
+    ///
+    /// **Commit phase:** source rows are swap-removed without running drop
+    /// glue - shared values are now owned by the destination, and removed
+    /// values move into a scratch column. Only after source metadata,
+    /// destination metadata and entity locations are committed is the scratch
+    /// column dropped, so a panicking `Drop` cannot leave any value owned
+    /// twice. If the commit fails part-way, the destination copies are
+    /// discarded without dropping them: values may leak, but none is dropped
+    /// twice.
     pub(crate) fn migrate_rows_batch(
         &mut self,
         destination: &mut Archetype,
         shards: &EntityShards,
         targets: &[(Entity, ChunkID, RowID)],
-        added_column: Option<(ComponentID, Box<dyn Any + Send>, Vec<usize>)>,
-        removed_component: Option<ComponentID>,
+        added: Option<AddedValues>,
+        removed: Option<ComponentID>,
     ) -> ECSResult<()> {
         let count = targets.len();
         if count == 0 {
             return Ok(());
         }
+        debug_assert!(
+            targets
+                .windows(2)
+                .all(|w| (w[0].1, w[0].2) > (w[1].1, w[1].2)),
+            "targets must be unique and sorted descending"
+        );
 
         let destination_start = destination.length()?;
         destination.reserve_additional_rows(count)?;
-
-        let added_id = added_column.as_ref().map(|(id, _, _)| *id);
-        let rows: Vec<(ChunkID, RowID)> = targets
+        let rows: SmallVec<[(ChunkID, RowID); 8]> = targets
             .iter()
             .map(|&(_, chunk, row)| (chunk, row))
             .collect();
+        let added_id = added.as_ref().map(AddedValues::component_id);
 
-        // Shared columns = every destination component except the added one
-        // (ascending id order, which `iterate_over_components` provides).
-        let shared: Vec<ComponentID> = destination
-            .signature
-            .iterate_over_components()
-            .filter(|cid| Some(*cid) != added_id)
-            .collect();
+        let mut source_guards = SmallVec::<[_; 8]>::new();
+        for (component_id, attr) in self.components.iter() {
+            source_guards.push((*component_id, Self::lock_write_move(attr, *component_id)?));
+        }
+        let mut destination_guards = SmallVec::<[_; 8]>::new();
+        for (component_id, attr) in destination.components.iter() {
+            destination_guards.push((*component_id, Self::lock_write_move(attr, *component_id)?));
+        }
 
         // ------------------------------------------------ copy phase
-        let rollback_copies = |archetype: &Archetype, copied: &[ComponentID]| {
-            for &cid in copied {
-                if let Some(attr) = archetype.find_component(cid) {
-                    if let Ok(mut guard) = attr.write() {
-                        let _ = guard.truncate_forgotten(destination_start);
-                    }
-                }
+        let mut copied: SmallVec<[usize; 8]> = SmallVec::new();
+        let mut failure: Option<ECSError> = None;
+        for (d, (component_id, destination_guard)) in destination_guards.iter_mut().enumerate() {
+            if Some(*component_id) == added_id {
+                continue;
             }
-        };
-
-        let mut copied_shared: Vec<ComponentID> = Vec::with_capacity(shared.len());
-        for &component_id in &shared {
-            let source_attr = self
-                .find_component(component_id)
-                .ok_or(MoveError::InconsistentStorage)?;
-            let destination_attr = destination
-                .find_component(component_id)
-                .ok_or(MoveError::InconsistentStorage)?;
-
-            let source_guard = source_attr
-                .read()
-                .map_err(|_| MoveError::InconsistentStorage)?;
-            let mut destination_guard = Self::lock_write_move(destination_attr, component_id)?;
-
-            // SAFETY: `targets` (and so `rows`) is unique and sorted in
-            // descending linear order; see the contract above.
-            let copied =
+            let Some((_, source_guard)) = source_guards.iter().find(|(cid, _)| cid == component_id)
+            else {
+                failure = Some(MoveError::InconsistentStorage.into());
+                break;
+            };
+            // SAFETY: `rows` is unique and sorted descending (contract above).
+            let result =
                 unsafe { destination_guard.extend_from_rows_dyn(source_guard.as_ref(), &rows) };
-            match copied {
+            match result {
                 Ok((start, appended)) if start == destination_start && appended == count => {
-                    copied_shared.push(component_id);
+                    copied.push(d);
                 }
-                Ok((start, _)) => {
-                    drop(destination_guard);
-                    copied_shared.push(component_id);
-                    rollback_copies(destination, &copied_shared);
-                    return Err(MoveError::RowMisalignment {
-                        expected: Self::append_position_for_len(destination_start)?,
-                        got: Self::append_position_for_len(start)?,
-                        component_id,
-                    }
-                    .into());
+                Ok(_) => {
+                    copied.push(d);
+                    failure = Some(MoveError::InconsistentStorage.into());
+                    break;
                 }
                 Err(source_error) => {
-                    drop(destination_guard);
-                    rollback_copies(destination, &copied_shared);
-                    return Err(MoveError::PushFromFailed {
-                        component_id,
-                        source_error,
-                    }
-                    .into());
+                    failure = Some(
+                        MoveError::PushFromFailed {
+                            component_id: *component_id,
+                            source_error,
+                        }
+                        .into(),
+                    );
+                    break;
                 }
             }
         }
-
-        if let Some((component_id, values, order)) = added_column {
-            let destination_attr = destination
-                .find_component(component_id)
-                .ok_or(MoveError::InconsistentStorage)?;
-            let mut destination_guard = Self::lock_write_move(destination_attr, component_id)?;
-            match destination_guard.extend_permuted_from_vec_any(values, &order) {
-                Ok((start, appended)) if start == destination_start && appended == count => {}
-                Ok(_) => {
-                    // The added column owns its values: drop them.
-                    let _ = destination_guard.truncate_to(destination_start);
-                    drop(destination_guard);
-                    rollback_copies(destination, &copied_shared);
-                    return Err(MoveError::InconsistentStorage.into());
-                }
-                Err(source_error) => {
-                    drop(destination_guard);
-                    rollback_copies(destination, &copied_shared);
-                    return Err(MoveError::PushFailed {
-                        component_id,
-                        source_error,
+        let mut added_index: Option<usize> = None;
+        if failure.is_none() {
+            if let Some(values) = added {
+                let component_id = values.component_id();
+                match destination_guards
+                    .iter_mut()
+                    .position(|(cid, _)| *cid == component_id)
+                {
+                    None => failure = Some(MoveError::InconsistentStorage.into()),
+                    Some(d) => {
+                        added_index = Some(d);
+                        let guard = &mut destination_guards[d].1;
+                        let result = values.append_to(guard.as_mut());
+                        match result {
+                            Ok((start, appended))
+                                if start == destination_start && appended == count => {}
+                            Ok(_) => failure = Some(MoveError::InconsistentStorage.into()),
+                            Err(source_error) => {
+                                failure = Some(
+                                    MoveError::PushFailed {
+                                        component_id,
+                                        source_error,
+                                    }
+                                    .into(),
+                                )
+                            }
+                        }
                     }
-                    .into());
                 }
             }
+        }
+        if let Some(error) = failure {
+            for &d in &copied {
+                let _ = destination_guards[d]
+                    .1
+                    .truncate_forgotten(destination_start);
+            }
+            if let Some(d) = added_index {
+                let _ = destination_guards[d].1.truncate_to(destination_start);
+            }
+            return Err(error);
         }
 
         // ------------------------------------------------ commit phase
-        // Acquire every source column write lock up front (ascending id),
-        // then the source metadata lock - the global lock-ordering contract.
-        let mut guards = Vec::with_capacity(self.components.len());
-        for (component_id, attr) in self.components.iter() {
-            let guard = Self::lock_write_move(attr, *component_id)?;
-            guards.push((*component_id, guard));
+        // Discards the destination copies (without dropping them) if the
+        // commit does not complete.
+        struct DiscardCopies<'g, 'a> {
+            guards: &'g mut SmallVec<[(ComponentID, ColumnWriteGuard<'a>); 8]>,
+            copied: &'g [usize],
+            start: usize,
+            armed: bool,
         }
+        impl Drop for DiscardCopies<'_, '_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    for &d in self.copied {
+                        let _ = self.guards[d].1.truncate_forgotten(self.start);
+                    }
+                }
+            }
+        }
+        let mut discard = DiscardCopies {
+            guards: &mut destination_guards,
+            copied: &copied,
+            start: destination_start,
+            armed: true,
+        };
 
-        let mut meta = self
-            .meta
-            .write()
-            .map_err(|_| ECSError::from(InternalViolation::ArchetypeMetaLockPoisoned))?;
-
+        let mut removed_values: Option<Box<dyn TypeErasedAttribute>> = None;
         let mut pending_moves: Vec<(Entity, EntityLocation)> = Vec::new();
+        {
+            let mut meta = self
+                .meta
+                .write()
+                .map_err(|_| ECSError::from(InternalViolation::ArchetypeMetaLockPoisoned))?;
+            for &(_entity, chunk, row) in targets {
+                let mut moved_from: Option<(ChunkID, RowID)> = None;
+                for (k, (component_id, guard)) in source_guards.iter_mut().enumerate() {
+                    let position = if Some(*component_id) == removed {
+                        let sink = removed_values.get_or_insert_with(|| guard.empty_like());
+                        sink.push_from_dyn(guard.as_mut(), chunk, row)
+                            .map(|(_, moved)| moved)
+                    } else {
+                        // SAFETY: the copy phase moved this row's bytes into
+                        // the destination column, which now owns them.
+                        unsafe { guard.as_mut().swap_remove_forgotten_dyn(chunk, row) }
+                    }
+                    .map_err(|source_error| MoveError::SwapRemoveError {
+                        component_id: *component_id,
+                        source_error,
+                    })?;
+                    if k == 0 {
+                        moved_from = position;
+                    } else if position != moved_from {
+                        return Err(MoveError::InconsistentSwapInfo.into());
+                    }
+                }
 
-        for &(_entity, chunk, row) in targets {
-            let mut moved_from: Option<(ChunkID, RowID)> = None;
-            let mut first = true;
-            for (component_id, guard) in guards.iter_mut() {
-                let removed_here = Some(*component_id) == removed_component;
-                let pos = if removed_here {
-                    guard.as_mut().swap_remove_dyn(chunk, row)
+                Self::ensure_capacity(&mut meta, chunk as usize + 1);
+                if let Some((moved_chunk, moved_row)) = moved_from {
+                    let moved_entity =
+                        meta.entity_positions[moved_chunk as usize][moved_row as usize];
+                    if moved_entity == Entity::PLACEHOLDER {
+                        return Err(InternalViolation::DespawnMovedSlotMissingEntity.into());
+                    }
+                    meta.entity_positions[chunk as usize][row as usize] = moved_entity;
+                    pending_moves.push((
+                        moved_entity,
+                        EntityLocation {
+                            archetype: self.archetype_id,
+                            chunk,
+                            row,
+                        },
+                    ));
+                    meta.entity_positions[moved_chunk as usize][moved_row as usize] =
+                        Entity::PLACEHOLDER;
                 } else {
-                    // SAFETY: the copy phase moved this row's bytes into the
-                    // destination column, which now owns them.
-                    unsafe { guard.as_mut().swap_remove_forgotten_dyn(chunk, row) }
+                    meta.entity_positions[chunk as usize][row as usize] = Entity::PLACEHOLDER;
                 }
-                .map_err(|source_error| MoveError::SwapRemoveError {
-                    component_id: *component_id,
-                    source_error,
-                })?;
-
-                if first {
-                    moved_from = pos;
-                    first = false;
-                } else if pos != moved_from {
-                    return Err(MoveError::InconsistentSwapInfo.into());
-                }
+                meta.length -= 1;
             }
-
-            Self::ensure_capacity(&mut meta, chunk as usize + 1);
-            if let Some((moved_chunk, moved_row)) = moved_from {
-                let moved_entity = meta.entity_positions[moved_chunk as usize][moved_row as usize];
-                if moved_entity == Entity::PLACEHOLDER {
-                    return Err(InternalViolation::DespawnMovedSlotMissingEntity.into());
-                }
-                meta.entity_positions[chunk as usize][row as usize] = moved_entity;
-                pending_moves.push((
-                    moved_entity,
-                    EntityLocation {
-                        archetype: self.archetype_id,
-                        chunk,
-                        row,
-                    },
-                ));
-                meta.entity_positions[moved_chunk as usize][moved_row as usize] =
-                    Entity::PLACEHOLDER;
-            } else {
-                meta.entity_positions[chunk as usize][row as usize] = Entity::PLACEHOLDER;
+            if meta.length == 0 {
+                meta.entity_positions.clear();
             }
-
-            meta.length = meta.length.saturating_sub(1);
         }
+        discard.armed = false;
+        drop(discard);
+        drop(destination_guards);
+        drop(source_guards);
 
-        if meta.length == 0 {
-            meta.entity_positions.clear();
-        }
-        drop(meta);
-        drop(guards);
-
-        // Destination metadata (positions + length) in one pass.
-        let migrated: Vec<Entity> = targets.iter().map(|&(entity, _, _)| entity).collect();
+        let migrated: SmallVec<[Entity; 8]> =
+            targets.iter().map(|&(entity, _, _)| entity).collect();
         destination.commit_batch_rows(destination_start, &migrated)?;
 
-        // New locations: backfilled source entities first (order-preserving
-        // for chained moves), then the migrated entities' destination rows.
+        // Back-filled source entities first (order-preserving for chained
+        // moves), then the migrated entities' destination rows.
         for (offset, &entity) in migrated.iter().enumerate() {
             let index = destination_start + offset;
             pending_moves.push((
@@ -978,6 +1047,8 @@ impl Archetype {
             .set_locations_grouped(&pending_moves)
             .map_err(ECSError::from)?;
 
+        // Removed values are dropped last, once the world is consistent.
+        drop(removed_values);
         Ok(())
     }
 

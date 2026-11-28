@@ -106,6 +106,13 @@ pub enum SpawnError {
     /// contained entities.
     ArchetypeNotEmpty,
 
+    /// Every archetype id is in use; no further component signature can be
+    /// stored.
+    ArchetypeCapacityExceeded {
+        /// Number of archetypes the id type can address.
+        capacity: usize,
+    },
+
     /// Failed while swap-removing a component from storage.
     StorageSwapRemoveFailed(AttributeError),
 
@@ -174,6 +181,9 @@ impl fmt::Display for SpawnError {
             SpawnError::EmptyArchetype => write!(f, "archetype contains no components"),
             SpawnError::ArchetypeNotEmpty => {
                 write!(f, "cannot remove component from non-empty archetype")
+            }
+            SpawnError::ArchetypeCapacityExceeded { capacity } => {
+                write!(f, "archetype capacity of {capacity} exceeded")
             }
             SpawnError::StorageSwapRemoveFailed(e) => {
                 write!(f, "failed to swap-remove from storage: {e}")

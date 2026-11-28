@@ -76,6 +76,9 @@ pub trait TypeErasedAttribute: sealed::Sealed + Any + Send + Sync {
     /// Returns `size_of` of the element type stored, in bytes.
     fn element_size(&self) -> usize;
 
+    /// Returns a new, empty column of the same element type.
+    fn empty_like(&self) -> Box<dyn TypeErasedAttribute>;
+
     /// Returns a raw byte pointer and size for a chunk slice.
     fn chunk_bytes(&self, chunk_id: ChunkID, length: usize) -> Option<(*const u8, usize)>;
 
@@ -269,6 +272,9 @@ impl<T: 'static + Send + Sync> TypeErasedAttribute for Attribute<T> {
     }
     fn element_size(&self) -> usize {
         size_of::<T>()
+    }
+    fn empty_like(&self) -> Box<dyn TypeErasedAttribute> {
+        Box::new(Attribute::<T>::default())
     }
 
     fn chunk_bytes(&self, chunk_id: ChunkID, valid_length: usize) -> Option<(*const u8, usize)> {
