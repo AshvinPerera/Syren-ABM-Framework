@@ -729,3 +729,148 @@ fn structural_mutation_inside_a_query_fails_fast_and_nested_reads_work() {
     })
     .unwrap();
 }
+
+/// Random graphs: packing invariants hold for every plan the scheduler
+/// accepts.
+#[test]
+fn packed_plans_respect_conflicts_channels_and_finalisation() {
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = move |n: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % n
+    };
+    let mut accepted = 0;
+    for _ in 0..300 {
+        let n = 3 + next(10) as usize;
+        let mut accesses: Vec<AccessSets> = Vec::new();
+        let mut scheduler = Scheduler::new();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        for id in 0..n {
+            let mut access = AccessSets::default();
+            for c in 0..4u16 {
+                match next(4) {
+                    0 => access.read.set(c),
+                    1 => access.write.set(c),
+                    _ => {}
+                }
+            }
+            for ch in 0..3u32 {
+                match next(5) {
+                    0 => access.produces.insert(ch),
+                    1 => access.consumes.insert(ch),
+                    _ => {}
+                }
+            }
+            scheduler.add_system(LogSystem::new(
+                id as SystemID,
+                access.clone(),
+                Arc::clone(&log),
+            ));
+            accesses.push(access);
+        }
+        let mut explicit: Vec<(usize, usize)> = Vec::new();
+        if next(3) == 0 {
+            let (a, b) = (next(n as u64) as usize, next(n as u64) as usize);
+            if a != b {
+                scheduler.add_ordering(a as SystemID, b as SystemID);
+                explicit.push((b, a));
+            }
+        }
+        if scheduler.try_rebuild().is_err() {
+            continue;
+        }
+        accepted += 1;
+        let plan = scheduler.plan();
+        let mut stage_of = vec![usize::MAX; n];
+        for (i, stage) in plan.iter().enumerate() {
+            for &s in stage.system_indices() {
+                stage_of[s] = i;
+            }
+        }
+        assert!(stage_of.iter().all(|&s| s != usize::MAX));
+        let boundary_between = |a: usize, b: usize| (a + 1..b).any(|i| plan[i].is_boundary());
+        // The documented order graph: channel and explicit edges, then
+        // conflicting pairs in id order unless already ordered the other way.
+        let mut forced = vec![vec![false; n]; n];
+        for a in 0..n {
+            for b in 0..n {
+                forced[a][b] = a != b
+                    && (accesses[a].produces.intersects(&accesses[b].consumes)
+                        || explicit.contains(&(a, b)));
+            }
+        }
+        let close = |m: &mut Vec<Vec<bool>>| {
+            for k in 0..n {
+                for a in 0..n {
+                    for b in 0..n {
+                        if m[a][k] && m[k][b] {
+                            m[a][b] = true;
+                        }
+                    }
+                }
+            }
+        };
+        close(&mut forced);
+        for a in 0..n {
+            for b in (a + 1)..n {
+                if accesses[a].component_conflict(&accesses[b]) && !forced[b][a] {
+                    forced[a][b] = true;
+                    close(&mut forced);
+                }
+            }
+        }
+        for a in 0..n {
+            for b in 0..n {
+                if forced[a][b] {
+                    assert!(stage_of[a] < stage_of[b], "plan violates the order graph");
+                }
+            }
+        }
+        for a in 0..n {
+            for b in 0..n {
+                if a == b {
+                    continue;
+                }
+                let conflict = accesses[a].component_conflict(&accesses[b]);
+                if conflict {
+                    assert_ne!(
+                        stage_of[a], stage_of[b],
+                        "conflicting systems share a stage"
+                    );
+                }
+                if accesses[a].produces.intersects(&accesses[b].consumes) {
+                    assert!(
+                        stage_of[a] < stage_of[b] && boundary_between(stage_of[a], stage_of[b])
+                    );
+                }
+            }
+            for &(dep, dependent) in &explicit {
+                assert!(boundary_between(stage_of[dep], stage_of[dependent]));
+            }
+        }
+        for ch in 0..3u32 {
+            let producers: Vec<usize> = (0..n)
+                .filter(|&i| accesses[i].produces.contains(ch))
+                .collect();
+            let consumers: Vec<usize> = (0..n)
+                .filter(|&i| accesses[i].consumes.contains(ch))
+                .collect();
+            let finalised: Vec<usize> = (0..plan.len())
+                .filter(|&i| plan[i].finalised_channels().contains(&ch))
+                .collect();
+            if producers.is_empty() {
+                assert!(finalised.is_empty());
+                continue;
+            }
+            assert_eq!(finalised.len(), 1, "channel finalised once");
+            let last_producer = producers.iter().map(|&p| stage_of[p]).max().unwrap();
+            assert!(finalised[0] > last_producer);
+            if let Some(first_consumer) = consumers.iter().map(|&c| stage_of[c]).min() {
+                assert!(finalised[0] < first_consumer);
+            }
+        }
+    }
+    assert!(accepted > 100);
+}

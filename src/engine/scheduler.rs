@@ -1,10 +1,20 @@
 //! ECS system scheduling and execution.
 //!
 //! The scheduler compiles declared system access into an execution plan. The
-//! plan is built from a dependency graph so producer/consumer channels and
-//! explicit ordering constraints determine execution order, while component
-//! conflicts are serialized deterministically without forcing a command
-//! boundary.
+//! plan is built from a dependency graph:
+//!
+//! - a producer of a channel runs before its consumers, with a command
+//!   boundary in between (the channel is finalised there);
+//! - an explicit [`Scheduler::add_ordering`] edge runs the dependency first,
+//!   also with a boundary in between;
+//! - two systems whose component access conflicts run in system-id order, in
+//!   different stages but without a forced boundary, unless an explicit
+//!   ordering already orders them the other way.
+//!
+//! Stages are packed greedily; among the systems that are ready, those on
+//! the longest remaining dependency chain are considered first (ties by
+//! system id). Plans are a pure function of the registered systems and
+//! orderings.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
@@ -163,6 +173,9 @@ struct DependencyGraph {
     edges: Vec<Vec<DependencyEdge>>,
     in_degree: Vec<usize>,
     boundary_predecessors: Vec<Vec<usize>>,
+    /// Number of systems on the longest dependency chain starting at each
+    /// position (the system itself included).
+    critical_path: Vec<usize>,
 }
 
 /// Stores systems, compiles them into conflict-free execution stages, and
@@ -453,12 +466,77 @@ impl Scheduler {
             );
         }
 
+        // Conflicting systems run in system-id order, without a boundary,
+        // unless an explicit path already orders them the other way.
+        for a in 0..n {
+            for b in (a + 1)..n {
+                if !access[a].component_conflict(access[b])
+                    || edges[a].iter().any(|e| e.to == b)
+                    || Self::reaches(&edges, b, a)
+                {
+                    continue;
+                }
+                edges[a].push(DependencyEdge { to: b });
+                in_degree[b] += 1;
+            }
+        }
+
+        let critical_path = Self::critical_paths(&edges)?;
         Ok(DependencyGraph {
             sorted_indices,
             edges,
             in_degree,
             boundary_predecessors,
+            critical_path,
         })
+    }
+
+    /// Returns `true` if `to` is reachable from `from`.
+    fn reaches(edges: &[Vec<DependencyEdge>], from: usize, to: usize) -> bool {
+        let mut stack = vec![from];
+        let mut seen = vec![false; edges.len()];
+        while let Some(node) = stack.pop() {
+            if node == to {
+                return true;
+            }
+            if std::mem::replace(&mut seen[node], true) {
+                continue;
+            }
+            stack.extend(edges[node].iter().map(|e| e.to));
+        }
+        false
+    }
+
+    /// Longest chain length from every node, or `SchedulerCycle`.
+    fn critical_paths(edges: &[Vec<DependencyEdge>]) -> ECSResult<Vec<usize>> {
+        let n = edges.len();
+        let mut in_degree = vec![0usize; n];
+        for list in edges {
+            for e in list {
+                in_degree[e.to] += 1;
+            }
+        }
+        let mut order = Vec::with_capacity(n);
+        let mut ready: Vec<usize> = (0..n).filter(|&i| in_degree[i] == 0).collect();
+        while let Some(node) = ready.pop() {
+            order.push(node);
+            for e in &edges[node] {
+                in_degree[e.to] -= 1;
+                if in_degree[e.to] == 0 {
+                    ready.push(e.to);
+                }
+            }
+        }
+        if order.len() != n {
+            return Err(ECSError::from(ExecutionError::SchedulerCycle));
+        }
+        let mut path = vec![1usize; n];
+        for &node in order.iter().rev() {
+            for e in &edges[node] {
+                path[node] = path[node].max(path[e.to] + 1);
+            }
+        }
+        Ok(path)
     }
 
     fn add_edge(
@@ -490,9 +568,11 @@ impl Scheduler {
         let mut last_boundary: Option<usize> = None;
 
         while scheduled_count < n {
-            let ready: Vec<usize> = (0..n)
+            let mut ready: Vec<usize> = (0..n)
                 .filter(|&pos| !scheduled[pos] && in_degree[pos] == 0)
                 .collect();
+            // Longest remaining chain first; positions are in system-id order.
+            ready.sort_by_key(|&pos| (std::cmp::Reverse(graph.critical_path[pos]), pos));
 
             if ready.is_empty() {
                 return Err(ECSError::from(ExecutionError::SchedulerCycle));
@@ -578,8 +658,7 @@ impl Scheduler {
             self.plan.push(Stage::boundary());
         }
 
-        self.compute_finalised_channels();
-        Ok(())
+        self.compute_finalised_channels()
     }
 
     fn boundary_predecessors_satisfied(
@@ -650,7 +729,13 @@ impl Scheduler {
         }
     }
 
-    fn compute_finalised_channels(&mut self) {
+    /// Assigns every produced channel to the boundary after its last producer.
+    ///
+    /// # Errors
+    /// [`ExecutionError::SchedulerInvariantViolation`] if a consumer would run
+    /// before that boundary; the packer never produces such a plan, so this
+    /// guards the invariant rather than any user input.
+    fn compute_finalised_channels(&mut self) -> ECSResult<()> {
         for stage in &mut self.plan {
             stage.finalised_channels.clear();
             stage.finalised_channel_profiles.clear();
@@ -682,22 +767,18 @@ impl Scheduler {
             let Some(producer_stage) = last_producer_stage else {
                 continue;
             };
+            let violation = || ECSError::from(ExecutionError::SchedulerInvariantViolation);
             let boundary_idx = match first_consumer_stage {
                 Some(consumer_stage) => {
-                    let Some(boundary_idx) = self.next_boundary_after(producer_stage) else {
-                        continue;
-                    };
+                    let boundary_idx = self
+                        .next_boundary_after(producer_stage)
+                        .ok_or_else(violation)?;
                     if boundary_idx >= consumer_stage {
-                        continue;
+                        return Err(violation());
                     }
                     boundary_idx
                 }
-                None => {
-                    let Some(boundary_idx) = self.trailing_boundary() else {
-                        continue;
-                    };
-                    boundary_idx
-                }
+                None => self.trailing_boundary().ok_or_else(violation)?,
             };
 
             let channels = &mut self.plan[boundary_idx].finalised_channels;
@@ -718,6 +799,22 @@ impl Scheduler {
                 .collect();
             self.plan[stage_idx].finalised_channel_profiles = profiles;
         }
+        Ok(())
+    }
+
+    /// Channels that some system consumes but no system produces.
+    ///
+    /// Their consumers always read an empty channel from the scheduler's
+    /// point of view; this is expected for values written outside systems
+    /// (for example environment keys set during setup) and a declaration
+    /// mistake otherwise.
+    pub fn unproduced_consumed_channels(&self) -> Vec<ChannelID> {
+        let produced = self.aggregate_produces();
+        let consumed: BTreeSet<ChannelID> = self.aggregate_consumes().iter().collect();
+        consumed
+            .into_iter()
+            .filter(|&c| !produced.contains(c))
+            .collect()
     }
 
     fn channel_backend_profile(&self, channel_id: ChannelID) -> BoundaryChannelProfile {

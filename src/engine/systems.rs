@@ -252,7 +252,7 @@ impl AccessSets {
     /// Extracted so `conflicts_with` can chain channel checks without
     /// duplicating the bitset loop.
     #[inline]
-    pub(crate) fn component_conflict(&self, other: &AccessSets) -> bool {
+    pub fn component_conflict(&self, other: &AccessSets) -> bool {
         for ((a_w, a_r), (b_w, b_r)) in self
             .write
             .components
