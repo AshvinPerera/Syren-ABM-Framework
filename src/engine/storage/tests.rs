@@ -490,14 +490,21 @@ mod tests {
     #[test]
     fn extend_permuted_from_vec_applies_the_order() {
         let mut attr: Attribute<u32> = Attribute::default();
-        attr.extend_permuted_from_vec(vec![10, 11, 12, 13], &[3, 1, 2, 0])
+        attr.extend_permuted_from_vec(&mut vec![10, 11, 12, 13], 4, &[3, 1, 2, 0])
             .unwrap();
         let observed: Vec<u32> = attr.iter().copied().collect();
         assert_eq!(observed, vec![13, 11, 12, 10]);
 
         // Length mismatch and out-of-range indices are rejected untouched.
-        assert!(attr.extend_permuted_from_vec(vec![1, 2], &[0]).is_err());
-        assert!(attr.extend_permuted_from_vec(vec![1, 2], &[0, 5]).is_err());
+        assert!(attr
+            .extend_permuted_from_vec(&mut vec![1, 2], 1, &[0])
+            .is_err());
+        assert!(attr
+            .extend_permuted_from_vec(&mut vec![1, 2], 2, &[0, 5])
+            .is_err());
+        assert!(attr
+            .extend_permuted_from_vec(&mut vec![1, 2], 2, &[1, 1])
+            .is_err());
         assert_eq!(attr.length, 4);
     }
 

@@ -108,6 +108,21 @@ pub trait TypeErasedAttribute: sealed::Sealed + Any + Send + Sync {
         row: RowID,
     ) -> Result<Option<(ChunkID, RowID)>, AttributeError>;
 
+    /// Swap-removes a row and keeps its value until
+    /// [`drop_held_dyn`](Self::drop_held_dyn).
+    ///
+    /// # Errors
+    /// [`AttributeError::Position`] if `(chunk, row)` is not initialised.
+    fn swap_remove_held_dyn(
+        &mut self,
+        chunk: ChunkID,
+        row: RowID,
+    ) -> Result<Option<(ChunkID, RowID)>, AttributeError>;
+
+    /// Drops the values kept by
+    /// [`swap_remove_held_dyn`](Self::swap_remove_held_dyn).
+    fn drop_held_dyn(&mut self);
+
     /// Inserts a dynamically-typed value into the attribute.
     fn push_dyn(&mut self, value: Box<dyn Any>) -> Result<(ChunkID, RowID), AttributeError>;
 
@@ -158,14 +173,16 @@ pub trait TypeErasedAttribute: sealed::Sealed + Any + Send + Sync {
         rows: &[(ChunkID, RowID)],
     ) -> Result<(usize, usize), AttributeError>;
 
-    /// Appends `values[order[k]]` for each `k`, consuming a type-erased
-    /// `Vec<T>` (batched add-component's new-column path).
+    /// Moves `values[order[k]]` to the end of the column for each `k`, out of
+    /// a type-erased `Vec<T>` of `supplied` elements (batched add-component's
+    /// new-column path).
     ///
-    /// `order` must be a permutation of `0..len`; see
-    /// `Attribute::extend_permuted_from_vec`.
+    /// `order` must hold distinct indices; elements it does not name stay in
+    /// `values` for the caller to drop.
     fn extend_permuted_from_vec_any(
         &mut self,
-        values: Box<dyn Any + Send>,
+        values: &mut (dyn Any + Send),
+        supplied: usize,
         order: &[usize],
     ) -> Result<(usize, usize), AttributeError>;
 
@@ -397,6 +414,18 @@ impl<T: 'static + Send + Sync> TypeErasedAttribute for Attribute<T> {
         self.swap_remove(chunk, row)
     }
 
+    fn swap_remove_held_dyn(
+        &mut self,
+        chunk: ChunkID,
+        row: RowID,
+    ) -> Result<Option<(ChunkID, RowID)>, AttributeError> {
+        self.swap_remove_held(chunk, row)
+    }
+
+    fn drop_held_dyn(&mut self) {
+        self.drop_held();
+    }
+
     /// Attempts to push a dynamically-typed value into the attribute.
     ///
     /// If the provided `Box<dyn Any>` contains a value of type `T`, it is extracted
@@ -463,13 +492,14 @@ impl<T: 'static + Send + Sync> TypeErasedAttribute for Attribute<T> {
 
     fn extend_permuted_from_vec_any(
         &mut self,
-        values: Box<dyn Any + Send>,
+        values: &mut (dyn Any + Send),
+        supplied: usize,
         order: &[usize],
     ) -> Result<(usize, usize), AttributeError> {
-        let actual = values.as_ref().type_id();
-        match values.downcast::<Vec<T>>() {
-            Ok(vec) => self.extend_permuted_from_vec(*vec, order),
-            Err(_) => Err(AttributeError::from(TypeMismatchError {
+        let actual = (*values).type_id();
+        match values.downcast_mut::<Vec<T>>() {
+            Some(vec) => self.extend_permuted_from_vec(vec, supplied, order),
+            None => Err(AttributeError::from(TypeMismatchError {
                 expected: TypeId::of::<Vec<T>>(),
                 actual,
                 expected_name: type_name::<Vec<T>>(),

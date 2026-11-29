@@ -106,14 +106,17 @@ calibrated numbers after upgrading.
 
 - **Commands on dead entities are counted no-ops.** `Despawn`,
   `DespawnTagged`, `Add`, `Remove` and `Set` on an entity that is already
-  dead, and dead entities in `DespawnBatchTagged`, no longer abort the drain;
-  they are counted in `CommandEvents::stale`.
+  dead, and dead entities in `DespawnBatchTagged`, `AddComponentBatch` (with
+  their values) and `RemoveComponentBatch`, no longer abort the drain; they are
+  counted in `CommandEvents::stale`.
 - **Removing an entity's last component** despawns it and reports a
   `DespawnEvent`, per entity and in `RemoveComponentBatch` (an error in 0.6.0).
-- **`RemoveComponentBatch` is atomic:** a dead or duplicate entity in any
-  archetype group fails the command before anything changes.
+- **`RemoveComponentBatch` is atomic:** a duplicate entity in any archetype
+  group fails the command before anything changes.
 - **A failing stage** reports the error of the lowest system id and discards
-  the commands its systems deferred; commands deferred earlier stay queued.
+  the commands its systems deferred; commands deferred earlier stay queued. A
+  stage in which a system panics discards its commands too, and the panic
+  propagates.
 - Fallible queries report the error of the lowest failing data block, the
   same at any thread count.
 - Queries issued from threads a system spawns use the system's activation

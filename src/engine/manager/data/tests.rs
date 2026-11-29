@@ -810,3 +810,150 @@ mod archetype_capacity {
         assert_eq!(data.get_or_create_archetype(&first).unwrap(), 0);
     }
 }
+
+/// Component values whose `Drop` panics while their entity is despawned.
+mod panicking_drops {
+    use super::super::*;
+    use crate::engine::component::Bundle;
+    use crate::engine::entity::EntityShards;
+    use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, RwLock};
+
+    struct Tracked {
+        row: usize,
+        drops: Arc<Vec<AtomicU32>>,
+        panics: bool,
+    }
+
+    impl Drop for Tracked {
+        fn drop(&mut self) {
+            self.drops[self.row].fetch_add(1, Ordering::SeqCst);
+            if self.panics && !std::thread::panicking() {
+                resume_unwind(Box::new("drop"));
+            }
+        }
+    }
+
+    struct First(#[allow(dead_code)] Tracked);
+    struct Second(#[allow(dead_code)] Tracked);
+
+    struct World {
+        data: ECSData,
+        ids: [ComponentID; 3],
+        entities: Vec<Entity>,
+        first_drops: Arc<Vec<AtomicU32>>,
+        second_drops: Arc<Vec<AtomicU32>>,
+    }
+
+    /// `n` entities with two droppable components and their row number. The
+    /// first component of the rows in `panicking` panics when dropped.
+    fn world(n: usize, panicking: &[usize]) -> World {
+        let registry = Arc::new(RwLock::new(ComponentRegistry::new()));
+        let ids = {
+            let mut r = registry.write().unwrap();
+            let ids = [
+                r.register::<First>().unwrap(),
+                r.register::<u32>().unwrap(),
+                r.register::<Second>().unwrap(),
+            ];
+            r.freeze();
+            ids
+        };
+        let counters = || Arc::new((0..n).map(|_| AtomicU32::new(0)).collect::<Vec<_>>());
+        let (first_drops, second_drops) = (counters(), counters());
+        let spawns = (0..n).map(|row| {
+            let value = |drops: &Arc<Vec<AtomicU32>>, panics| Tracked {
+                row,
+                drops: drops.clone(),
+                panics,
+            };
+            let mut bundle = Bundle::new();
+            bundle.insert(ids[0], First(value(&first_drops, panicking.contains(&row))));
+            bundle.insert(ids[1], row as u32);
+            bundle.insert(ids[2], Second(value(&second_drops, false)));
+            Command::Spawn { bundle }
+        });
+        let mut data = ECSData::new(EntityShards::new(2).unwrap(), registry);
+        let events = data.apply_deferred_commands(spawns.collect()).unwrap();
+        World {
+            entities: events.spawned.iter().map(|e| e.entity).collect(),
+            data,
+            ids,
+            first_drops,
+            second_drops,
+        }
+    }
+
+    fn counts(drops: &[AtomicU32]) -> Vec<u32> {
+        drops.iter().map(|d| d.load(Ordering::SeqCst)).collect()
+    }
+
+    /// Applies `command`, whose despawned rows are `dead`, and checks that the
+    /// world is consistent afterwards and every value is dropped once.
+    fn check(mut w: World, command: Command, dead: &[usize]) {
+        let applied = catch_unwind(AssertUnwindSafe(|| {
+            w.data.apply_deferred_commands(vec![command])
+        }));
+        assert!(applied.is_err(), "the drop panic propagates");
+
+        let n = w.entities.len();
+        for archetype in &w.data.archetypes {
+            let length = archetype.length().unwrap();
+            for (component_id, column) in archetype.component_lengths_for_test() {
+                assert_eq!(column, length, "column {component_id}");
+            }
+        }
+        for (row, &entity) in w.entities.iter().enumerate() {
+            let value = w.data.read_component::<u32>(entity, w.ids[1]);
+            if dead.contains(&row) {
+                assert!(value.is_err(), "row {row} is despawned");
+            } else {
+                assert_eq!(value.unwrap(), row as u32);
+            }
+        }
+
+        // The world keeps working: despawn one more, spawn one more.
+        let next = (0..n).find(|row| !dead.contains(row)).unwrap();
+        let mut bundle = Bundle::new();
+        bundle.insert(w.ids[1], 77u32);
+        let events = w
+            .data
+            .apply_deferred_commands(vec![
+                Command::Despawn {
+                    entity: w.entities[next],
+                },
+                Command::Spawn { bundle },
+            ])
+            .unwrap();
+        let spawned = events.spawned[0].entity;
+        let value = w.data.read_component::<u32>(spawned, w.ids[1]).unwrap();
+        assert_eq!(value, 77);
+
+        drop(w.data);
+        assert_eq!(counts(&w.first_drops), vec![1; n]);
+        assert_eq!(counts(&w.second_drops), vec![1; n]);
+    }
+
+    #[test]
+    fn single_despawn_leaves_the_world_consistent() {
+        for n in [2, 5] {
+            for row in 0..n {
+                let w = world(n, &[row]);
+                let entity = w.entities[row];
+                check(w, Command::Despawn { entity }, &[row]);
+            }
+        }
+    }
+
+    #[test]
+    fn batch_despawn_leaves_the_world_consistent() {
+        let w = world(6, &[4]);
+        let entities = [1, 4, 5].map(|row| w.entities[row]).to_vec();
+        let command = Command::DespawnBatchTagged {
+            entities,
+            template_id: AgentTemplateId(0),
+        };
+        check(w, command, &[1, 4, 5]);
+    }
+}

@@ -20,11 +20,11 @@
 //!
 //! To prevent deadlocks, a strict acquisition order is observed throughout:
 //!
-//! 1. **Column locks** - acquired and released one at a time during the component
-//!    read/write loop.
-//! 2. **Metadata lock** (`self.meta`) - acquired only *after* all column locks
-//!    have been released and, in the case of despawn, after the entity handle
-//!    has been returned to [`EntityShards`].
+//! 1. **Column locks** - in ascending component order; spawn releases each one
+//!    before taking the next, despawn holds them all until it has committed.
+//! 2. **Metadata lock** (`self.meta`) - acquired only *after* the column locks
+//!    and, in the case of despawn, after the entity handle has been returned
+//!    to [`EntityShards`].
 //!
 //! # Error recovery
 //!
@@ -32,10 +32,18 @@
 //! column written so far before the error is propagated. Partial removals during
 //! `despawn_on` leave the entity handle intact so that the archetype state
 //! remains recoverable.
+//!
+//! # Dropping removed values
+//!
+//! A despawn moves the removed values aside in every column, updates metadata
+//! and entity locations, and only then drops them. A component whose `Drop`
+//! panics therefore finds the world consistent, and no value is dropped twice.
 
 use crate::engine::types::{ChunkID, ComponentID, RowID, ShardID, CHUNK_CAP};
 
 use std::any::Any;
+
+use smallvec::SmallVec;
 
 use crate::engine::commands::BatchColumn;
 use crate::engine::component::DynamicBundle;
@@ -199,11 +207,12 @@ impl Archetype {
     ///
     /// ## Behaviour
     /// 1. Validates the entity is alive and belongs to this archetype.
-    /// 2. Removes component data from all columns via `swap_remove_dyn`.
+    /// 2. Takes the row out of every column, keeping the values.
     ///    All columns must agree on which row (if any) was swapped in.
     /// 3. Despawns the entity handle from `EntityShards`.
     /// 4. Updates `entity_positions` metadata for the despawned entity
     ///    and for any entity relocated via swap.
+    /// 5. Drops the removed values.
     ///
     /// Component data is removed *before* the entity handle is despawned
     /// to ensure that a failure during column removal does not leave a
@@ -216,9 +225,9 @@ impl Archetype {
     /// Component storage and entity metadata must remain synchronized.
     ///
     /// ## Lock ordering
-    /// Column locks are acquired and released per-component during the
-    /// removal loop. The metadata lock is acquired only *after* all column
-    /// removals and the entity despawn have completed.
+    /// Column locks are acquired in ascending component order. The metadata
+    /// lock is acquired only *after* all column removals and the entity
+    /// despawn have completed, and released before the values are dropped.
     pub fn despawn_on(&mut self, shards: &EntityShards, entity: Entity) -> ECSResult<()> {
         let Some(location) = shards.get_location(entity)? else {
             return Err(SpawnError::StaleEntity(StaleEntityError).into());
@@ -235,13 +244,15 @@ impl Archetype {
         // This ensures that if any column removal fails, the entity handle
         // is still alive and the archetype state is recoverable.
         let mut moved_from: Option<(ChunkID, RowID)> = None;
+        let mut guards = SmallVec::<[_; 8]>::new();
 
         for (_, attr) in self.components.iter() {
             let mut guard = Self::lock_write_spawn(attr)?;
             let pos = guard
                 .as_mut()
-                .swap_remove_dyn(entity_chunk, entity_row)
+                .swap_remove_held_dyn(entity_chunk, entity_row)
                 .map_err(|e| SpawnError::StorageSwapRemoveFailed(Box::new(e)))?;
+            guards.push(guard);
 
             if let Some(expected) = moved_from {
                 if pos != Some(expected) {
@@ -301,6 +312,9 @@ impl Archetype {
             }
         }
 
+        for guard in guards.iter_mut() {
+            guard.drop_held_dyn();
+        }
         Ok(())
     }
 
@@ -552,6 +566,8 @@ impl Archetype {
     /// Column locks are acquired once for the whole batch (ascending
     /// [`ComponentID`] order, before the metadata lock), which is the point
     /// of batching: per-entity despawn pays those acquisitions per entity.
+    /// Removed values are dropped once metadata and entity locations are
+    /// up to date.
     pub(crate) fn despawn_rows_batch(
         &mut self,
         shards: &EntityShards,
@@ -583,9 +599,12 @@ impl Archetype {
             let mut moved_from: Option<(ChunkID, RowID)> = None;
             let mut first = true;
             for (_, guard) in guards.iter_mut() {
-                let pos = guard.as_mut().swap_remove_dyn(chunk, row).map_err(|e| {
-                    ECSError::from(SpawnError::StorageSwapRemoveFailed(Box::new(e)))
-                })?;
+                let pos = guard
+                    .as_mut()
+                    .swap_remove_held_dyn(chunk, row)
+                    .map_err(|e| {
+                        ECSError::from(SpawnError::StorageSwapRemoveFailed(Box::new(e)))
+                    })?;
                 if first {
                     moved_from = pos;
                     first = false;
@@ -621,6 +640,7 @@ impl Archetype {
         if meta.length == 0 {
             meta.entity_positions.clear();
         }
+        drop(meta);
 
         shards
             .set_locations_grouped(&pending_moves)
@@ -630,6 +650,9 @@ impl Archetype {
             .despawn_grouped(&despawn_targets)
             .map_err(ECSError::from)?;
 
+        for (_, guard) in guards.iter_mut() {
+            guard.drop_held_dyn();
+        }
         Ok(())
     }
 }

@@ -200,7 +200,13 @@ impl ECSData {
                     component_id,
                     values,
                     len,
-                } => match self.apply_add_component_batch(entities, component_id, values, len) {
+                } => match self.apply_add_component_batch(
+                    entities,
+                    component_id,
+                    values,
+                    len,
+                    &mut events,
+                ) {
                     Ok(_touched) => {
                         #[cfg(feature = "gpu")]
                         touched.extend(_touched);
@@ -681,16 +687,18 @@ impl ECSData {
     /// archetypes (source, destination) for GPU dirty tracking.
     ///
     /// ## Failure semantics
-    /// Fully atomic: stale/duplicate handles, archetype mismatches,
-    /// already-present components, and length mismatches are all rejected in
-    /// preflight; storage failures roll back via the copy-then-commit
-    /// transaction in [`Archetype::migrate_rows_batch`].
+    /// Dead entities, and their values, are skipped and counted (an error in
+    /// strict mode). The rest is atomic: duplicate handles, archetype
+    /// mismatches, already-present components, and length mismatches are all
+    /// rejected in preflight; storage failures roll back via the
+    /// copy-then-commit transaction in [`Archetype::migrate_rows_batch`].
     fn apply_add_component_batch(
         &mut self,
         entities: Vec<Entity>,
         component_id: ComponentID,
         values: Box<dyn std::any::Any + Send>,
         len: usize,
+        events: &mut CommandEvents,
     ) -> ECSResult<Vec<ArchetypeID>> {
         {
             let registry = self
@@ -707,17 +715,16 @@ impl ECSData {
             }
             .into());
         }
-        if entities.is_empty() {
-            return Ok(Vec::new());
-        }
 
-        // Preflight: one shared source archetype, all live, none already
-        // carrying the component.
+        // Preflight: the live entities share one source archetype and none
+        // already carries the component.
         let mut resolved: Vec<(usize, Entity, EntityLocation)> = Vec::with_capacity(entities.len());
         let mut source_id: Option<ArchetypeID> = None;
+        let mut stale = 0usize;
         for (input_index, &entity) in entities.iter().enumerate() {
             let Some(location) = self.shards.get_location(entity)? else {
-                return Err(SpawnError::StaleEntity(StaleEntityError).into());
+                self.stale_command(&mut stale)?;
+                continue;
             };
             match source_id {
                 None => source_id = Some(location.archetype),
@@ -732,7 +739,10 @@ impl ECSData {
             }
             resolved.push((input_index, entity, location));
         }
-        let source_id = source_id.expect("non-empty batch has a source archetype");
+        let Some(source_id) = source_id else {
+            events.stale.adds += stale;
+            return Ok(Vec::new());
+        };
 
         if self.archetypes[source_id as usize]
             .signature()
@@ -771,9 +781,11 @@ impl ECSData {
             vec![crate::engine::archetype::AddedValues::Column {
                 component_id,
                 values,
+                supplied: len,
                 order,
             }],
         )?;
+        events.stale.adds += stale;
 
         Ok(vec![source_id, destination_id])
     }
@@ -783,7 +795,8 @@ impl ECSData {
     ///
     /// Entities may span archetypes; those without the component are
     /// skipped, and those left with no component are despawned with a
-    /// [`DespawnEvent`]. Every group is validated, and every destination
+    /// [`DespawnEvent`]. Dead entities are skipped and counted (an error in
+    /// strict mode). Every group is validated, and every destination
     /// archetype created, before any entity moves, so a failure leaves the
     /// world unchanged.
     fn apply_remove_component_batch(
@@ -802,9 +815,11 @@ impl ECSData {
             ArchetypeID,
             Vec<(Entity, ChunkID, RowID)>,
         > = std::collections::BTreeMap::new();
+        let mut stale = 0usize;
         for &entity in &entities {
             let Some(location) = self.shards.get_location(entity)? else {
-                return Err(SpawnError::StaleEntity(StaleEntityError).into());
+                self.stale_command(&mut stale)?;
+                continue;
             };
             if !self.archetypes[location.archetype as usize]
                 .signature()
@@ -865,6 +880,7 @@ impl ECSData {
                 }
             }
         }
+        events.stale.removes += stale;
         Ok(touched)
     }
 

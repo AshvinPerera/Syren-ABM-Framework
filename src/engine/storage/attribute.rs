@@ -60,6 +60,9 @@ pub struct Attribute<T> {
     /// chunk boundary does not free and reallocate a chunk per oscillation.
     /// When the column empties, its first chunk takes this slot instead.
     pub(crate) spare_chunk: Option<Chunk<T>>,
+    /// Values taken out by [`swap_remove_held`](Self::swap_remove_held) and
+    /// not dropped yet.
+    held: Vec<T>,
 }
 
 impl<T: 'static + Send + Sync> fmt::Debug for Attribute<T> {
@@ -418,6 +421,42 @@ impl<T> Attribute<T> {
         Ok(moved_from)
     }
 
+    /// Removes the element at `(chunk, row)` by swap-remove and keeps it until
+    /// [`drop_held`](Self::drop_held), so a caller can make several columns
+    /// and the metadata consistent before any drop glue runs.
+    ///
+    /// Returns the position of the element moved into the hole, if any.
+    ///
+    /// # Errors
+    /// [`AttributeError::Position`] if `(chunk, row)` is not initialised.
+    pub(crate) fn swap_remove_held(
+        &mut self,
+        chunk: ChunkID,
+        row: RowID,
+    ) -> Result<Option<(ChunkID, RowID)>, AttributeError> {
+        let (removed, moved_from) = self.swap_remove_raw(chunk, row)?;
+        if std::mem::needs_drop::<T>() {
+            // SAFETY: as in `swap_remove`.
+            self.held.push(unsafe { removed.assume_init() });
+        }
+        Ok(moved_from)
+    }
+
+    /// Drops the values kept by [`swap_remove_held`](Self::swap_remove_held).
+    ///
+    /// A small buffer is kept for reuse, so removing rows one at a time does
+    /// not allocate per row.
+    pub(crate) fn drop_held(&mut self) {
+        if self.held.is_empty() {
+            return;
+        }
+        let mut held = std::mem::take(&mut self.held);
+        held.clear();
+        if held.capacity() <= FIRST_CHUNK_ROWS {
+            self.held = held;
+        }
+    }
+
     /// Removes a value with swap-remove and returns ownership of it.
     pub(crate) fn take_swap_remove(
         &mut self,
@@ -636,26 +675,28 @@ impl<T> Attribute<T> {
         Ok((start, count))
     }
 
-    /// Appends `values[order[k]]` for each `k`, consuming the vector.
+    /// Moves `values[order[k]]` to the end of the column for each `k`; the
+    /// elements `order` does not name stay in `values`.
     ///
-    /// `order` must be a permutation of `0..values.len()`; this is validated
-    /// (index bounds, length, and no repeats) before any element moves.
+    /// `values` must hold exactly `supplied` elements and `order` distinct
+    /// indices into it; both are validated before any element moves.
     pub(crate) fn extend_permuted_from_vec(
         &mut self,
-        mut values: Vec<T>,
+        values: &mut Vec<T>,
+        supplied: usize,
         order: &[usize],
     ) -> Result<(usize, usize), AttributeError> {
         let count = order.len();
         let start = self.length;
-        if count != values.len() {
+        if values.len() != supplied {
             return Err(AttributeError::InternalInvariant(
                 AttributeInvariantViolation::LengthMismatch,
             ));
         }
         self.check_addressable(count)?;
-        let mut seen = vec![false; count];
+        let mut moved = vec![false; supplied];
         for &index in order {
-            if index >= count || std::mem::replace(&mut seen[index], true) {
+            if index >= supplied || std::mem::replace(&mut moved[index], true) {
                 return Err(AttributeError::InternalInvariant(
                     AttributeInvariantViolation::LengthMismatch,
                 ));
@@ -667,10 +708,10 @@ impl<T> Attribute<T> {
                 .saturating_sub(self.chunks.len()),
         );
 
-        // SAFETY: as in `extend_from_vec`; `order` is a validated
-        // permutation, so every element moves exactly once.
+        // SAFETY: as in `extend_from_vec`; the indices in `order` are in
+        // bounds and distinct, so every named element moves exactly once.
         unsafe { values.set_len(0) };
-        let base = values.as_ptr();
+        let base = values.as_mut_ptr();
         let mut done = 0usize;
         while done < count {
             self.ensure_writable(count - done);
@@ -687,6 +728,17 @@ impl<T> Attribute<T> {
             self.length += run;
             done += run;
         }
+
+        // Close the gaps between the elements that did not move.
+        let mut kept = 0usize;
+        for index in (0..supplied).filter(|&index| !moved[index]) {
+            // SAFETY: `index` was initialised and did not move out; `kept` is
+            // at most `index`, so it is in bounds and already vacated.
+            unsafe { ptr::copy(base.add(index), base.add(kept), 1) };
+            kept += 1;
+        }
+        // SAFETY: exactly the first `kept` elements are initialised.
+        unsafe { values.set_len(kept) };
         Ok((start, count))
     }
 
@@ -753,6 +805,7 @@ impl<T> Default for Attribute<T> {
             last_chunk_length: 0,
             length: 0,
             spare_chunk: None,
+            held: Vec::new(),
         }
     }
 }

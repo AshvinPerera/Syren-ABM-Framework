@@ -168,6 +168,42 @@ fn batch_component_removal_with_a_panicking_drop_never_double_drops() {
 }
 
 #[test]
+fn values_of_dead_entities_in_an_add_batch_are_dropped_exactly_once() {
+    let counts = counters(5);
+    let w = tracked_world();
+    let mut entities = Vec::new();
+    for i in 0..5 {
+        let mut bundle = Bundle::new();
+        bundle.insert(w.marker_id, Marker(i));
+        w.ecs.world_ref().defer(Command::Spawn { bundle }).unwrap();
+    }
+    for event in w.ecs.apply_deferred_commands().unwrap().spawned {
+        entities.push(event.entity);
+    }
+    for dead in [0, 2, 4] {
+        let entity = entities[dead];
+        w.ecs
+            .world_ref()
+            .defer(Command::Despawn { entity })
+            .unwrap();
+    }
+    let values: Vec<Tracked> = (0..5).map(|i| tracked(i, &counts, false)).collect();
+    w.ecs
+        .world_ref()
+        .defer(Command::AddComponentBatch {
+            entities,
+            component_id: w.tracked_id,
+            values: Box::new(values),
+            len: 5,
+        })
+        .unwrap();
+    assert_eq!(w.ecs.apply_deferred_commands().unwrap().stale.adds, 3);
+    assert_eq!(drop_counts(&counts), [1, 0, 1, 0, 1]);
+    drop(w);
+    assert_eq!(drop_counts(&counts), [1; 5]);
+}
+
+#[test]
 fn empty_archetype_chunk_has_no_valid_rows() {
     let mut registry = ComponentRegistry::new();
     let marker_id = registry.register::<Marker>().unwrap();

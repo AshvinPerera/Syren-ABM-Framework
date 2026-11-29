@@ -16,8 +16,9 @@
 //!    resulting layout is exactly that of moving the targets one at a time.
 //!    Values of source-only components move into scratch columns.
 //! 4. **Metadata.** Source and destination metadata and entity locations are
-//!    published; only then are the scratch columns dropped, so a panicking
-//!    `Drop` cannot leave any value owned twice.
+//!    published; only then are the scratch columns, and supplied values no
+//!    target uses, dropped, so a panicking `Drop` cannot leave any value owned
+//!    twice.
 //!
 //! No value is boxed except the destination-only values a caller supplies
 //! per entity.
@@ -31,7 +32,7 @@
 //!   failure during the commit phase (an internal invariant violation) may
 //!   leak values but never drops one twice.
 
-use std::any::Any;
+use std::any::{Any, TypeId};
 
 use smallvec::SmallVec;
 
@@ -46,13 +47,16 @@ type ColumnWriteGuard<'a> = parking_lot::RwLockWriteGuard<'a, Box<dyn TypeErased
 
 /// Values of one destination-only component of a migration.
 pub(crate) enum AddedValues {
-    /// A type-erased `Vec<T>` with one value per target, and `order[k]`, the
-    /// index in that vector of the value for target `k`.
+    /// A type-erased `Vec<T>` of `supplied` values, and `order[k]`, the index
+    /// in that vector of the value for target `k`. Values no target uses are
+    /// dropped.
     Column {
         /// Component the values belong to.
         component_id: ComponentID,
         /// The type-erased `Vec<T>`.
         values: Box<dyn Any + Send>,
+        /// Number of values in `values`.
+        supplied: usize,
         /// Target order into `values`.
         order: Vec<usize>,
     },
@@ -74,29 +78,35 @@ impl AddedValues {
         }
     }
 
-    /// Checks boxed values' types against `column` without consuming them.
-    fn matches(&self, column: &dyn TypeErasedAttribute) -> bool {
+    /// Type of the first boxed value that `column` cannot store, found
+    /// without consuming any value.
+    fn mismatching_type(&self, column: &dyn TypeErasedAttribute) -> Option<TypeId> {
         match self {
-            AddedValues::Column { .. } => true,
+            AddedValues::Column { .. } => None,
             AddedValues::Boxed { values, .. } => values
                 .iter()
-                .all(|value| value.as_ref().type_id() == column.element_type_id()),
+                .map(|value| value.as_ref().type_id())
+                .find(|&type_id| type_id != column.element_type_id()),
         }
     }
 
-    /// Appends the values to `column` and returns `(start, count)`.
+    /// Moves the targets' values to the end of `column` and returns `(start,
+    /// count)`. Values no target uses stay behind.
     fn append_to(
-        self,
+        &mut self,
         column: &mut dyn TypeErasedAttribute,
     ) -> Result<(usize, usize), AttributeError> {
         match self {
-            AddedValues::Column { values, order, .. } => {
-                column.extend_permuted_from_vec_any(values, &order)
-            }
+            AddedValues::Column {
+                values,
+                supplied,
+                order,
+                ..
+            } => column.extend_permuted_from_vec_any(values.as_mut(), *supplied, order),
             AddedValues::Boxed { values, .. } => {
                 let start = column.length();
                 let count = values.len();
-                for value in values {
+                for value in values.drain(..) {
                     column.push_dyn(value)?;
                 }
                 Ok((start, count))
@@ -162,7 +172,7 @@ impl Archetype {
         destination: &mut Archetype,
         shards: &EntityShards,
         targets: &[(Entity, ChunkID, RowID)],
-        added: Vec<AddedValues>,
+        mut added: Vec<AddedValues>,
     ) -> ECSResult<()> {
         let count = targets.len();
         if count == 0 {
@@ -207,13 +217,13 @@ impl Archetype {
             else {
                 return Err(MoveError::InconsistentStorage.into());
             };
-            if !a.matches(guard.as_ref()) {
+            if let Some(actual) = a.mismatching_type(guard.as_ref()) {
                 return Err(MoveError::PushFailed {
                     component_id: a.component_id(),
                     source_error: Box::new(AttributeError::from(
                         crate::engine::error::TypeMismatchError {
                             expected: guard.element_type_id(),
-                            actual: std::any::TypeId::of::<()>(),
+                            actual,
                             expected_name: guard.element_type_name(),
                             actual_name: "",
                         },
@@ -256,7 +266,7 @@ impl Archetype {
             }
         }
         if failure.is_none() {
-            for values in added {
+            for values in &mut added {
                 let component_id = values.component_id();
                 let Some(d) = destination_guards
                     .iter()
@@ -425,8 +435,10 @@ impl Archetype {
             .set_locations_grouped(&pending_moves)
             .map_err(ECSError::from)?;
 
-        // Removed values are dropped last, once the world is consistent.
+        // Removed and unused values are dropped last, once the world is
+        // consistent.
         drop(removed_values);
+        drop(added);
         Ok(())
     }
 }

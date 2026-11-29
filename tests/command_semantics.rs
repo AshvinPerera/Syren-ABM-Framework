@@ -1,10 +1,12 @@
 //! Semantics of deferred structural commands: lifecycle events, atomicity,
 //! commands on dead entities, and entity locations after swap-removes.
 
+use std::any::TypeId;
 use std::sync::{Arc, RwLock};
 
 use syren::{
-    advanced::EntityShards, Bundle, Command, ComponentID, ComponentRegistry, ECSManager, Entity,
+    advanced::EntityShards, AttributeError, Bundle, Command, ComponentID, ComponentRegistry,
+    ECSError, ECSManager, Entity, MoveError,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,6 +136,26 @@ fn failed_batch_removal_leaves_every_entity_unchanged() {
 }
 
 #[test]
+fn adding_a_value_of_the_wrong_type_reports_that_type() {
+    let w = world();
+    let e = w.spawn(Some(1), None);
+    let error = w
+        .ecs
+        .world_ref()
+        .with_exclusive(|data| data.add_component(e, w.velocity, Box::new(5u8)))
+        .unwrap_err();
+    let ECSError::Move(MoveError::PushFailed { source_error, .. }) = &error else {
+        panic!("unexpected error {error:?}");
+    };
+    let AttributeError::TypeMismatch(mismatch) = source_error.as_ref() else {
+        panic!("unexpected source {source_error:?}");
+    };
+    assert_eq!(mismatch.actual, TypeId::of::<u8>());
+    assert_eq!(mismatch.expected, TypeId::of::<Velocity>());
+    assert_eq!(w.velocity_of(e), None);
+}
+
+#[test]
 fn despawning_a_dead_entity_is_a_counted_no_op() {
     let w = world();
     let e1 = w.spawn(Some(1), None);
@@ -177,6 +199,140 @@ fn commands_on_entities_killed_earlier_in_the_drain_are_counted_no_ops() {
     assert_eq!(events.stale.removes, 1);
     assert_eq!(events.stale.sets, 1);
     assert_eq!(w.position_of(survivor), Some(6));
+}
+
+#[test]
+fn component_batches_skip_and_count_dead_entities() {
+    let w = world();
+    let entities: Vec<Entity> = (0..6).map(|i| w.spawn(Some(i), None)).collect();
+    w.defer(Command::Despawn {
+        entity: entities[0],
+    });
+    w.defer(Command::Despawn {
+        entity: entities[3],
+    });
+    // Entity 3 appears twice: each occurrence of a dead entity counts.
+    let targets = vec![
+        entities[0],
+        entities[5],
+        entities[3],
+        entities[1],
+        entities[3],
+    ];
+    w.defer(Command::AddComponentBatch {
+        entities: targets.clone(),
+        component_id: w.velocity,
+        values: Box::new((100..105).map(Velocity).collect::<Vec<_>>()),
+        len: 5,
+    });
+    let events = w.ecs.apply_deferred_commands().unwrap();
+    assert_eq!(events.stale.adds, 3);
+    assert_eq!(w.velocity_of(entities[5]), Some(101));
+    assert_eq!(w.velocity_of(entities[1]), Some(103));
+    assert_eq!(w.velocity_of(entities[2]), None);
+    for i in [1, 2, 4, 5] {
+        assert_eq!(w.position_of(entities[i]), Some(i as u32));
+    }
+
+    w.defer(Command::RemoveComponentBatch {
+        entities: targets,
+        component_id: w.velocity,
+    });
+    w.defer(Command::Set {
+        entity: entities[2],
+        component_id: w.position,
+        value: Box::new(Position(22)),
+    });
+    let events = w.ecs.apply_deferred_commands().unwrap();
+    assert_eq!(events.stale.removes, 3);
+    assert_eq!(w.velocity_of(entities[5]), None);
+    assert_eq!(w.position_of(entities[2]), Some(22));
+}
+
+#[test]
+fn component_batches_of_dead_entities_only_change_nothing() {
+    let w = world();
+    let dead = w.spawn(Some(1), None);
+    w.defer(Command::Despawn { entity: dead });
+    w.defer(Command::AddComponentBatch {
+        entities: vec![dead],
+        component_id: w.velocity,
+        values: Box::new(vec![Velocity(1)]),
+        len: 1,
+    });
+    w.defer(Command::RemoveComponentBatch {
+        entities: vec![dead],
+        component_id: w.position,
+    });
+    let events = w.ecs.apply_deferred_commands().unwrap();
+    assert_eq!((events.stale.adds, events.stale.removes), (1, 1));
+}
+
+/// Every error other than a dead entity fails the whole batch, also when the
+/// batch contains dead entities.
+#[test]
+fn component_batches_with_dead_entities_stay_atomic() {
+    let w = world();
+    let dead = w.spawn(Some(0), None);
+    let a = w.spawn(Some(1), None);
+    let b = w.spawn(Some(2), None);
+    let other_archetype = w.spawn(None, Some(3));
+    let carries_both = w.spawn(Some(4), Some(4));
+    w.defer(Command::Despawn { entity: dead });
+    w.ecs.apply_deferred_commands().unwrap();
+
+    let add = |entities: Vec<Entity>, len: usize| {
+        w.defer(Command::AddComponentBatch {
+            values: Box::new((0..len as u32).map(Velocity).collect::<Vec<_>>()),
+            len: entities.len(),
+            entities,
+            component_id: w.velocity,
+        });
+        w.ecs.apply_deferred_commands().unwrap_err();
+        assert_eq!((w.velocity_of(a), w.velocity_of(b)), (None, None));
+    };
+    add(vec![dead, a, a], 3);
+    add(vec![dead, a, other_archetype], 3);
+    add(vec![dead, carries_both], 2);
+    add(vec![dead, a, b], 2);
+    add(vec![dead, a, b], 4);
+
+    w.defer(Command::RemoveComponentBatch {
+        entities: vec![dead, a, b, a],
+        component_id: w.position,
+    });
+    w.ecs.apply_deferred_commands().unwrap_err();
+    assert_eq!((w.position_of(a), w.position_of(b)), (Some(1), Some(2)));
+}
+
+#[test]
+fn strict_mode_rejects_component_batches_with_a_dead_entity() {
+    let w = world();
+    let dead = w.spawn(Some(1), None);
+    let a = w.spawn(Some(2), None);
+    w.defer(Command::Despawn { entity: dead });
+    w.ecs.apply_deferred_commands().unwrap();
+    w.ecs
+        .world_ref()
+        .with_exclusive(|data| {
+            data.set_strict_commands(true);
+            Ok(())
+        })
+        .unwrap();
+    w.defer(Command::AddComponentBatch {
+        entities: vec![a, dead],
+        component_id: w.velocity,
+        values: Box::new(vec![Velocity(1), Velocity(2)]),
+        len: 2,
+    });
+    w.ecs.apply_deferred_commands().unwrap_err();
+    assert_eq!(w.velocity_of(a), None);
+    w.defer(Command::RemoveComponentBatch {
+        entities: vec![a, dead],
+        component_id: w.position,
+    });
+    w.ecs.apply_deferred_commands().unwrap_err();
+    assert_eq!(w.position_of(a), Some(2));
 }
 
 #[test]

@@ -25,10 +25,9 @@
 //! ## Dead entities
 //! A per-entity command (`Despawn`, `DespawnTagged`, `Add`, `Remove`, `Set`)
 //! whose entity is already dead is a no-op, counted in
-//! [`CommandEvents::stale`]; so are dead entities in `DespawnBatchTagged`.
-//! `AddComponentBatch` and `RemoveComponentBatch` reject a dead entity and
-//! leave the world unchanged. Component identifiers and values must be valid
-//! and registered.
+//! [`CommandEvents::stale`]; so are dead entities in `DespawnBatchTagged`,
+//! `AddComponentBatch` and `RemoveComponentBatch`. Component identifiers and
+//! values must be valid and registered.
 //!
 //! ## Safety
 //! Command execution may involve structural changes such as archetype moves
@@ -180,9 +179,9 @@ pub struct TemplateLifecycleBatch {
 pub struct StaleCommands {
     /// `Despawn`, `DespawnTagged`, and dead entities in `DespawnBatchTagged`.
     pub despawns: usize,
-    /// `Add` commands.
+    /// `Add` commands, and dead entities in `AddComponentBatch`.
     pub adds: usize,
-    /// `Remove` commands.
+    /// `Remove` commands, and dead entities in `RemoveComponentBatch`.
     pub removes: usize,
     /// `Set` commands.
     pub sets: usize,
@@ -323,13 +322,15 @@ pub enum Command {
     ///
     /// The values travel as **one** type-erased `Vec<T>` (no per-value
     /// boxing) and shared component data moves between archetypes in bitwise
-    /// row copies under one lock acquisition per column. All target entities
-    /// must currently share one archetype (issue one batch per agent
-    /// template); the batch is atomic - any failure leaves the world
-    /// unchanged.
+    /// row copies under one lock acquisition per column. All live target
+    /// entities must currently share one archetype (issue one batch per agent
+    /// template). Dead entities are skipped together with their values and
+    /// counted in [`CommandEvents::stale`]; in strict mode they fail the
+    /// command. For the live entities the batch is atomic - any failure,
+    /// including a repeated entity, leaves the world unchanged.
     AddComponentBatch {
-        /// Target entities, all in the same archetype, none already carrying
-        /// the component.
+        /// Target entities. The live ones are distinct, all in the same
+        /// archetype, and none already carries the component.
         entities: Vec<Entity>,
         /// Identifier of the component type to add.
         component_id: ComponentID,
@@ -345,8 +346,10 @@ pub enum Command {
     /// Entities may span archetypes. Entities that do not carry the component
     /// are skipped, and entities left with no component are despawned with a
     /// [`DespawnEvent`], both as for the per-entity [`Remove`](Command::Remove).
-    /// The batch is atomic: a dead or duplicate entity fails the whole
-    /// command before anything is changed.
+    /// Dead entities are skipped and counted in [`CommandEvents::stale`]; in
+    /// strict mode they fail the command. The batch is atomic: a dead entity
+    /// in strict mode, or a repeated live entity that carries the component,
+    /// fails the whole command before anything is changed.
     RemoveComponentBatch {
         /// Target entities.
         entities: Vec<Entity>,

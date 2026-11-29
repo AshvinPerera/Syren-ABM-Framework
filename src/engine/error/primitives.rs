@@ -165,7 +165,8 @@ impl std::error::Error for PositionOutOfBoundsError {}
 /// * `expected_name` - Human-readable name of the expected type, obtained via
 ///   [`std::any::type_name`].
 /// * `actual_name` - Human-readable name of the actual type, obtained via
-///   [`std::any::type_name`].
+///   [`std::any::type_name`]; empty for a type-erased value, whose name is not
+///   known.
 ///
 /// ### Example
 /// ```text
@@ -189,16 +190,20 @@ pub struct TypeMismatchError {
     /// Human-readable name of the expected type.
     pub expected_name: &'static str,
 
-    /// Human-readable name of the actual type.
+    /// Human-readable name of the actual type; empty if it is not known.
     pub actual_name: &'static str,
 }
 
 impl fmt::Display for TypeMismatchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let actual_name = match self.actual_name {
+            "" => "a type-erased value",
+            name => name,
+        };
         write!(
             f,
             "type mismatch: expected {} ({:?}), actual {} ({:?})",
-            self.expected_name, self.expected, self.actual_name, self.actual
+            self.expected_name, self.expected, actual_name, self.actual
         )
     }
 }
