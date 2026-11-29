@@ -23,6 +23,7 @@ include = [
     "tests/**/*.rs",
     "benches/**/*.rs",
     "docs/src/how-to/environment.md",
+    "docs/src/how-to/space.md",
     "CHANGELOG.md",
     "README.md",
     "LICENSE",

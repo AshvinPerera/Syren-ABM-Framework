@@ -154,6 +154,12 @@ impl<T: Send> WorkerStage<T> {
         }
     }
 
+    /// The staged items of every thread, in worker-id slot order.
+    #[cfg(feature = "environment")]
+    pub(crate) fn slots_mut(&mut self) -> impl Iterator<Item = &mut Vec<T>> {
+        self.slots.iter_mut()
+    }
+
     /// Discards every staged item without deallocating slot capacity.
     pub fn clear(&mut self) {
         for items in self.slots.iter_mut() {

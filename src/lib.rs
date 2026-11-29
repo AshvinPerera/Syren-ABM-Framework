@@ -133,7 +133,9 @@ pub use engine::types::{BoundaryID, ChannelID};
 pub use engine::types::{GPUAccessMode, GPUResourceID};
 
 pub use engine::activation::{ActivationOrder, RunContext};
-pub use engine::boundary::{BoundaryChannelProfile, BoundaryContext, BoundaryResource};
+pub use engine::boundary::{
+    BoundaryChannelProfile, BoundaryContext, BoundaryHandleId, BoundaryResource,
+};
 pub use engine::dot_export::DotExport;
 pub use engine::plan_display::PlanDisplay;
 pub use engine::random::DetRng;
@@ -183,6 +185,8 @@ pub mod space;
 mod guide {
     #[doc = include_str!("../docs/src/how-to/environment.md")]
     mod environment {}
+    #[doc = include_str!("../docs/src/how-to/space.md")]
+    mod space {}
 }
 
 /// Commonly used ECS types.

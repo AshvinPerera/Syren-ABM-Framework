@@ -47,7 +47,7 @@ use crate::engine::activation::{
     ActivationOrder, OrderKey, Owner, RunContext, Scope, SystemContext, ThreadPosition, WorldId,
 };
 use crate::engine::borrow::BorrowGuard;
-use crate::engine::boundary::BoundaryResource;
+use crate::engine::boundary::{BoundaryHandleId, BoundaryResource};
 use crate::engine::commands::{Command, CommandEvents};
 use crate::engine::error::{AccessKind, ECSError, ECSResult, ExecutionError, InternalViolation};
 use crate::engine::query::{BuiltQuery, QueryBuilder};
@@ -311,6 +311,18 @@ impl<'a> ECSReference<'a> {
             typed,
             _phantom: std::marker::PhantomData,
         })
+    }
+
+    /// Returns a typed handle to a boundary resource identified by the typed id
+    /// that its registration returned; see [`boundary`](Self::boundary).
+    ///
+    /// # Errors
+    /// See [`boundary`](Self::boundary).
+    pub fn boundary_resource<R: BoundaryResource + 'static>(
+        &self,
+        id: BoundaryHandleId<R>,
+    ) -> ECSResult<BoundaryHandle<R>> {
+        self.boundary(id.id())
     }
 
     /// Checks one component access against the running system's declaration.

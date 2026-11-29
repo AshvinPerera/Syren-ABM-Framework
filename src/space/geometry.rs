@@ -1,71 +1,119 @@
 //! Grid geometry shared by the discrete and continuous spaces.
 //!
-//! Deliberately self-contained (the ~40 lines of cell math are duplicated
-//! from messaging's `SpatialConfig` rather than shared) so the `space` and
-//! `messaging` features stay independent. The cell math uses saturating
-//! float→int casts, returns empty ranges for non-intersecting queries, and
-//! wraps explicitly on the torus.
+//! # Coordinates outside the space
+//!
+//! | Input | Torus | Plane |
+//! |---|---|---|
+//! | staged position | wrapped; non-finite becomes 0 | moved to the nearest edge; NaN becomes 0 |
+//! | query point | wrapped | used as it is |
+//! | staged cell | wrapped | moved to the nearest edge cell |
+//! | queried or claimed cell | wrapped | no such cell |
 
 use smallvec::SmallVec;
 
+use crate::engine::cell_grid::CellAxis;
+
 use super::SpaceError;
 
-/// Rectangular cell range, inclusive on all four bounds.
-pub(crate) type CellRect = (u32, u32, u32, u32); // (col_lo, col_hi, row_lo, row_hi)
+/// Rectangular cell range, inclusive on all four bounds:
+/// `(col_lo, col_hi, row_lo, row_hi)`.
+pub(crate) type CellRect = (u32, u32, u32, u32);
 
 /// Geometry of a 2-D cell grid: extent, cell size, and edge topology.
+///
+/// On a torus the cells are stretched to fill the extent exactly, so a cell can
+/// be up to the requested size smaller than it. On a plane the last cell of an
+/// axis can reach beyond the extent.
 #[derive(Clone, Copy, Debug)]
 pub struct GridGeometry {
-    /// World width in world units.
-    pub width: f32,
-    /// World height in world units.
-    pub height: f32,
-    /// Cell edge length in world units (must be positive and finite).
-    pub cell_size: f32,
-    /// Whether edges wrap (torus) or clamp (bounded plane).
-    pub torus: bool,
+    x: CellAxis,
+    y: CellAxis,
+    torus: bool,
 }
 
 impl GridGeometry {
-    /// Geometry for a discrete `cols x rows` grid (cell size 1).
-    pub fn cells(cols: u32, rows: u32, torus: bool) -> Self {
-        Self {
-            width: cols as f32,
-            height: rows as f32,
-            cell_size: 1.0,
-            torus,
-        }
+    /// Geometry with the given extent and cell size in world units. Edges wrap
+    /// if `torus` is set.
+    ///
+    /// # Errors
+    /// [`SpaceError::InvalidGeometry`] if a size is not positive and finite, or
+    /// there are more than `u32::MAX` cells.
+    pub fn new(width: f32, height: f32, cell_size: f32, torus: bool) -> Result<Self, SpaceError> {
+        let axis = if torus {
+            CellAxis::stretched
+        } else {
+            CellAxis::bounded
+        };
+        Self::from_axes(axis(width, cell_size), axis(height, cell_size), torus).ok_or(
+            SpaceError::InvalidGeometry {
+                width,
+                height,
+                cell_size,
+            },
+        )
     }
 
-    /// Validates extents and cell size.
-    pub fn validate(&self) -> Result<(), SpaceError> {
-        let ok = self.width.is_finite()
-            && self.height.is_finite()
-            && self.cell_size.is_finite()
-            && self.width > 0.0
-            && self.height > 0.0
-            && self.cell_size > 0.0;
-        if ok {
-            Ok(())
-        } else {
-            Err(SpaceError::InvalidGeometry {
-                width: self.width,
-                height: self.height,
-                cell_size: self.cell_size,
-            })
-        }
+    /// Geometry of a discrete `cols x rows` grid (cell size 1).
+    ///
+    /// # Errors
+    /// [`SpaceError::InvalidGeometry`] if there is no cell or there are more
+    /// than `u32::MAX`.
+    pub fn cells(cols: u32, rows: u32, torus: bool) -> Result<Self, SpaceError> {
+        Self::from_axes(CellAxis::unit(cols), CellAxis::unit(rows), torus).ok_or(
+            SpaceError::InvalidGeometry {
+                width: cols as f32,
+                height: rows as f32,
+                cell_size: 1.0,
+            },
+        )
+    }
+
+    fn from_axes(x: Option<CellAxis>, y: Option<CellAxis>, torus: bool) -> Option<Self> {
+        let (x, y) = (x?, y?);
+        x.count().checked_mul(y.count())?;
+        Some(Self { x, y, torus })
+    }
+
+    /// Width in world units.
+    #[inline]
+    pub fn width(&self) -> f32 {
+        self.x.extent()
+    }
+
+    /// Height in world units.
+    #[inline]
+    pub fn height(&self) -> f32 {
+        self.y.extent()
+    }
+
+    /// Width of a cell in world units.
+    #[inline]
+    pub fn cell_width(&self) -> f32 {
+        self.x.cell()
+    }
+
+    /// Height of a cell in world units.
+    #[inline]
+    pub fn cell_height(&self) -> f32 {
+        self.y.cell()
+    }
+
+    /// Whether edges wrap.
+    #[inline]
+    pub fn is_torus(&self) -> bool {
+        self.torus
     }
 
     /// Number of cells along the X axis.
     #[inline]
     pub fn cols(&self) -> u32 {
-        (self.width / self.cell_size).ceil().max(1.0) as u32
+        self.x.count()
     }
 
     /// Number of cells along the Y axis.
     #[inline]
     pub fn rows(&self) -> u32 {
-        (self.height / self.cell_size).ceil().max(1.0) as u32
+        self.y.count()
     }
 
     /// Total cell count.
@@ -80,245 +128,300 @@ impl GridGeometry {
         row * self.cols() + col
     }
 
-    /// Canonicalises a position: torus geometries wrap into
-    /// `[0, width) x [0, height)`; bounded geometries clamp just inside the
-    /// extent. NaN coordinates collapse to the origin.
+    /// Position as it is indexed: wrapped into the extent on a torus, moved
+    /// just inside the nearest edge on a plane. NaN becomes 0, and so does an
+    /// infinite coordinate on a torus.
     #[inline]
     pub fn normalise(&self, x: f32, y: f32) -> (f32, f32) {
-        if self.torus {
-            (
-                self.wrap_axis(x, self.width),
-                self.wrap_axis(y, self.height),
-            )
-        } else {
-            (clamp_finite(x, self.width), clamp_finite(y, self.height))
-        }
+        let axis = if self.torus { wrap } else { clamp };
+        (axis(x, self.width()), axis(y, self.height()))
     }
 
+    /// Point from which a query measures distances.
     #[inline]
-    fn wrap_axis(&self, value: f32, extent: f32) -> f32 {
-        if !value.is_finite() {
-            return 0.0;
-        }
-        let wrapped = value.rem_euclid(extent);
-        // rem_euclid can return `extent` itself for tiny negatives.
-        if wrapped >= extent {
-            0.0
+    pub(crate) fn query_point(&self, x: f32, y: f32) -> (f32, f32) {
+        if self.torus {
+            self.normalise(x, y)
         } else {
-            wrapped
+            (x, y)
         }
     }
 
-    /// Cell containing a (normalised) position; out-of-range inputs clamp to
-    /// edge cells, NaN collapses to cell (0, 0).
+    /// Cell of a position.
     #[inline]
     pub fn cell_of(&self, x: f32, y: f32) -> (u32, u32) {
         let (x, y) = self.normalise(x, y);
-        let col = ((x / self.cell_size) as u32).min(self.cols() - 1);
-        let row = ((y / self.cell_size) as u32).min(self.rows() - 1);
-        (col, row)
+        (self.x.cell_of(x), self.y.cell_of(y))
     }
 
-    /// Wraps a discrete cell coordinate onto the grid (torus) or returns
-    /// `None` when it falls outside (bounded plane).
+    /// The cell that `(col, row)` denotes in a query: wrapped on a torus, `None`
+    /// outside a plane.
     #[inline]
-    pub fn wrap_cell(&self, col: i64, row: i64) -> Option<(u32, u32)> {
-        let cols = self.cols() as i64;
-        let rows = self.rows() as i64;
+    pub fn find_cell(&self, col: u32, row: u32) -> Option<(u32, u32)> {
         if self.torus {
-            Some((col.rem_euclid(cols) as u32, row.rem_euclid(rows) as u32))
-        } else if col >= 0 && col < cols && row >= 0 && row < rows {
-            Some((col as u32, row as u32))
+            Some((col % self.cols(), row % self.rows()))
         } else {
-            None
+            (col < self.cols() && row < self.rows()).then_some((col, row))
         }
     }
 
-    /// Squared distance between two (normalised) points, using the minimum
-    /// image convention on torus geometries.
+    /// The cell in which an agent staged at `(col, row)` is indexed: wrapped on
+    /// a torus, the nearest edge cell on a plane.
+    #[inline]
+    pub(crate) fn staged_cell(&self, col: u32, row: u32) -> (u32, u32) {
+        if self.torus {
+            (col % self.cols(), row % self.rows())
+        } else {
+            (col.min(self.cols() - 1), row.min(self.rows() - 1))
+        }
+    }
+
+    /// Squared distance between two points, the shortest way around on a
+    /// torus, where both must be normalised.
     #[inline]
     pub fn distance2(&self, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
         let mut dx = (ax - bx).abs();
         let mut dy = (ay - by).abs();
         if self.torus {
-            if dx > self.width - dx {
-                dx = self.width - dx;
-            }
-            if dy > self.height - dy {
-                dy = self.height - dy;
-            }
+            dx = dx.min(self.width() - dx);
+            dy = dy.min(self.height() - dy);
         }
         dx * dx + dy * dy
     }
 
-    /// Decomposes the set of cells whose extent could intersect a circle at
-    /// `(cx, cy)` with radius `r` into at most four in-bounds rectangles
-    /// (torus wrap splits each axis at most once). Bounded geometries whose
-    /// circle misses the grid entirely yield no rectangles.
-    pub(crate) fn candidate_rects(&self, cx: f32, cy: f32, r: f32) -> SmallVec<[CellRect; 4]> {
-        let mut rects: SmallVec<[CellRect; 4]> = SmallVec::new();
-        let cols = self.cols();
-        let rows = self.rows();
-        let radius = if r.is_finite() { r.max(0.0) } else { 0.0 };
-
-        if !self.torus {
-            // Bounded plane: single clamped rect, empty when disjoint.
-            let intersects = cx + radius >= 0.0
-                && cy + radius >= 0.0
-                && cx - radius < self.width
-                && cy - radius < self.height;
-            if !intersects {
-                return rects;
-            }
-            let col_lo = ((((cx - radius) / self.cell_size).floor().max(0.0)) as u32).min(cols - 1);
-            let col_hi = ((cx + radius) / self.cell_size)
-                .ceil()
-                .min((cols - 1) as f32) as u32;
-            let row_lo = ((((cy - radius) / self.cell_size).floor().max(0.0)) as u32).min(rows - 1);
-            let row_hi = ((cy + radius) / self.cell_size)
-                .ceil()
-                .min((rows - 1) as f32) as u32;
-            rects.push((col_lo, col_hi, row_lo, row_hi));
+    /// Cells that can hold a point within `radius` of a query point, as at most
+    /// four rectangles (wrapping splits each axis at most once). Empty for a
+    /// negative or NaN radius.
+    pub(crate) fn candidate_rects(&self, x: f32, y: f32, radius: f32) -> SmallVec<[CellRect; 4]> {
+        let mut rects = SmallVec::new();
+        if radius.is_nan() || radius < 0.0 {
             return rects;
         }
-
-        // Torus: work in wrapped centre cell +/- cell radius, splitting each
-        // axis into at most two contiguous in-bounds ranges.
-        let (centre_col, centre_row) = self.cell_of(cx, cy);
-        let cell_radius = (radius / self.cell_size).ceil() as i64 + 1;
-
-        let col_ranges = axis_ranges(centre_col as i64, cell_radius, cols as i64);
-        let row_ranges = axis_ranges(centre_row as i64, cell_radius, rows as i64);
-        for &(col_lo, col_hi) in &col_ranges {
-            for &(row_lo, row_hi) in &row_ranges {
-                rects.push((col_lo as u32, col_hi as u32, row_lo as u32, row_hi as u32));
+        let (cols, rows) = if self.torus {
+            (
+                wrapped_ranges(self.x, x, radius),
+                wrapped_ranges(self.y, y, radius),
+            )
+        } else {
+            (
+                clipped_range(self.x, x, radius),
+                clipped_range(self.y, y, radius),
+            )
+        };
+        for &(col_lo, col_hi) in &cols {
+            for &(row_lo, row_hi) in &rows {
+                rects.push((col_lo, col_hi, row_lo, row_hi));
             }
         }
         rects
     }
+
+    /// Cells around `(col, row)` by their offset; see [`AxisOffsets`].
+    #[inline]
+    pub(crate) fn around(&self, col: u32, row: u32) -> (AxisOffsets, AxisOffsets) {
+        (
+            AxisOffsets::new(self.x.count(), col, self.torus),
+            AxisOffsets::new(self.y.count(), row, self.torus),
+        )
+    }
+
+    /// Lower bound of the distance from a point to the cells at Chebyshev
+    /// distance `ring` from the point's cell.
+    #[inline]
+    pub(crate) fn ring_distance(&self, ring: i64) -> f32 {
+        let cell = self.cell_width().min(self.cell_height());
+        let slack = 4.0 * f32::EPSILON * self.width().max(self.height());
+        ((ring - 1).max(0) as f32 * cell - slack).max(0.0)
+    }
 }
 
-/// Splits `centre +/- radius` on a wrapped axis of `extent` cells into one
-/// or two contiguous in-bounds inclusive ranges.
-fn axis_ranges(centre: i64, radius: i64, extent: i64) -> SmallVec<[(i64, i64); 2]> {
-    let mut ranges: SmallVec<[(i64, i64); 2]> = SmallVec::new();
-    if 2 * radius + 1 >= extent {
-        ranges.push((0, extent - 1));
-        return ranges;
+/// Cells of one axis by their signed offset from a centre cell.
+///
+/// On a torus every cell has exactly one offset, the one with the smaller
+/// absolute value (the positive one of two equal ones).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AxisOffsets {
+    count: i64,
+    centre: i64,
+    lo: i64,
+    hi: i64,
+}
+
+impl AxisOffsets {
+    fn new(count: u32, centre: u32, torus: bool) -> Self {
+        let (count, centre) = (i64::from(count), i64::from(centre));
+        let (lo, hi) = if torus {
+            (-((count - 1) / 2), count / 2)
+        } else {
+            (-centre, count - 1 - centre)
+        };
+        Self {
+            count,
+            centre,
+            lo,
+            hi,
+        }
     }
-    let lo = centre - radius;
-    let hi = centre + radius;
-    if lo < 0 {
-        ranges.push((0, hi));
-        ranges.push((lo.rem_euclid(extent), extent - 1));
-    } else if hi >= extent {
-        ranges.push((lo, extent - 1));
-        ranges.push((0, hi - extent));
+
+    /// Offsets with an absolute value of at most `radius`.
+    pub(crate) fn within(self, radius: i64) -> std::ops::RangeInclusive<i64> {
+        self.lo.max(-radius)..=self.hi.min(radius)
+    }
+
+    /// Offsets with an absolute value of `ring`.
+    pub(crate) fn at(self, ring: i64) -> impl Iterator<Item = i64> {
+        let negative = (ring > 0 && -ring >= self.lo).then_some(-ring);
+        let positive = (ring <= self.hi).then_some(ring);
+        negative.into_iter().chain(positive)
+    }
+
+    /// Largest absolute offset.
+    pub(crate) fn max_distance(self) -> i64 {
+        self.hi.max(-self.lo)
+    }
+
+    /// Cell at `offset`, which must be one of the axis.
+    pub(crate) fn cell(self, offset: i64) -> u32 {
+        (self.centre + offset).rem_euclid(self.count) as u32
+    }
+}
+
+type Ranges = SmallVec<[(u32, u32); 2]>;
+
+/// Cells of a bounded axis that can hold a point within `radius` of `x`.
+fn clipped_range(axis: CellAxis, x: f32, radius: f32) -> Ranges {
+    // Covers the rounding of `x - radius`, of the difference between `x` and a
+    // point, and of its square.
+    let slack = 4.0 * f32::EPSILON * (x.abs() + radius);
+    let (lo, hi) = (x - radius - slack, x + radius + slack);
+    let mut ranges = Ranges::new();
+    if hi >= 0.0 && lo < axis.extent() {
+        ranges.push((axis.cell_of(lo), axis.cell_of(hi)));
+    }
+    ranges
+}
+
+/// Cells of a wrapped axis that can hold a point within `radius` of `x`.
+fn wrapped_ranges(axis: CellAxis, x: f32, radius: f32) -> Ranges {
+    // No point is farther away than the extent.
+    let radius = radius.min(axis.extent());
+    let reach = (radius / axis.cell()).ceil() as i64 + 1;
+    let (count, centre) = (i64::from(axis.count()), i64::from(axis.cell_of(x)));
+    let (lo, hi) = (centre - reach, centre + reach);
+    let mut ranges = Ranges::new();
+    let mut push = |lo: i64, hi: i64| ranges.push((lo as u32, hi as u32));
+    if 2 * reach + 1 >= count {
+        push(0, count - 1);
+    } else if lo < 0 {
+        push(0, hi);
+        push(lo + count, count - 1);
+    } else if hi >= count {
+        push(lo, count - 1);
+        push(0, hi - count);
     } else {
-        ranges.push((lo, hi));
+        push(lo, hi);
     }
     ranges
 }
 
 #[inline]
-fn clamp_finite(value: f32, extent: f32) -> f32 {
-    if !value.is_finite() {
-        return 0.0;
+fn wrap(value: f32, extent: f32) -> f32 {
+    let wrapped = value.rem_euclid(extent);
+    // `rem_euclid` returns `extent` itself for tiny negative values and NaN
+    // for non-finite ones.
+    if wrapped < extent {
+        wrapped
+    } else {
+        0.0
     }
-    // Clamp just inside the extent so `cell_of` maps to the last cell.
-    value.clamp(0.0, f32::from_bits(extent.to_bits() - 1))
+}
+
+#[inline]
+fn clamp(value: f32, extent: f32) -> f32 {
+    if value.is_nan() {
+        0.0
+    } else {
+        // Just inside the extent, so the position is in the last cell.
+        value.clamp(0.0, extent.next_down())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn torus() -> GridGeometry {
-        GridGeometry {
-            width: 100.0,
-            height: 50.0,
-            cell_size: 10.0,
-            torus: true,
-        }
-    }
-
-    fn plane() -> GridGeometry {
-        GridGeometry {
-            torus: false,
-            ..torus()
-        }
+    fn geometry(torus: bool) -> GridGeometry {
+        GridGeometry::new(100.0, 50.0, 10.0, torus).unwrap()
     }
 
     #[test]
-    fn validation_rejects_degenerate_geometry() {
-        for bad in [
-            GridGeometry {
-                width: 0.0,
-                ..plane()
-            },
-            GridGeometry {
-                cell_size: -1.0,
-                ..plane()
-            },
-            GridGeometry {
-                height: f32::NAN,
-                ..plane()
-            },
+    fn degenerate_geometries_are_rejected() {
+        for (width, height, cell) in [
+            (0.0, 50.0, 10.0),
+            (100.0, 50.0, -1.0),
+            (100.0, f32::NAN, 10.0),
+            (70_000.0, 70_000.0, 1.0),
         ] {
-            assert!(bad.validate().is_err());
+            assert!(GridGeometry::new(width, height, cell, false).is_err());
+            assert!(GridGeometry::new(width, height, cell, true).is_err());
         }
-        assert!(plane().validate().is_ok());
+        assert!(GridGeometry::cells(0, 5, true).is_err());
+        assert!(GridGeometry::cells(1 << 16, 1 << 16, true).is_err());
+        assert!(GridGeometry::cells(1 << 16, (1 << 16) - 1, true).is_ok());
     }
 
     #[test]
-    fn torus_normalise_wraps_and_plane_clamps() {
-        let (x, y) = torus().normalise(-5.0, 55.0);
-        assert!((x - 95.0).abs() < 1e-4);
-        assert!((y - 5.0).abs() < 1e-4);
-
-        let (x, y) = plane().normalise(-5.0, 55.0);
+    fn positions_wrap_on_a_torus_and_move_to_the_edge_of_a_plane() {
+        let (x, y) = geometry(true).normalise(-5.0, 55.0);
+        assert!((x - 95.0).abs() < 1e-4 && (y - 5.0).abs() < 1e-4);
+        assert_eq!(
+            geometry(true).normalise(f32::NAN, f32::INFINITY),
+            (0.0, 0.0)
+        );
+        let (x, y) = geometry(false).normalise(-5.0, f32::INFINITY);
         assert_eq!(x, 0.0);
         assert!(y < 50.0 && y > 49.9);
+        assert_eq!(geometry(false).normalise(f32::NAN, 1.0), (0.0, 1.0));
     }
 
     #[test]
-    fn torus_distance_uses_minimum_image() {
-        let g = torus();
-        // 2 units apart across the seam, not 98.
-        let d2 = g.distance2(1.0, 0.0, 99.0, 0.0);
-        assert!((d2 - 4.0).abs() < 1e-3, "got {d2}");
-        let d2 = plane().distance2(1.0, 0.0, 99.0, 0.0);
-        assert!((d2 - 98.0f32.powi(2)).abs() < 1e-1);
+    fn distances_on_a_torus_go_the_shortest_way() {
+        assert!((geometry(true).distance2(1.0, 0.0, 99.0, 0.0) - 4.0).abs() < 1e-3);
+        assert!((geometry(false).distance2(1.0, 0.0, 99.0, 0.0) - 98.0 * 98.0).abs() < 1e-1);
     }
 
     #[test]
-    fn candidate_rects_wrap_across_the_seam() {
-        let g = torus();
-        // Query near the left edge: columns wrap to the right side.
-        let rects = g.candidate_rects(1.0, 25.0, 10.0);
-        let mut cols: Vec<u32> = Vec::new();
-        for (cl, ch, _, _) in rects {
-            cols.extend(cl..=ch);
+    fn candidates_wrap_across_the_seam() {
+        let rects = geometry(true).candidate_rects(1.0, 25.0, 10.0);
+        let cols: Vec<u32> = rects.iter().flat_map(|r| r.0..=r.1).collect();
+        assert!(cols.contains(&0) && cols.contains(&9), "{cols:?}");
+    }
+
+    #[test]
+    fn queries_that_miss_a_plane_have_no_candidates() {
+        let plane = geometry(false);
+        assert!(plane.candidate_rects(150.0, 25.0, 5.0).is_empty());
+        assert!(plane.candidate_rects(-20.0, 25.0, 5.0).is_empty());
+        assert!(!plane.candidate_rects(99.0, 25.0, 5.0).is_empty());
+        assert!(plane.candidate_rects(99.0, 25.0, -1.0).is_empty());
+        assert!(plane.candidate_rects(99.0, 25.0, f32::NAN).is_empty());
+    }
+
+    #[test]
+    fn every_cell_of_an_axis_has_one_offset() {
+        for torus in [false, true] {
+            for count in 1..8 {
+                for centre in 0..count {
+                    let axis = AxisOffsets::new(count, centre, torus);
+                    let mut cells: Vec<u32> = axis
+                        .within(axis.max_distance())
+                        .map(|offset| axis.cell(offset))
+                        .collect();
+                    cells.sort_unstable();
+                    assert_eq!(cells, (0..count).collect::<Vec<_>>());
+                    assert_eq!(axis.cell(0), centre);
+                }
+            }
         }
-        cols.sort_unstable();
-        cols.dedup();
-        assert!(cols.contains(&0));
-        assert!(cols.contains(&9), "wrapped column expected, got {cols:?}");
-    }
-
-    #[test]
-    fn bounded_disjoint_query_yields_no_rects() {
-        let g = plane();
-        assert!(g.candidate_rects(150.0, 25.0, 5.0).is_empty());
-        assert!(g.candidate_rects(-20.0, 25.0, 5.0).is_empty());
-        assert!(!g.candidate_rects(99.0, 25.0, 5.0).is_empty());
-    }
-
-    #[test]
-    fn wrap_cell_matches_topology() {
-        assert_eq!(torus().wrap_cell(-1, 0), Some((9, 0)));
-        assert_eq!(torus().wrap_cell(10, 5), Some((0, 0)));
-        assert_eq!(plane().wrap_cell(-1, 0), None);
-        assert_eq!(plane().wrap_cell(3, 2), Some((3, 2)));
     }
 }

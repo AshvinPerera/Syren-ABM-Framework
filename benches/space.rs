@@ -12,11 +12,12 @@ mod common;
 use common::*;
 
 const CHANNEL: u32 = 7;
+const CLAIMS: u32 = 8;
 const EXTENT: u32 = 1_000;
 const QUERIES: usize = 20_000;
 
 fn geometry() -> GridGeometry {
-    GridGeometry::cells(EXTENT, EXTENT, true)
+    GridGeometry::cells(EXTENT, EXTENT, true).unwrap()
 }
 
 /// Position of agent `i`, spread over the whole plane in an order unrelated to
@@ -69,18 +70,18 @@ fn build_benchmarks(c: &mut Criterion) {
     group.sample_size(20);
     group.throughput(Throughput::Elements(AGENTS as u64));
     bench_threads(&mut group, "continuous_1M", &thread_counts(), |b| {
-        let mut space = ContinuousSpace2D::new(geometry(), CHANNEL).unwrap();
+        let mut space = ContinuousSpace2D::new(geometry(), CHANNEL);
         b.iter_custom(|n| time_finalise(&mut space, n, |s| stage_continuous(s, AGENTS)));
         assert_eq!(space.len(), AGENTS);
     });
     bench_threads(&mut group, "grid_1M", &thread_counts(), |b| {
-        let mut space = GridSpace2D::new(geometry(), CHANNEL).unwrap();
+        let mut space = GridSpace2D::new(geometry(), CHANNEL, CLAIMS);
         b.iter_custom(|n| time_finalise(&mut space, n, |s| stage_grid(s, AGENTS)));
         assert_eq!(space.len(), AGENTS);
     });
     group.throughput(Throughput::Elements(1_000));
     group.bench_function("continuous_1k_agents_1M_cells", |b| {
-        let mut space = ContinuousSpace2D::new(geometry(), CHANNEL).unwrap();
+        let mut space = ContinuousSpace2D::new(geometry(), CHANNEL);
         b.iter_custom(|n| time_finalise(&mut space, n, |s| stage_continuous(s, 1_000)));
         assert_eq!(space.len(), 1_000);
     });
@@ -88,7 +89,7 @@ fn build_benchmarks(c: &mut Criterion) {
 }
 
 fn query_benchmarks(c: &mut Criterion) {
-    let mut space = ContinuousSpace2D::new(geometry(), CHANNEL).unwrap();
+    let mut space = ContinuousSpace2D::new(geometry(), CHANNEL);
     stage_continuous(&space, AGENTS);
     space
         .finalise(&mut BoundaryContext::empty(), &[CHANNEL])
@@ -123,7 +124,7 @@ fn query_benchmarks(c: &mut Criterion) {
         });
     });
 
-    let mut grid = GridSpace2D::new(geometry(), CHANNEL).unwrap();
+    let mut grid = GridSpace2D::new(geometry(), CHANNEL, CLAIMS);
     stage_grid(&grid, AGENTS);
     grid.finalise(&mut BoundaryContext::empty(), &[CHANNEL])
         .unwrap();
@@ -145,7 +146,8 @@ fn query_benchmarks(c: &mut Criterion) {
 
     let mut group = c.benchmark_group("space_claims");
     group.bench_function("begin_tick_16M_cells", |b| {
-        let mut grid = GridSpace2D::new(GridGeometry::cells(4_096, 4_096, false), CHANNEL).unwrap();
+        let geometry = GridGeometry::cells(4_096, 4_096, false).unwrap();
+        let mut grid = GridSpace2D::new(geometry, CHANNEL, CLAIMS);
         let mut context = BoundaryContext::empty();
         b.iter(|| grid.begin_tick(&mut context).unwrap());
     });

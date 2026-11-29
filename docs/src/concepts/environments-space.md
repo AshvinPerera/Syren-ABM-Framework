@@ -24,17 +24,15 @@ values](../how-to/environment.md).
 _Requires the `environment` feature (implied by `model`)._
 
 The **space** layer provides spatial structure — a discrete grid and a continuous
-2-D space — for models where agents have positions and interact by locality. A
-[`SpaceHandle`] owns a channel, so systems that update and read space are ordered
-correctly relative to one another.
+2-D space — for models where agents have positions and interact by locality. A space
+is a boundary resource with a channel: a system stages the agents' positions, the
+index is built at the next boundary, and systems that consume the channel query a
+complete, unchanging snapshot. `ModelBuilder::register_continuous_space` and
+`register_grid_space` register a space and return its handle.
 
-Grid geometry uses saturating integer conversions, returns empty ranges for
-queries that do not intersect the space, and wraps explicitly on a torus where
-toroidal boundaries are requested. The same cell math backs the spatial message
-specialisation, so spatial messaging and spatial queries agree on which cell a
-position falls in.
+Within a cell, agents are ordered by entity id, so query results and their order are
+the same at any thread count.
 
 See [use grids and continuous space](../how-to/space.md).
 
 [`EnvKey`]: https://docs.rs/syren/latest/syren/environment/struct.EnvKey.html
-[`SpaceHandle`]: https://docs.rs/syren/latest/syren/space/struct.SpaceHandle.html

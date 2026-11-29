@@ -54,9 +54,47 @@
 //! components or channel dependencies.
 
 use std::any::Any;
+use std::marker::PhantomData;
 
 use crate::engine::error::ECSResult;
-use crate::engine::types::ChannelID;
+use crate::engine::types::{BoundaryID, ChannelID};
+
+/// Typed id of a registered boundary resource, accepted by
+/// [`ECSReference::boundary_resource`](crate::ECSReference::boundary_resource).
+pub struct BoundaryHandleId<R> {
+    id: BoundaryID,
+    _resource: PhantomData<fn() -> R>,
+}
+
+impl<R> BoundaryHandleId<R> {
+    #[cfg(feature = "model")]
+    pub(crate) fn new(id: BoundaryID) -> Self {
+        Self {
+            id,
+            _resource: PhantomData,
+        }
+    }
+
+    /// The untyped id.
+    #[inline]
+    pub fn id(self) -> BoundaryID {
+        self.id
+    }
+}
+
+impl<R> Clone for BoundaryHandleId<R> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<R> Copy for BoundaryHandleId<R> {}
+
+impl<R> std::fmt::Debug for BoundaryHandleId<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "BoundaryHandleId({})", self.id)
+    }
+}
 
 /// Backend profile for one channel at a scheduler boundary.
 ///
@@ -92,7 +130,7 @@ pub struct BoundaryContext<'a> {
 
     /// Marker so the lifetime parameter is always carried, even on builds
     /// that omit GPU support.
-    pub(crate) _marker: std::marker::PhantomData<&'a mut ()>,
+    pub(crate) _marker: PhantomData<&'a mut ()>,
 }
 
 impl<'a> BoundaryContext<'a> {
@@ -103,7 +141,7 @@ impl<'a> BoundaryContext<'a> {
             #[cfg(feature = "gpu")]
             gpu_resources: None,
             channel_profiles: &[],
-            _marker: std::marker::PhantomData,
+            _marker: PhantomData,
         }
     }
 
@@ -117,7 +155,7 @@ impl<'a> BoundaryContext<'a> {
         Self {
             gpu_resources: Some(gpu_resources),
             channel_profiles,
-            _marker: std::marker::PhantomData,
+            _marker: PhantomData,
         }
     }
 
@@ -128,7 +166,7 @@ impl<'a> BoundaryContext<'a> {
             #[cfg(feature = "gpu")]
             gpu_resources: None,
             channel_profiles,
-            _marker: std::marker::PhantomData,
+            _marker: PhantomData,
         }
     }
 

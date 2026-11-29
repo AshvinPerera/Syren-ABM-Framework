@@ -5,6 +5,7 @@ use std::sync::{Arc, RwLock};
 
 use crate::agents::{AgentRegistry, AgentTemplate, AgentTemplateHandle};
 use crate::engine::activation::ActivationOrder;
+use crate::engine::boundary::{BoundaryHandleId, BoundaryResource};
 use crate::engine::channel_allocator::ChannelAllocator;
 use crate::engine::component::ComponentRegistry;
 use crate::engine::entity::EntityShards;
@@ -13,6 +14,10 @@ use crate::engine::scheduler::Scheduler;
 use crate::engine::systems::System;
 use crate::engine::types::{BoundaryID, ChannelID, SystemID};
 use crate::environment::{EnvKey, EnvValue, EnvironmentBoundary, EnvironmentBuilder};
+use crate::space::{
+    ContinuousSpace2D, ContinuousSpaceHandle, GridGeometry, GridSpace2D, GridSpaceHandle,
+};
+use crate::ECSResult;
 
 #[cfg(feature = "messaging")]
 use crate::messaging::{MessageBufferSet, MessageRegistry};
@@ -56,11 +61,15 @@ pub struct ModelBuilder {
     environment_builder: EnvironmentBuilder,
     agents: AgentRegistry,
     pending_agent_populations: Vec<PendingAgentPopulation>,
+    boundary_resources: Vec<RegisterBoundary>,
     #[cfg(feature = "messaging")]
     message_registry: MessageRegistry,
     #[cfg(feature = "messaging_gpu")]
     gpu_message_resources: Vec<PendingGpuMessageResource>,
 }
+
+/// Registers a boundary resource on the world of a model.
+type RegisterBoundary = Box<dyn FnOnce(&ECSManager) -> ECSResult<BoundaryID> + Send>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ModelBoundaryKind {
@@ -81,6 +90,10 @@ impl ModelBoundaryRegistry {
         #[cfg(not(feature = "messaging"))]
         let order = vec![ModelBoundaryKind::Environment];
         Self { order }
+    }
+
+    fn len(&self) -> usize {
+        self.order.len()
     }
 
     fn id_of(&self, kind: ModelBoundaryKind) -> BoundaryID {
@@ -107,6 +120,7 @@ impl ModelBuilder {
             environment_builder: EnvironmentBuilder::new(),
             agents: AgentRegistry::new(),
             pending_agent_populations: Vec::new(),
+            boundary_resources: Vec::new(),
             #[cfg(feature = "messaging")]
             message_registry: MessageRegistry::new(),
             #[cfg(feature = "messaging_gpu")]
@@ -177,6 +191,58 @@ impl ModelBuilder {
         self.environment_builder
             .register_key(key, default, &mut self.channel_allocator)
             .map_err(ModelError::from)
+    }
+
+    /// Registers a boundary resource and returns its typed id.
+    ///
+    /// `create` receives the model's channel allocator, so that the resource
+    /// can own channels no other part of the model uses. Resources are
+    /// registered on the model's world by [`build`](Self::build).
+    ///
+    /// # Errors
+    /// The error of `create`.
+    pub fn register_boundary_resource<R, F>(
+        &mut self,
+        create: F,
+    ) -> Result<BoundaryHandleId<R>, ModelError>
+    where
+        R: BoundaryResource + 'static,
+        F: FnOnce(&mut ChannelAllocator) -> Result<R, ModelError>,
+    {
+        let resource = create(&mut self.channel_allocator)?;
+        let id = self.model_boundaries.len() + self.boundary_resources.len();
+        self.boundary_resources
+            .push(Box::new(move |ecs| ecs.register_boundary(resource)));
+        Ok(BoundaryHandleId::new(id as BoundaryID))
+    }
+
+    /// Registers a [`ContinuousSpace2D`] and returns its handle.
+    ///
+    /// # Errors
+    /// [`ModelError::Ecs`] if no channel is left.
+    pub fn register_continuous_space(
+        &mut self,
+        geometry: GridGeometry,
+    ) -> Result<ContinuousSpaceHandle, ModelError> {
+        let channel = self.channel_allocator.alloc()?;
+        let boundary =
+            self.register_boundary_resource(|_| Ok(ContinuousSpace2D::new(geometry, channel)))?;
+        Ok(ContinuousSpaceHandle::new(boundary, channel))
+    }
+
+    /// Registers a [`GridSpace2D`] and returns its handle.
+    ///
+    /// # Errors
+    /// [`ModelError::Ecs`] if no channel is left.
+    pub fn register_grid_space(
+        &mut self,
+        geometry: GridGeometry,
+    ) -> Result<GridSpaceHandle, ModelError> {
+        let channel = self.channel_allocator.alloc()?;
+        let claims = self.channel_allocator.alloc()?;
+        let boundary =
+            self.register_boundary_resource(|_| Ok(GridSpace2D::new(geometry, channel, claims)))?;
+        Ok(GridSpaceHandle::new(boundary, channel, claims))
     }
 
     /// Adds a root scheduler system.
@@ -379,6 +445,11 @@ impl ModelBuilder {
             );
             (message_boundary_id, message_registry)
         };
+
+        for (i, register) in self.boundary_resources.into_iter().enumerate() {
+            let id = register(&ecs)?;
+            debug_assert_eq!(id as usize, self.model_boundaries.len() + i);
+        }
 
         self.agents.seal();
 
