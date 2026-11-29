@@ -389,10 +389,16 @@ impl<T> Attribute<T> {
         // value is then moved bitwise into the hole and its old slot becomes
         // logically uninitialised once `length` shrinks.
         let removed = unsafe {
-            let removed = ptr::read(self.slot_ptr(chunk, row).cast::<MaybeUninit<T>>());
+            let hole = self.slot_ptr_mut(chunk, row);
+            let removed = ptr::read(hole.cast::<MaybeUninit<T>>());
             if !is_last {
-                let last = self.slot_ptr(last_chunk, last_row);
-                ptr::copy_nonoverlapping(last, self.slot_ptr_mut(chunk, row), 1);
+                // Borrowing the hole's own chunk again would invalidate `hole`.
+                let last = if chunk == last_chunk {
+                    hole.sub(row).add(last_row).cast_const()
+                } else {
+                    self.slot_ptr(last_chunk, last_row)
+                };
+                ptr::copy_nonoverlapping(last, hole, 1);
             }
             removed
         };
