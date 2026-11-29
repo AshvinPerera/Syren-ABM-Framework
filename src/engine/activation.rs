@@ -191,39 +191,135 @@ pub(crate) fn with_activation_context<R>(context: ActivationContext, f: impl FnO
 /// Logical position of the code running on a thread, used to order deferred
 /// commands and messages independently of thread scheduling.
 ///
-/// Layout, most significant first: system id (16 bits), the index of the
-/// query within the system's run (16 bits), and a slot (32 bits). Slot `0`
-/// is the system body between queries; slot `ordinal + 1` is the work block
-/// with that global ordinal inside the query. Sorting by the key therefore
-/// orders items by system id, then by query, then by data position, and the
-/// order of items sharing a key is the program order of the one thread that
-/// produced them.
-pub(crate) type OrderKey = u64;
+/// `key` holds, most significant first, the scope (`0` outside any system,
+/// system id + 1 inside one; 17 bits), the index of the query within that
+/// scope (23 bits), and a slot (24 bits). Slot `0` is the code between
+/// queries; slot `ordinal + 1` is the work block with that global ordinal.
+///
+/// `sub` refines a position inside a block when the block's closure issues
+/// queries itself: the index of the nested query (32 bits) and its own slot
+/// (32 bits), with the same meaning as in `key`.
+///
+/// Positions compare in program order, so sorting items by position orders
+/// them by scope, query and data block; items sharing a position keep the
+/// program order of the one thread that produced them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct OrderKey {
+    key: u64,
+    sub: u64,
+}
 
-/// Builds an [`OrderKey`].
-#[inline]
-pub(crate) fn order_key(
-    system_id: crate::engine::types::SystemID,
-    query: u32,
-    slot: u32,
-) -> OrderKey {
-    ((system_id as u64) << 48) | ((query.min(u16::MAX as u32) as u64) << 32) | slot as u64
+const SLOT_BITS: u32 = 24;
+const QUERY_BITS: u32 = 23;
+const SLOT_MASK: u64 = (1 << SLOT_BITS) - 1;
+const QUERY_MASK: u64 = (1 << QUERY_BITS) - 1;
+
+impl OrderKey {
+    #[inline]
+    fn new(scope: u64, query: u64, slot: u64) -> Self {
+        Self {
+            key: scope << (SLOT_BITS + QUERY_BITS)
+                | query.min(QUERY_MASK) << SLOT_BITS
+                | slot.min(SLOT_MASK),
+            sub: 0,
+        }
+    }
+
+    /// Position of a system's body before it issues `query`.
+    #[inline]
+    pub(crate) fn system_body(system_id: crate::engine::types::SystemID, query: u32) -> Self {
+        Self::new(u64::from(system_id) + 1, u64::from(query), 0)
+    }
+
+    /// `0` outside any system, otherwise system id + 1.
+    #[inline]
+    fn scope(self) -> u64 {
+        self.key >> (SLOT_BITS + QUERY_BITS)
+    }
+
+    /// Whether this position belongs to `system_id`.
+    #[inline]
+    pub(crate) fn is_in_system(self, system_id: crate::engine::types::SystemID) -> bool {
+        self.scope() == u64::from(system_id) + 1
+    }
+
+    /// Whether this position is outside every system and query block.
+    #[inline]
+    pub(crate) fn is_outside(self) -> bool {
+        self.scope() == 0 && !self.in_block()
+    }
+
+    /// Whether this position is inside a query block.
+    #[inline]
+    pub(crate) fn in_block(self) -> bool {
+        self.key & SLOT_MASK != 0
+    }
+
+    /// Whether this position is inside a block of a nested query.
+    #[inline]
+    pub(crate) fn in_nested_block(self) -> bool {
+        self.sub & u64::from(u32::MAX) != 0
+    }
+
+    /// Position of block `ordinal` of a query issued here. Inside a block
+    /// the query is nested and refines the outer block's position.
+    #[inline]
+    pub(crate) fn block(self, ordinal: usize) -> Self {
+        let slot = ordinal as u64 + 1;
+        if self.in_block() {
+            Self {
+                key: self.key,
+                sub: self.sub | slot.min(u64::from(u32::MAX)),
+            }
+        } else {
+            Self {
+                key: self.key | slot.min(SLOT_MASK),
+                sub: 0,
+            }
+        }
+    }
+
+    /// Position right after a query issued here.
+    #[inline]
+    pub(crate) fn after_query(self) -> Self {
+        if self.in_block() {
+            let nested = (self.sub >> 32).saturating_add(1).min(u64::from(u32::MAX));
+            Self {
+                key: self.key,
+                sub: nested << 32,
+            }
+        } else {
+            let query = (self.key >> SLOT_BITS) & QUERY_MASK;
+            Self::new(self.scope(), query + 1, 0)
+        }
+    }
 }
 
 thread_local! {
-    static CURRENT_ORDER_KEY: std::cell::Cell<OrderKey> = const { std::cell::Cell::new(0) };
+    static CURRENT_ORDER_KEY: std::cell::Cell<OrderKey> =
+        const { std::cell::Cell::new(OrderKey { key: 0, sub: 0 }) };
 }
 
-/// Returns the calling thread's current [`OrderKey`] (`0` outside any system).
+/// Returns the calling thread's current [`OrderKey`].
 #[inline]
 pub(crate) fn current_order_key() -> OrderKey {
     CURRENT_ORDER_KEY.with(std::cell::Cell::get)
 }
 
-/// Replaces the calling thread's [`OrderKey`] and returns the previous one.
+/// Moves the calling thread to `key`.
 #[inline]
-pub(crate) fn replace_order_key(key: OrderKey) -> OrderKey {
-    CURRENT_ORDER_KEY.with(|cell| cell.replace(key))
+pub(crate) fn set_order_key(key: OrderKey) {
+    CURRENT_ORDER_KEY.with(|cell| cell.set(key));
+}
+
+/// Restarts the position of code running outside every system; called once
+/// its staged commands have been collected.
+pub(crate) fn reset_outside_position() {
+    CURRENT_ORDER_KEY.with(|cell| {
+        if cell.get().is_outside() {
+            cell.set(OrderKey::default());
+        }
+    });
 }
 
 /// Runs `f` with `key` installed as the calling thread's [`OrderKey`],

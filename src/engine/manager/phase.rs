@@ -76,6 +76,33 @@ impl Drop for PhaseRead<'_> {
     }
 }
 
+/// Marks the calling thread as running inside the read phase of `world` while
+/// it executes a block of one of that world's queries; restores the thread's
+/// previous state on drop.
+///
+/// The query that owns the block holds the phase for at least the block's
+/// whole execution, so nested reads and command staging on this thread need
+/// no lock of their own.
+pub(super) struct BlockPhase {
+    previous: (usize, usize),
+}
+
+impl BlockPhase {
+    #[inline]
+    pub(super) fn enter(world: usize) -> Self {
+        Self {
+            previous: READ_DEPTH.with(|depth| depth.replace((world, 1))),
+        }
+    }
+}
+
+impl Drop for BlockPhase {
+    #[inline]
+    fn drop(&mut self) {
+        READ_DEPTH.with(|depth| depth.set(self.previous));
+    }
+}
+
 thread_local! {
     /// Address of the world whose exclusive phase this thread holds.
     static WRITE_HELD: Cell<usize> = const { Cell::new(0) };

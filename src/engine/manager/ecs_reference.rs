@@ -42,8 +42,8 @@ use parking_lot::ArcRwLockReadGuard;
 use parking_lot::RawRwLock;
 
 use crate::engine::activation::{
-    current_activation_context, current_order_key, current_run_context, order_key,
-    replace_order_key, RunContext, SystemContext,
+    current_activation_context, current_order_key, current_run_context, set_order_key,
+    ActivationOrder, OrderKey, RunContext, SystemContext,
 };
 use crate::engine::borrow::BorrowGuard;
 use crate::engine::boundary::BoundaryResource;
@@ -96,10 +96,10 @@ impl<'a> ECSReference<'a> {
         self.manager.apply_deferred_commands_with_events()
     }
 
-    /// Discards every deferred command that has not been applied yet.
+    /// Discards the deferred commands of `systems` that have not been applied.
     #[inline]
-    pub(crate) fn discard_deferred_commands(&self) {
-        self.manager.discard_deferred_commands();
+    pub(crate) fn discard_deferred_commands(&self, systems: &[crate::engine::types::SystemID]) {
+        self.manager.discard_deferred_commands(systems);
     }
 
     /// Executes a closure with **exclusive access** to the ECS world.
@@ -121,16 +121,17 @@ impl<'a> ECSReference<'a> {
         f(data)
     }
 
-    /// Order key for a command or message issued here, outside any block.
+    /// Position of the calling thread, for ordering what it issues.
     #[inline]
-    fn current_key(&self) -> u64 {
+    fn current_key(&self) -> OrderKey {
+        let current = current_order_key();
         match self.context {
-            // On a thread without a published position (a thread the system
-            // spawned), use the system's current between-queries position.
-            Some(ctx) if current_order_key() == 0 => {
-                order_key(ctx.run.system_id, ctx.peek_query(), 0)
+            // A thread the system spawned has no position of its own; it uses
+            // the system's position between queries.
+            Some(ctx) if current.is_outside() => {
+                OrderKey::system_body(ctx.run.system_id, ctx.peek_query())
             }
-            _ => current_order_key(),
+            _ => current,
         }
     }
 
@@ -244,8 +245,8 @@ impl<'a> ECSReference<'a> {
             return Ok(());
         };
         let allowed = match kind {
-            AccessKind::Write => write.has(component_id),
-            AccessKind::Read => write.has(component_id) || read.has(component_id),
+            AccessKind::Write => write.try_has(component_id)?,
+            AccessKind::Read => write.try_has(component_id)? || read.try_has(component_id)?,
         };
         if allowed {
             Ok(())
@@ -272,30 +273,38 @@ impl<'a> ECSReference<'a> {
     /// Runs one query: access check, iteration scope, phase, borrows, plan,
     /// then `body` over the plan. After the query the calling thread's order
     /// key moves past it, so later commands sort after the query's.
+    ///
+    /// `shuffled` applies the system's activation order; reductions always
+    /// visit storage order. A query issued inside a block of another query is
+    /// nested: its commands and messages are ordered inside that block.
     fn run_query<R>(
         &self,
         query: &BuiltQuery,
         with_entities: bool,
+        shuffled: bool,
         body: impl FnOnce(&super::query_executor::Plan<'_>) -> ECSResult<R>,
     ) -> ECSResult<R> {
         self.check_access(query)?;
-        let (ctx, system) = match self.context {
-            Some(c) => (
-                QueryContext {
-                    activation: c.activation,
-                    system_id: c.run.system_id,
-                    query: c.next_query(),
-                },
-                true,
-            ),
-            None => (
-                QueryContext {
-                    activation: current_activation_context(),
-                    system_id: current_run_context().system_id,
-                    query: 0,
-                },
-                false,
-            ),
+        let issued_at = self.current_key();
+        let mut activation = match self.context {
+            Some(c) => c.activation,
+            None => current_activation_context(),
+        };
+        if !shuffled {
+            activation.order = ActivationOrder::Sequential;
+        }
+        let position = match self.context {
+            // Queries of a system take the next index of the system's run,
+            // also on threads the system spawned.
+            Some(c) if !issued_at.in_block() => {
+                OrderKey::system_body(c.run.system_id, c.next_query())
+            }
+            _ => issued_at,
+        };
+        let ctx = QueryContext {
+            activation,
+            position,
+            world: self.manager as *const ECSManager as usize,
         };
         // The iteration counter is raised before the phase lock is taken, so
         // a structural mutation can never start between the two.
@@ -307,8 +316,14 @@ impl<'a> ECSReference<'a> {
         let data = unsafe { self.manager.data_ref_unchecked(&_phase) };
         let plan = data.plan_query(query, ctx, with_entities)?;
         let result = body(&plan);
-        if system {
-            replace_order_key(order_key(ctx.system_id, ctx.query.saturating_add(1), 0));
+        // Later code on this thread comes after the query. Threads a system
+        // spawned keep no position of their own.
+        let owns_position = match self.context {
+            Some(c) => current_order_key().is_in_system(c.run.system_id),
+            None => true,
+        };
+        if (issued_at.in_block() || owns_position) && !issued_at.in_nested_block() {
+            set_order_key(position.after_query());
         }
         result
     }
@@ -330,7 +345,7 @@ impl<'a> ECSReference<'a> {
         query: BuiltQuery,
         f: impl Fn(&[&[u8]], &mut [&mut [u8]]) + Send + Sync,
     ) -> ECSResult<()> {
-        self.run_query(&query, false, |plan| {
+        self.run_query(&query, false, true, |plan| {
             plan.drive(|_, rows| {
                 rows.for_each_row(|_, r, w| {
                     f(r, w);
@@ -356,7 +371,7 @@ impl<'a> ECSReference<'a> {
         query: BuiltQuery,
         f: impl Fn(&[&[u8]], &mut [&mut [u8]]) -> ECSResult<()> + Send + Sync,
     ) -> ECSResult<()> {
-        self.run_query(&query, false, |plan| {
+        self.run_query(&query, false, true, |plan| {
             plan.drive(|_, rows| rows.for_each_row(|_, r, w| f(r, w)))
         })
     }
@@ -375,7 +390,7 @@ impl<'a> ECSReference<'a> {
         query: BuiltQuery,
         f: impl Fn(&[Entity], &[&[u8]], &mut [&mut [u8]]) + Send + Sync,
     ) -> ECSResult<()> {
-        self.run_query(&query, true, |plan| {
+        self.run_query(&query, true, true, |plan| {
             plan.drive(|_, rows| {
                 rows.for_each_row(|e, r, w| {
                     f(e, r, w);
@@ -398,7 +413,7 @@ impl<'a> ECSReference<'a> {
         query: BuiltQuery,
         f: impl Fn(&[Entity], &[&[u8]], &mut [&mut [u8]]) -> ECSResult<()> + Send + Sync,
     ) -> ECSResult<()> {
-        self.run_query(&query, true, |plan| {
+        self.run_query(&query, true, true, |plan| {
             plan.drive(|_, rows| rows.for_each_row(|e, r, w| f(e, r, w)))
         })
     }
@@ -427,7 +442,7 @@ impl<'a> ECSReference<'a> {
         if !query.write_ids().is_empty() {
             return Err(InternalViolation::ReduceWritesNotAllowed.into());
         }
-        self.run_query(&query, false, |plan| {
+        self.run_query(&query, false, false, |plan| {
             Ok(plan.reduce(init, fold_chunk, combine))
         })
     }
@@ -463,7 +478,7 @@ impl ECSReference<'_> {
         F: for<'i> Fn(P::Item<'i>) + Send + Sync,
     {
         P::validate(&query)?;
-        self.run_query(&query, false, |plan| {
+        self.run_query(&query, false, true, |plan| {
             plan.drive(|_, rows| {
                 // SAFETY: the typed query was validated against its stored
                 // TypeIds, and the plan validated those against the columns.
@@ -496,7 +511,7 @@ impl ECSReference<'_> {
         F: for<'i> Fn(P::Item<'i>) -> ECSResult<()> + Send + Sync,
     {
         P::validate(&query)?;
-        self.run_query(&query, false, |plan| {
+        self.run_query(&query, false, true, |plan| {
             plan.drive(|_, rows| match rows {
                 // SAFETY: as in `for_each`.
                 BlockRows::Contiguous { reads, writes, .. } => unsafe {
@@ -518,7 +533,7 @@ impl ECSReference<'_> {
         F: for<'i> Fn(P::EntityItem<'i>) + Send + Sync,
     {
         P::validate(&query)?;
-        self.run_query(&query, true, |plan| {
+        self.run_query(&query, true, true, |plan| {
             plan.drive(|_, rows| {
                 rows.for_each_row(|e, r, w| {
                     // SAFETY: as in `for_each`; `e` is row-aligned.
@@ -536,7 +551,7 @@ impl ECSReference<'_> {
         F: for<'i> Fn(P::EntityItem<'i>) -> ECSResult<()> + Send + Sync,
     {
         P::validate(&query)?;
-        self.run_query(&query, true, |plan| {
+        self.run_query(&query, true, true, |plan| {
             plan.drive(|_, rows| {
                 rows.for_each_row(|e, r, w| {
                     // SAFETY: as in `for_each`; `e` is row-aligned.

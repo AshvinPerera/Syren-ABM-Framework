@@ -34,14 +34,15 @@ use parking_lot::RwLockWriteGuard;
 
 use smallvec::SmallVec;
 
-use crate::engine::activation::{order_key, with_order_key, ActivationContext, ActivationOrder};
+use crate::engine::activation::{with_order_key, ActivationContext, ActivationOrder, OrderKey};
 use crate::engine::archetype::Archetype;
 use crate::engine::entity::Entity;
 use crate::engine::error::{AccessKind, ECSError, ExecutionError};
 use crate::engine::query::{BuiltQuery, QueryComponent};
 use crate::engine::random::splitmix64;
 use crate::engine::storage::TypeErasedAttribute;
-use crate::engine::types::{ArchetypeID, ChunkID, ComponentID, SystemID, CHUNK_CAP};
+use super::phase::BlockPhase;
+use crate::engine::types::{ArchetypeID, ChunkID, ComponentID, CHUNK_CAP};
 
 #[cfg(feature = "gpu")]
 use crate::engine::dirty::{DirtyChunks, Entry};
@@ -65,20 +66,28 @@ const _: () = assert!(CHUNK_CAP.is_multiple_of(REDUCTION_BLOCK_ROWS));
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct QueryContext {
     pub(crate) activation: ActivationContext,
-    pub(crate) system_id: SystemID,
-    /// Index of this query within the calling system's run.
-    pub(crate) query: u32,
+    /// Position the query was issued at.
+    pub(crate) position: OrderKey,
+    /// Address of the world, identifying whose read phase the blocks run in.
+    pub(crate) world: usize,
 }
 
 impl QueryContext {
+    /// Whether the query runs on the calling thread alone. A query nested two
+    /// levels deep shares its block's position, so its program order is the
+    /// only order its commands have.
+    fn is_inline(&self) -> bool {
+        self.position.in_nested_block()
+    }
+
     /// Order key of the block with `ordinal`.
     #[inline]
-    fn block_key(&self, ordinal: usize) -> u64 {
-        order_key(
-            self.system_id,
-            self.query,
-            (ordinal as u32).saturating_add(1),
-        )
+    fn block_key(&self, ordinal: usize) -> OrderKey {
+        if self.is_inline() {
+            self.position
+        } else {
+            self.position.block(ordinal)
+        }
     }
 }
 
@@ -485,6 +494,14 @@ fn shuffle<T>(values: &mut [T], seed: u64) {
 }
 
 impl Plan<'_> {
+    /// Groups the blocks into tasks for the current pool.
+    fn tasks(&self) -> SmallVec<[std::ops::Range<usize>; 64]> {
+        if self.ctx.is_inline() {
+            return std::iter::once(0..self.blocks.len()).collect();
+        }
+        pack(&self.blocks, rayon::current_num_threads().max(1))
+    }
+
     /// Runs `visit` over block `index`, with that block's order key installed.
     #[inline]
     fn run_block<R>(&self, index: usize, visit: impl FnOnce(usize, BlockRows<'_, '_>) -> R) -> R {
@@ -504,6 +521,7 @@ impl Plan<'_> {
         };
         let read_base = &view.reads[chunk * self.n_reads..(chunk + 1) * self.n_reads];
         let write_base = &view.writes[chunk * self.n_writes..(chunk + 1) * self.n_writes];
+        let _phase = BlockPhase::enter(self.ctx.world);
         with_order_key(self.ctx.block_key(index), || {
             if self.shuffled_rows {
                 return visit(
@@ -555,7 +573,7 @@ impl Plan<'_> {
         &self,
         visit: impl Fn(usize, BlockRows<'_, '_>) -> Result<(), ECSError> + Sync,
     ) -> Result<(), ECSError> {
-        let tasks = pack(&self.blocks, rayon::current_num_threads().max(1));
+        let tasks = self.tasks();
         let lowest_failure = AtomicUsize::new(usize::MAX);
         let latched: Mutex<Option<(usize, ECSError)>> = Mutex::new(None);
         let run_task = |range: std::ops::Range<usize>| {
@@ -599,7 +617,7 @@ impl Plan<'_> {
         fold: impl Fn(&mut R, &[&[u8]], usize) + Sync,
         combine: impl Fn(&mut R, R),
     ) -> R {
-        let tasks = pack(&self.blocks, rayon::current_num_threads().max(1));
+        let tasks = self.tasks();
         let mut partials: Vec<Option<R>> = (0..self.blocks.len()).map(|_| None).collect();
         let fold_block = |index: usize, slot: &mut Option<R>| {
             let mut acc = init();

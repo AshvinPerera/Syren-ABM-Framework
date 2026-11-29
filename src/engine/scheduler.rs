@@ -22,8 +22,8 @@ use std::fmt;
 use rayon::prelude::*;
 
 use crate::engine::activation::{
-    order_key, with_activation_context, with_order_key, with_run_context, ActivationContext,
-    ActivationOrder, RunContext, SystemContext,
+    with_activation_context, with_order_key, with_run_context, ActivationContext, ActivationOrder,
+    OrderKey, RunContext, SystemContext,
 };
 use crate::engine::boundary::BoundaryChannelProfile;
 use crate::engine::commands::CommandEvents;
@@ -1027,7 +1027,7 @@ impl Scheduler {
                         let context = SystemContext::new(activation, run_context, declared);
                         let result = with_run_context(run_context, || {
                             with_activation_context(activation, || {
-                                with_order_key(order_key(id, 0, 0), || {
+                                with_order_key(OrderKey::system_body(id, 0), || {
                                     sys.run(ecs.with_context(&context))
                                 })
                             })
@@ -1049,7 +1049,12 @@ impl Scheduler {
                             .unwrap_or(Ok(())),
                     };
                     if let Err(error) = outcome {
-                        ecs.discard_deferred_commands();
+                        let ids: Vec<SystemID> = stage
+                            .system_indices
+                            .iter()
+                            .map(|&i| self.systems[i].id())
+                            .collect();
+                        ecs.discard_deferred_commands(&ids);
                         return Err(error);
                     }
                 }

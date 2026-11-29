@@ -63,14 +63,14 @@ use parking_lot::RwLock as ResourceLock;
 use super::data::ECSData;
 use super::ecs_reference::ECSReference;
 use super::phase::{PhaseRead, PhaseWrite};
-use crate::engine::activation::OrderKey;
+use crate::engine::activation::{reset_outside_position, OrderKey};
 use crate::engine::borrow::BorrowTracker;
 use crate::engine::boundary::{BoundaryChannelProfile, BoundaryContext, BoundaryResource};
 use crate::engine::commands::{Command, CommandEvents};
 use crate::engine::component::ComponentRegistry;
 use crate::engine::error::{ECSError, ECSResult, ExecutionError};
 use crate::engine::scheduler::Scheduler;
-use crate::engine::types::{BoundaryID, ChannelID};
+use crate::engine::types::{BoundaryID, ChannelID, SystemID};
 use crate::engine::worker_stage::WorkerSlots;
 
 /// Per-resource lock used to serialise lifecycle writes against system
@@ -109,9 +109,22 @@ impl CommandStage {
         self.commands.push(command);
     }
 
-    fn clear(&mut self) {
-        self.commands.clear();
-        self.runs.clear();
+    /// Moves the commands issued by `systems` into `out`.
+    fn take_systems(&mut self, systems: &[SystemID], out: &mut Vec<Command>) {
+        let runs = std::mem::take(&mut self.runs);
+        let total = self.commands.len();
+        let mut commands = std::mem::take(&mut self.commands).into_iter();
+        for (r, &(key, user, start)) in runs.iter().enumerate() {
+            let end = runs.get(r + 1).map_or(total, |next| next.2);
+            let run = commands.by_ref().take(end - start);
+            if systems.iter().any(|&id| key.is_in_system(id)) {
+                out.extend(run);
+            } else {
+                for command in run {
+                    self.push(key, user, command);
+                }
+            }
+        }
     }
 }
 
@@ -355,20 +368,18 @@ impl ECSManager {
         user: u64,
         command: Command,
     ) -> ECSResult<()> {
-        // Slot `0` of an order key is "not inside a query block". Inside a
-        // block, the query that runs it holds the read phase for the block's
-        // whole lifetime, so no drain can run. A thread inside
-        // `with_exclusive` already excludes every drain. Elsewhere the read
-        // phase is taken (re-entrantly) for the push.
+        // Inside a query block, or in a system body already holding it, the
+        // read phase is re-entered without locking. A thread inside
+        // `with_exclusive` already excludes every drain.
         let world = self as *const Self as usize;
-        let _phase = if key as u32 == 0 && !PhaseWrite::held_by_current_thread(world) {
-            Some(self.phase_read()?)
-        } else {
+        let _phase = if PhaseWrite::held_by_current_thread(world) {
             None
+        } else {
+            Some(self.phase_read()?)
         };
-        // SAFETY: a drain needs the exclusive phase, which is excluded by the
-        // read phase (held above, or by the running query) or held by this
-        // thread itself; the push does not re-enter the slot table.
+        // SAFETY: a drain needs this world's exclusive phase, which is
+        // excluded by its read phase (held above) or held by this thread
+        // itself; the push does not re-enter the slot table.
         self.deferred
             .with_local(|stage| stage.push(key, user, command));
         Ok(())
@@ -411,21 +422,24 @@ impl ECSManager {
         for (_, _, s, start, end) in segments {
             out.extend(taken[s][start..end].iter_mut().filter_map(Option::take));
         }
+        reset_outside_position();
         Ok(out)
     }
 
-    /// Discards every staged and leftover command.
-    pub(super) fn discard_deferred_commands(&self) {
-        if let Ok(_phase) = self.try_phase_write() {
-            self.pending
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clear();
-            for stage in self.deferred.all_ptrs() {
-                // SAFETY: exclusive phase held; see `take_staged_commands`.
-                unsafe { (*stage).clear() };
-            }
+    /// Discards the staged commands of `systems`; everything else stays
+    /// queued.
+    pub(super) fn discard_deferred_commands(&self, systems: &[SystemID]) {
+        let Ok(_phase) = self.try_phase_write() else {
+            return;
+        };
+        // Dropped after every slot reference is gone: a command's payload may
+        // run arbitrary drop glue.
+        let mut discarded: Vec<Command> = Vec::new();
+        for stage in self.deferred.all_ptrs() {
+            // SAFETY: exclusive phase held; see `take_staged_commands`.
+            unsafe { (*stage).take_systems(systems, &mut discarded) };
         }
+        drop(discarded);
     }
 
     // -------------------------------------------------------------------------
