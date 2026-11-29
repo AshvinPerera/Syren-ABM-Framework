@@ -858,15 +858,24 @@ pub fn synthetic_population(
     // aggregate rates are hit exactly while household composition (single
     // earner, dual earner, pensioner-only, ...) varies.
     let mut status_pool: Vec<u8> = Vec::with_capacity(population as usize);
-    status_pool.extend(std::iter::repeat(LABOUR_EMPLOYED).take(employed_total as usize));
-    status_pool.extend(std::iter::repeat(LABOUR_UNEMPLOYED).take(unemployed_total as usize));
-    status_pool.extend(std::iter::repeat(LABOUR_INACTIVE).take(inactive_total as usize));
+    status_pool.extend(std::iter::repeat_n(
+        LABOUR_EMPLOYED,
+        employed_total as usize,
+    ));
+    status_pool.extend(std::iter::repeat_n(
+        LABOUR_UNEMPLOYED,
+        unemployed_total as usize,
+    ));
+    status_pool.extend(std::iter::repeat_n(
+        LABOUR_INACTIVE,
+        inactive_total as usize,
+    ));
     rng.shuffle(&mut status_pool);
     // A shuffled pool of firm ids (each firm repeated `firm.employees` times)
     // assigns every employed slot to a firm, hitting each firm's headcount.
     let mut firm_pool: Vec<u32> = Vec::with_capacity(employed_total as usize);
     for firm in &firms {
-        firm_pool.extend(std::iter::repeat(firm.id).take(firm.employees as usize));
+        firm_pool.extend(std::iter::repeat_n(firm.id, firm.employees as usize));
     }
     rng.shuffle(&mut firm_pool);
     let firm_sector_of = |id: u32| -> u8 { firms[id as usize].sector };

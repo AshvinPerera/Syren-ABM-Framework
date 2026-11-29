@@ -2199,9 +2199,9 @@ fn credit_market_system(
         // by the expected price `(1 + pi^CPI) P_s(t-1)`. Emitting the nominal
         // budget as a quantity counted the price level twice.
         for (household, demand) in households.iter().zip(household_demands.iter()) {
-            for s in 0..SECTORS {
+            for (s, sector_price) in previous_sector_prices.iter().enumerate() {
                 let deflator = ((1.0 + state.forecast.predicted_cpi_inflation)
-                    * previous_sector_prices[s].max(1e-9))
+                    * sector_price.max(1e-9))
                 .max(1e-9);
                 let consumption_real = demand.consumption_target[s] / deflator;
                 let investment_real = demand.investment_target[s] / deflator;
@@ -2616,10 +2616,13 @@ fn goods_market_system(
         let mut row_sector_price = [1.0f64; SECTORS];
         let row_seller_id = rows.first().map(|row| row.id).unwrap_or(0);
         for row in &rows {
-            for s in 0..SECTORS {
-                row_supply_real[s] += row.import_supply_real_by_sector[s];
-                row_sector_price[s] = row.sector_prices[s];
+            for (supply, offered) in row_supply_real
+                .iter_mut()
+                .zip(row.import_supply_real_by_sector)
+            {
+                *supply += offered;
             }
+            row_sector_price = row.sector_prices;
         }
         let mut realised_import_nominal = [0.0f64; SECTORS];
         let mut realised_import_real = [0.0f64; SECTORS];
@@ -3087,7 +3090,7 @@ fn realised_accounting_system(
             // the A.15 "changes in stocks" block -- matches A.86 exactly
             // including its positive_part clip, unlike a notional `m*Y`.
             let mut firm_intermediate_stock_change = 0.0f64;
-            for s in 0..SECTORS {
+            for (s, sector_price) in previous_prices.iter().enumerate() {
                 let m_before = stocks.intermediate_stock[s];
                 // A.86: stock is drawn down by what production *consumed*,
                 // `m_{s's} * Y_f(t)`, not by what the firm sold. Using
@@ -3098,7 +3101,7 @@ fn realised_accounting_system(
                         + realised.realised_intermediate[s],
                 );
                 firm_intermediate_stock_change +=
-                    previous_prices[s] * (stocks.intermediate_stock[s] - m_before);
+                    sector_price * (stocks.intermediate_stock[s] - m_before);
                 let installed_capital = baseline.capital_to_install[s];
                 // A.87: K_fs'(t) = [K_fs'(t-1) - d_{s's} Y_f(t) + K~(t-T^KD)]^+
                 //
