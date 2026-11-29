@@ -109,8 +109,7 @@ calibrated numbers after upgrading.
   dead, and dead entities in `DespawnBatchTagged`, no longer abort the drain;
   they are counted in `CommandEvents::stale`.
 - **Removing an entity's last component** despawns it and reports a
-  `DespawnEvent`, per entity and in `RemoveComponentBatch` (where it used to be
-  an error).
+  `DespawnEvent`, per entity and in `RemoveComponentBatch` (an error in 0.6.0).
 - **`RemoveComponentBatch` is atomic:** a dead or duplicate entity in any
   archetype group fails the command before anything changes.
 - **A failing stage** reports the error of the lowest system id and discards
@@ -149,17 +148,17 @@ calibrated numbers after upgrading.
 ### Performance
 
 - Queries plan rows across all matched archetypes and run them in one
-  parallel scope: 64 archetypes of 1,500 rows now scale 6.9× at 8 threads
-  (0.75× in 0.6.0).
+  parallel scope: 64 archetypes of 1,500 rows scale about 6.5-7× at 8 threads
+  (about 1× in 0.6.0).
 - Entity-aware queries borrow entity slices instead of copying them
-  (1M rows: 7.2× → 1.0× the cost of a plain query).
-- Per-entity `Spawn`/`Add`/`Remove` runs are applied as batches
-  (about 930/1690/1660 ns → 250/225/210 ns per entity).
+  (1M rows: the cost of a plain query, where 0.6.0 took at least 7× as long).
+- Per-entity `Spawn`/`Add`/`Remove` runs are applied as batches: about 300 ns
+  per entity, 1.2× (spawn) to 2.5× or more (add, remove) faster than 0.6.0.
 - Targeted message finalisation uses a radix sort and a sorted recipient
-  list (1M messages to 100k recipients: 389 ms → 38 ms); bucket and spatial
+  list (1M messages to 100k recipients: 205 → 19 ms); bucket and spatial
   finalisation evaluate keys once and use a parallel counting sort above 64k
   messages. Channels finalised at the same boundary are processed in parallel.
-- `emit` no longer looks up a global registry per message (20 → 5 ns).
+- `emit` no longer looks up a global registry per message (39 → 8 ns).
 - `ShuffleFull` builds each chunk's permutation once per query.
 - Column storage starts small and grows to full chunks, and an emptied
   column keeps one chunk for reuse: 60 one-entity archetypes use 0.3 MiB
