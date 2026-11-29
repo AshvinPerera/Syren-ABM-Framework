@@ -1,7 +1,7 @@
 //! Errors produced while building a [`Model`](crate::model::Model).
 
 use crate::engine::error::ECSError;
-use crate::engine::types::ChannelID;
+use crate::engine::types::{ChannelID, SystemID};
 
 /// Errors that can occur during model construction.
 #[derive(Debug, thiserror::Error)]
@@ -66,6 +66,24 @@ pub enum ModelError {
         producer_scope: String,
         /// Scope consuming the channel.
         consumer_scope: String,
+    },
+
+    /// Two systems of one model, in different schedulers, have the same id.
+    #[error("system id {system_id} is used in scope {first_scope} and in scope {second_scope}")]
+    DuplicateSystemId {
+        /// The id.
+        system_id: SystemID,
+        /// Scope of the first system: a sub-scheduler's name or `root`.
+        first_scope: String,
+        /// Scope of the second system.
+        second_scope: String,
+    },
+
+    /// A nested model was built without a seed.
+    #[error("nested model {name} was built without a seed; use `ModelBuilder::with_seed`")]
+    NestedSeedNotSet {
+        /// Name of the nested model.
+        name: String,
     },
 
     /// Two sub-schedulers were registered with the same display name.

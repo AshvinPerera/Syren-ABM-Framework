@@ -9,8 +9,7 @@
 //! 1. Begin all boundary resources on the root ECS world.
 //! 2. Run shared sub-schedulers against the root ECS world, flushing agent
 //!    lifecycle hooks after each deferred-command drain.
-//! 3. Tick each isolated nested child model. After a child tick succeeds, run
-//!    its bridge into the parent before moving to the next child.
+//! 3. Tick each isolated nested child model and run its bridge into the parent.
 //! 4. Run the root scheduler.
 //! 5. Drain tail deferred commands, flush agent hooks, then end root
 //!    boundaries.
@@ -19,10 +18,14 @@ use std::any::Any;
 use std::fmt::Write;
 use std::sync::Arc;
 
+use rayon::prelude::*;
+
 use crate::agents::AgentRegistry;
+use crate::engine::activation::with_outside_context;
 use crate::engine::commands::Command;
 use crate::engine::commands::CommandEvents;
 use crate::engine::dot_export::DotExport;
+use crate::engine::error::{ECSError, ExecutionError};
 use crate::engine::manager::ECSManager;
 use crate::engine::manager::ECSReference;
 use crate::engine::plan_display::PlanDisplay;
@@ -46,7 +49,11 @@ pub struct Model {
     /// [`ModelBuilder::with_seed`]: crate::model::ModelBuilder::with_seed
     pub(crate) seed: u64,
     pub(crate) sub_schedulers: Vec<SubScheduler>,
+    pub(crate) has_explicit_seed: bool,
     pub(crate) nested_models: Vec<NestedModel>,
+    pub(crate) parallel_nested_models: bool,
+    /// Set while `tick` runs.
+    pub(crate) in_tick: bool,
     pub(crate) environment_boundary_id: BoundaryID,
     #[cfg(feature = "messaging")]
     pub(crate) message_boundary_id: BoundaryID,
@@ -67,73 +74,99 @@ impl Model {
         self.seed
     }
 
+    /// Whether the seed was set on the builder.
+    pub(crate) fn has_explicit_seed(&self) -> bool {
+        self.has_explicit_seed
+    }
+
     /// Runs one simulation tick.
     ///
     /// Nested models are isolated worlds. Each nested child completes its own
     /// `tick`, then its bridge writes any parent-facing effects, and only then
-    /// does the root scheduler run. This keeps child state evolution and
-    /// parent observation order deterministic.
+    /// does the root scheduler run (see
+    /// [`with_parallel_nested_models`](crate::model::ModelBuilder::with_parallel_nested_models)
+    /// for ticking children in parallel).
+    ///
+    /// # Errors
+    /// The first error of a system, child or bridge. A failed tick keeps the
+    /// effects of the stages that ran before the failure, does not advance
+    /// [`tick_count`](Self::tick_count), and can leave children at different
+    /// tick counts. Calling `tick` again runs the same tick number again, with
+    /// the same random numbers, on the state the failed tick left.
+    ///
+    /// [`ExecutionError::ReentrantTick`] if called from a bridge of this model
+    /// during its tick.
     pub fn tick(&mut self) -> ECSResult<()> {
         let _span = crate::span!("Model::tick", tick = self.tick_count);
+        if self.in_tick {
+            return Err(ECSError::from(ExecutionError::ReentrantTick));
+        }
+        let tick = TickInProgress::start(self);
+        with_outside_context(|| tick.model.run_tick())
+    }
+
+    fn run_tick(&mut self) -> ECSResult<()> {
         self.ecs.begin_tick()?;
+        let result = self.run_scopes();
+        let end_result = self.ecs.end_tick();
+        result.and(end_result)?;
+        self.tick_count += 1;
+        Ok(())
+    }
 
-        let tick_result = (|| {
-            for sub in &mut self.sub_schedulers {
-                let ecs = self.ecs.world_ref();
-                let agents = &mut self.agents;
-                let seed = sub.scheduler().global_seed();
-                sub.scheduler_mut().run_with_context_and_lifecycle_events(
-                    ecs,
-                    seed,
-                    self.tick_count,
-                    |events| Self::flush_agent_hooks(agents, ecs, events),
-                )?;
-            }
-
-            let mut nested_models = std::mem::take(&mut self.nested_models);
-            let nested_result: ECSResult<()> = (|| {
-                for nested in &mut nested_models {
-                    nested.tick_and_bridge(self)?;
-                }
-                Ok(())
-            })();
-            self.nested_models = nested_models;
-            nested_result?;
-
+    /// Sub-schedulers, nested models and the root scheduler, in this order.
+    fn run_scopes(&mut self) -> ECSResult<()> {
+        for sub in &mut self.sub_schedulers {
             let ecs = self.ecs.world_ref();
             let agents = &mut self.agents;
-            let seed = self.scheduler.global_seed();
-            self.scheduler.run_with_context_and_lifecycle_events(
+            sub.scheduler_mut().run_with_context_and_lifecycle_events(
                 ecs,
-                seed,
+                self.seed,
                 self.tick_count,
                 |events| Self::flush_agent_hooks(agents, ecs, events),
             )?;
-            match self.ecs.apply_deferred_commands_with_events() {
-                Ok(events) => {
-                    Self::flush_agent_hooks(&mut self.agents, self.ecs.world_ref(), &events)?;
-                    Ok(())
-                }
-                Err(failure) => {
-                    Self::flush_agent_hooks(
-                        &mut self.agents,
-                        self.ecs.world_ref(),
-                        &failure.events,
-                    )?;
-                    Err(failure.error)
-                }
-            }
-        })();
-
-        let end_result = self.ecs.end_tick();
-        match (tick_result, end_result) {
-            (Ok(()), Ok(())) => {
-                self.tick_count += 1;
-                Ok(())
-            }
-            (Err(error), _) => Err(error),
-            (Ok(()), Err(error)) => Err(error),
         }
+
+        self.tick_nested_models()?;
+
+        let ecs = self.ecs.world_ref();
+        let agents = &mut self.agents;
+        self.scheduler.run_with_context_and_lifecycle_events(
+            ecs,
+            self.seed,
+            self.tick_count,
+            |events| Self::flush_agent_hooks(agents, ecs, events),
+        )?;
+        match self.ecs.apply_deferred_commands_with_events() {
+            Ok(events) => Self::flush_agent_hooks(&mut self.agents, ecs, &events),
+            Err(failure) => {
+                Self::flush_agent_hooks(&mut self.agents, ecs, &failure.events)?;
+                Err(failure.error)
+            }
+        }
+    }
+
+    fn tick_nested_models(&mut self) -> ECSResult<()> {
+        if self.nested_models.is_empty() {
+            return Ok(());
+        }
+        let parallel = self.parallel_nested_models;
+        let mut taken = TakenNestedModels::take(self);
+        let TakenNestedModels { parent, models } = &mut taken;
+        if parallel {
+            let results: Vec<ECSResult<()>> =
+                models.par_iter_mut().map(NestedModel::tick).collect();
+            for (nested, result) in models.iter_mut().zip(results) {
+                result?;
+                nested.run_bridge(parent)?;
+            }
+        } else {
+            for nested in models {
+                nested.tick()?;
+                nested.run_bridge(parent)?;
+            }
+        }
+        Ok(())
     }
 
     fn flush_agent_hooks(
@@ -334,6 +367,44 @@ impl Model {
         }
         out.push_str("}\n");
         out
+    }
+}
+
+/// Marks a model as ticking; the mark is removed on drop, also on unwind.
+struct TickInProgress<'a> {
+    model: &'a mut Model,
+}
+
+impl<'a> TickInProgress<'a> {
+    fn start(model: &'a mut Model) -> Self {
+        model.in_tick = true;
+        Self { model }
+    }
+}
+
+impl Drop for TickInProgress<'_> {
+    fn drop(&mut self) {
+        self.model.in_tick = false;
+    }
+}
+
+/// The nested models of a parent, moved out so that bridges can borrow the
+/// parent; they are put back on drop, also on unwind.
+struct TakenNestedModels<'a> {
+    parent: &'a mut Model,
+    models: Vec<NestedModel>,
+}
+
+impl<'a> TakenNestedModels<'a> {
+    fn take(parent: &'a mut Model) -> Self {
+        let models = std::mem::take(&mut parent.nested_models);
+        Self { parent, models }
+    }
+}
+
+impl Drop for TakenNestedModels<'_> {
+    fn drop(&mut self) {
+        self.parent.nested_models = std::mem::take(&mut self.models);
     }
 }
 

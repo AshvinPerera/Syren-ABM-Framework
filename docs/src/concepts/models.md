@@ -25,8 +25,9 @@ let model = ModelBuilder::new()
 ```
 
 `build` freezes the component registry, validates that sub-scheduler names are
-unique and that channels are used within a consistent scope, and constructs the
-world.
+unique, that no system id is used in two scopes of the model, that nested models
+have a seed, and that channels are used within a consistent scope, and constructs
+the world.
 
 ## Sub-schedulers
 
@@ -45,7 +46,14 @@ A [`NestedModel`] is a fully separate child `Model` — its own world, environme
 agents, and seed — with an optional **bridge** closure. Each tick, a nested child
 completes its own `tick`, then its bridge writes parent-facing effects, and only
 then does the root scheduler run. Because a nested model is isolated, it keeps
-the seed configured by its own builder rather than the parent's.
+the seed configured by its own builder rather than the parent's. The child's
+builder must set one (`build` of the parent returns `NestedSeedNotSet`
+otherwise), and replicas that should differ need different seeds.
+
+`with_parallel_nested_models(true)` ticks all children in parallel and then runs
+their bridges in registration order. The results are the same as without it,
+unless a child fails (later children have then ticked) or children share state
+outside their models.
 
 Use a sub-scheduler to phase work within one world; use a nested model to compose
 a separate world whose interaction with the parent is limited to what the bridge

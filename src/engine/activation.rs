@@ -470,6 +470,21 @@ pub(crate) fn with_run_context<R>(context: RunContext, f: impl FnOnce() -> R) ->
     })
 }
 
+/// Runs `f` as code outside every system: the thread's run context, activation
+/// context and position are the defaults while `f` runs, and are restored
+/// afterwards (also on unwind).
+///
+/// A thread that waits inside one world's system can be given a task that
+/// drives another world.
+#[cfg(feature = "model")]
+pub(crate) fn with_outside_context<R>(f: impl FnOnce() -> R) -> R {
+    with_run_context(RunContext::default(), || {
+        with_activation_context(ActivationContext::default(), || {
+            with_position(ThreadPosition::default(), f)
+        })
+    })
+}
+
 #[cfg(test)]
 mod context_tests {
     use super::*;

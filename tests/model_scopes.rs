@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use syren::agents::AgentTemplate;
 use syren::model::{Model, ModelBuilder, NestedModel, SubScheduler};
 use syren::{
-    AccessSets, ComponentRegistry, DetRng, ECSError, ECSReference, ECSResult, ExecutionError,
-    FnSystem, System, SystemID,
+    AccessSets, ActivationOrder, Command, ComponentRegistry, DetRng, ECSError, ECSReference,
+    ECSResult, ExecutionError, FnSystem, System, SystemID,
 };
 
 fn system(
@@ -41,7 +41,6 @@ fn failing_once(fail: bool) -> Model {
 }
 
 #[test]
-#[ignore = "two systems of one model with one id draw identical random numbers"]
 fn a_system_id_may_be_used_in_one_scope_of_a_model_only() {
     let with_ids = |sub_id, root_id| {
         let mut sub = SubScheduler::new("sub");
@@ -56,7 +55,6 @@ fn a_system_id_may_be_used_in_one_scope_of_a_model_only() {
 }
 
 #[test]
-#[ignore = "nested models without a seed all use seed 0"]
 fn nested_models_need_a_seed_of_their_own() {
     let parent = |child: Model| {
         ModelBuilder::new()
@@ -76,7 +74,6 @@ fn nested_models_need_a_seed_of_their_own() {
 }
 
 #[test]
-#[ignore = "a panic in a child removes every nested model from its parent"]
 fn a_panicking_child_stays_in_its_parent() {
     let fail = AtomicBool::new(true);
     let child = ModelBuilder::new()
@@ -116,7 +113,6 @@ fn a_failed_child_tick_can_be_retried() {
 }
 
 #[test]
-#[ignore = "a bridge that ticks its parent runs the parent's systems twice"]
 fn a_bridge_cannot_tick_its_parent() {
     let runs = Arc::new(AtomicUsize::new(0));
     let runs_in_system = Arc::clone(&runs);
@@ -205,4 +201,163 @@ fn nested_models_with_different_seeds_draw_different_numbers() {
     model.tick().unwrap();
     let draws = draws.lock().unwrap();
     assert_ne!(draws[0], draws[1]);
+}
+
+/// Children that draw random numbers, change their population and report to
+/// their parent through a bridge.
+fn parent_with_children(parallel: bool) -> Vec<u64> {
+    #[derive(Clone, Copy, Default)]
+    struct Value(u64);
+
+    let child = |seed| {
+        let registry = Arc::new(RwLock::new(ComponentRegistry::new()));
+        let value = registry.write().unwrap().register::<Value>().unwrap();
+        let mut writes = AccessSets::default();
+        writes.write.set(value);
+        ModelBuilder::new()
+            .with_seed(seed)
+            .with_component_registry(registry)
+            .with_agent_template(
+                AgentTemplate::builder("x")
+                    .with_component::<Value>(value)
+                    .unwrap()
+                    .build(),
+            )
+            .unwrap()
+            .with_agent_population("x", value, vec![Value(0); 5_000])
+            .unwrap()
+            .with_system(FnSystem::new(0, "draw", writes, |ecs| {
+                let context = ecs.run_context();
+                let query = ecs.query()?.write::<Value>()?.build()?;
+                ecs.for_each_entity_w1::<Value>(query, move |entity, v| {
+                    let mut rng = DetRng::from_context(context, entity.to_raw());
+                    v.0 = v.0.rotate_left(5) ^ rng.next_u64();
+                    if v.0 % 64 == 0 {
+                        ecs.defer(Command::Despawn { entity }).unwrap();
+                    }
+                })
+            }))
+            .build()
+            .unwrap()
+    };
+    let mut builder = ModelBuilder::new().with_parallel_nested_models(parallel);
+    builder
+        .register_environment("log", Vec::<u64>::new())
+        .unwrap();
+    for seed in 1..=8 {
+        let nested =
+            NestedModel::new(format!("child{seed}"), child(seed)).with_bridge(|parent, child| {
+                let ecs = child.ecs().world_ref();
+                let query = ecs.query()?.read::<Value>()?.build()?;
+                let sum = ecs.reduce_read::<Value, u64>(
+                    query,
+                    || 0,
+                    |s, v| *s = s.wrapping_add(v.0),
+                    |s, o| *s = s.wrapping_add(o),
+                )?;
+                let env = parent.environment();
+                let mut log: Vec<u64> = env.get("log")?;
+                log.push(sum);
+                Ok(env.set("log", log)?)
+            });
+        builder = builder.with_nested_model(nested);
+    }
+    let mut model = builder.build().unwrap();
+    model.run(4).unwrap();
+    model.environment().get("log").unwrap()
+}
+
+#[test]
+fn nested_models_give_the_same_results_in_parallel_and_one_after_another() {
+    let expected = parent_with_children(false);
+    assert_eq!(expected.len(), 32);
+    for threads in [1, 2, 4, 8] {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        for parallel in [false, true] {
+            let log = pool.install(|| parent_with_children(parallel));
+            assert!(log == expected, "{threads} threads, parallel {parallel}");
+        }
+    }
+}
+
+#[test]
+fn a_failing_child_keeps_the_bridges_of_later_children_from_running() {
+    for parallel in [false, true] {
+        let bridged = Arc::new(Mutex::new(Vec::new()));
+        let mut builder = ModelBuilder::new().with_parallel_nested_models(parallel);
+        for (name, fail) in [("a", false), ("b", true), ("c", false)] {
+            let bridged = Arc::clone(&bridged);
+            let nested = NestedModel::new(name, failing_once(fail)).with_bridge(move |_, _| {
+                bridged.lock().unwrap().push(name);
+                Ok(())
+            });
+            builder = builder.with_nested_model(nested);
+        }
+        let mut model = builder.build().unwrap();
+        assert!(model.tick().is_err());
+        assert_eq!(*bridged.lock().unwrap(), ["a"]);
+        assert_eq!(model.nested_models().len(), 3);
+        let last = model.nested_models()[2].model().tick_count();
+        assert_eq!(last, u64::from(parallel));
+    }
+}
+
+/// The builder reaches the root scheduler's ordering and activation order.
+#[test]
+fn root_systems_can_be_ordered_and_shuffled() {
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let log = |id: SystemID| {
+        let order = Arc::clone(&order);
+        system(id, move |_| {
+            order.lock().unwrap().push(id);
+            Ok(())
+        })
+    };
+    let mut model = ModelBuilder::new()
+        .with_system(log(1))
+        .with_system(log(2))
+        .with_ordering(1, 2)
+        .build()
+        .unwrap();
+    model.tick().unwrap();
+    assert_eq!(*order.lock().unwrap(), [2, 1]);
+
+    let visits = |shuffle| {
+        let registry = Arc::new(RwLock::new(ComponentRegistry::new()));
+        let id = registry.write().unwrap().register::<u32>().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_by_system = Arc::clone(&seen);
+        let mut reads = AccessSets::default();
+        reads.read.set(id);
+        let mut builder = ModelBuilder::new()
+            .with_component_registry(registry)
+            .with_agent_template(
+                AgentTemplate::builder("x")
+                    .with_component::<u32>(id)
+                    .unwrap()
+                    .build(),
+            )
+            .unwrap()
+            .with_agent_population("x", id, (0..1_000u32).collect())
+            .unwrap()
+            .with_system(FnSystem::new(1, "visit", reads, move |ecs| {
+                let query = ecs.query()?.read::<u32>()?.build()?;
+                ecs.for_each_r1::<u32>(query, |v| seen_by_system.lock().unwrap().push(*v))
+            }));
+        if shuffle {
+            builder = builder.with_activation_order(1, ActivationOrder::ShuffleFull);
+        }
+        let mut model = builder.build().unwrap();
+        model.tick().unwrap();
+        let seen = seen.lock().unwrap().clone();
+        seen
+    };
+    assert!(visits(false).is_sorted());
+    let mut shuffled = visits(true);
+    assert!(!shuffled.is_sorted());
+    shuffled.sort_unstable();
+    assert!(shuffled == visits(false));
 }

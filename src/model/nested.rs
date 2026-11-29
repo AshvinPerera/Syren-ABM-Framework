@@ -30,6 +30,9 @@ impl NestedModel {
     }
 
     /// Installs a parent bridge that runs after the child model ticks.
+    ///
+    /// The bridge runs during the parent's tick: calling `tick` or `run` on the
+    /// parent returns [`ExecutionError::ReentrantTick`](crate::ExecutionError::ReentrantTick).
     pub fn with_bridge(
         mut self,
         bridge: impl FnMut(&mut Model, &Model) -> ECSResult<()> + Send + 'static,
@@ -56,11 +59,15 @@ impl NestedModel {
         &mut self.model
     }
 
-    pub(crate) fn tick_and_bridge(&mut self, parent: &mut Model) -> ECSResult<()> {
-        self.model.tick()?;
-        if let Some(bridge) = &mut self.bridge {
-            bridge(parent, &self.model)?;
+    pub(crate) fn tick(&mut self) -> ECSResult<()> {
+        self.model.tick()
+    }
+
+    /// Runs the bridge, if one is installed.
+    pub(crate) fn run_bridge(&mut self, parent: &mut Model) -> ECSResult<()> {
+        match &mut self.bridge {
+            Some(bridge) => bridge(parent, &self.model),
+            None => Ok(()),
         }
-        Ok(())
     }
 }
