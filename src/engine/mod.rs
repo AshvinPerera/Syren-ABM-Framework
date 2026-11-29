@@ -25,6 +25,7 @@ pub mod manager;
 pub mod plan_display;
 pub mod query;
 pub mod random;
+pub(crate) mod reachability;
 pub mod reduce;
 pub mod scheduler;
 pub mod storage;

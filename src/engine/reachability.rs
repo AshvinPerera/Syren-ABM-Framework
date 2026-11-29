@@ -1,13 +1,27 @@
-//! Reachability of a directed graph that grows one edge at a time.
+//! Reachability queries on a small directed graph.
 
-/// A square bit matrix with one row of bits per node.
-struct BitMatrix {
+/// A set of node indices.
+pub(crate) struct NodeSet {
+    words: Vec<u64>,
+}
+
+impl NodeSet {
+    /// Whether the set contains `node`.
+    #[inline]
+    pub(crate) fn contains(&self, node: usize) -> bool {
+        self.words[node / 64] >> (node % 64) & 1 != 0
+    }
+}
+
+/// The direct predecessors of every node, as one row of bits per node.
+pub(crate) struct Predecessors {
     words_per_row: usize,
     words: Vec<u64>,
 }
 
-impl BitMatrix {
-    fn new(nodes: usize) -> Self {
+impl Predecessors {
+    /// A graph of `nodes` nodes without edges.
+    pub(crate) fn new(nodes: usize) -> Self {
         let words_per_row = nodes.div_ceil(64);
         Self {
             words_per_row,
@@ -15,80 +29,42 @@ impl BitMatrix {
         }
     }
 
-    fn get(&self, row: usize, column: usize) -> bool {
-        self.words[row * self.words_per_row + column / 64] >> (column % 64) & 1 != 0
-    }
-
-    fn set(&mut self, row: usize, column: usize) {
-        self.words[row * self.words_per_row + column / 64] |= 1 << (column % 64);
-    }
-
-    fn row(&self, row: usize) -> &[u64] {
-        &self.words[row * self.words_per_row..][..self.words_per_row]
-    }
-
-    fn or_row(&mut self, row: usize, bits: &[u64]) {
-        let words = &mut self.words[row * self.words_per_row..][..self.words_per_row];
-        for (word, bits) in words.iter_mut().zip(bits) {
-            *word |= bits;
-        }
-    }
-}
-
-/// Indices of the set bits of `bits`.
-fn set_bits(bits: &[u64]) -> impl Iterator<Item = usize> + '_ {
-    bits.iter().enumerate().flat_map(|(i, &word)| {
-        std::iter::successors(Some(word), |&w| Some(w & w.wrapping_sub(1)))
-            .take_while(|&w| w != 0)
-            .map(move |w| i * 64 + w.trailing_zeros() as usize)
-    })
-}
-
-/// Transitive closure of a directed graph, kept up to date as edges are
-/// added.
-///
-/// A query is one bit test. Adding an edge between nodes that are already
-/// connected is free; otherwise it costs a row update for each newly connected
-/// ancestor and descendant. Cycles are allowed.
-pub(crate) struct Reachability {
-    /// Bit `b` of row `a`: a non-empty path leads from `a` to `b`.
-    descendants: BitMatrix,
-    /// The transpose of `descendants`.
-    ancestors: BitMatrix,
-}
-
-impl Reachability {
-    /// A graph of `nodes` nodes without edges.
-    pub(crate) fn new(nodes: usize) -> Self {
-        Self {
-            descendants: BitMatrix::new(nodes),
-            ancestors: BitMatrix::new(nodes),
-        }
-    }
-
-    /// Whether a non-empty path leads from `from` to `to`.
-    #[inline]
-    pub(crate) fn reaches(&self, from: usize, to: usize) -> bool {
-        self.descendants.get(from, to)
-    }
-
     /// Adds the edge `from -> to`.
+    #[inline]
     pub(crate) fn add_edge(&mut self, from: usize, to: usize) {
-        if self.reaches(from, to) {
-            return;
-        }
-        // Everything that reaches `from` now reaches `to` and beyond.
-        let mut sources = self.ancestors.row(from).to_vec();
-        sources[from / 64] |= 1 << (from % 64);
-        let mut targets = self.descendants.row(to).to_vec();
-        targets[to / 64] |= 1 << (to % 64);
+        self.words[to * self.words_per_row + from / 64] |= 1 << (from % 64);
+    }
 
-        for source in set_bits(&sources).filter(|&s| !self.descendants.get(s, to)) {
-            self.descendants.or_row(source, &targets);
+    /// Whether the edge `from -> to` exists.
+    #[inline]
+    pub(crate) fn has_edge(&self, from: usize, to: usize) -> bool {
+        self.words[to * self.words_per_row + from / 64] >> (from % 64) & 1 != 0
+    }
+
+    /// Every node from which a non-empty path leads to `node`.
+    ///
+    /// Costs one row of words per ancestor. Cycles are allowed.
+    pub(crate) fn ancestors(&self, node: usize) -> NodeSet {
+        let row = |node: usize| &self.words[node * self.words_per_row..][..self.words_per_row];
+        let mut found = vec![0u64; self.words_per_row];
+        let mut expanded = vec![0u64; self.words_per_row];
+        let mut next = Some(node);
+        while let Some(current) = next {
+            for (found, predecessors) in found.iter_mut().zip(row(current)) {
+                *found |= predecessors;
+            }
+            next = found
+                .iter()
+                .zip(&expanded)
+                .map(|(found, expanded)| found & !expanded)
+                .enumerate()
+                .find(|&(_, pending)| pending != 0)
+                .map(|(i, pending)| i * 64 + pending.trailing_zeros() as usize);
+            if let Some(next) = next {
+                expanded[next / 64] |= 1 << (next % 64);
+            }
         }
-        for target in set_bits(&targets).filter(|&t| !self.ancestors.get(t, from)) {
-            self.ancestors.or_row(target, &sources);
-        }
+        NodeSet { words: found }
     }
 }
 
@@ -97,7 +73,7 @@ mod tests {
     use super::*;
     use crate::engine::random::splitmix64;
 
-    fn searched(edges: &[(usize, usize)], from: usize, to: usize) -> bool {
+    fn search(edges: &[(usize, usize)], from: usize, to: usize) -> bool {
         let mut stack = vec![from];
         let mut seen = std::collections::HashSet::new();
         while let Some(node) = stack.pop() {
@@ -114,28 +90,30 @@ mod tests {
     }
 
     #[test]
-    fn matches_a_graph_search_on_random_graphs() {
+    fn ancestors_match_a_graph_search_on_random_graphs() {
         let mut random = 1u64;
         let mut draw = |below: usize| {
             random = splitmix64(random);
             (random % below as u64) as usize
         };
         for nodes in [1, 2, 7, 64, 65, 130] {
-            let mut graph = Reachability::new(nodes);
-            let mut edges = Vec::new();
-            for _ in 0..nodes {
-                let edge = (draw(nodes), draw(nodes));
-                edges.push(edge);
-                graph.add_edge(edge.0, edge.1);
-                if nodes < 64 || edges.len() % 32 == 0 {
+            for density in [1, 2] {
+                let mut graph = Predecessors::new(nodes);
+                let mut edges = Vec::new();
+                for _ in 0..nodes * density {
+                    let edge = (draw(nodes), draw(nodes));
+                    edges.push(edge);
+                    graph.add_edge(edge.0, edge.1);
+                }
+                for to in 0..nodes {
+                    let ancestors = graph.ancestors(to);
                     for from in 0..nodes {
-                        for to in 0..nodes {
-                            assert_eq!(
-                                graph.reaches(from, to),
-                                searched(&edges, from, to),
-                                "{from} -> {to} with {edges:?}"
-                            );
-                        }
+                        assert_eq!(graph.has_edge(from, to), edges.contains(&(from, to)));
+                        assert_eq!(
+                            ancestors.contains(from),
+                            search(&edges, from, to),
+                            "{from} -> {to} with {edges:?}"
+                        );
                     }
                 }
             }

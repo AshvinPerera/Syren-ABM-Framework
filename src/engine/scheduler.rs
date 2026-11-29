@@ -31,6 +31,7 @@ use crate::engine::commands::CommandEvents;
 use crate::engine::component::or_signature_in_place;
 use crate::engine::error::{ECSError, ECSResult, ExecutionError};
 use crate::engine::manager::ECSReference;
+use crate::engine::reachability::Predecessors;
 use crate::engine::systems::{AccessSets, System, SystemBackend};
 use crate::engine::types::{ChannelID, SystemID};
 use crate::profiling::profiler;
@@ -469,16 +470,26 @@ impl Scheduler {
 
         // Conflicting systems run in system-id order, without a boundary,
         // unless an explicit path already orders them the other way.
+        let mut predecessors = Predecessors::new(n);
+        for (from, list) in edges.iter().enumerate() {
+            for edge in list {
+                predecessors.add_edge(from, edge.to);
+            }
+        }
         for a in 0..n {
+            // Holds for the whole row: the edges it adds leave `a`, so they
+            // give no node a path to `a` that it did not have.
+            let before_a = predecessors.ancestors(a);
             for b in (a + 1)..n {
                 if !access[a].component_conflict(access[b])
-                    || edges[a].iter().any(|e| e.to == b)
-                    || Self::reaches(&edges, b, a)
+                    || predecessors.has_edge(a, b)
+                    || before_a.contains(b)
                 {
                     continue;
                 }
                 edges[a].push(DependencyEdge { to: b });
                 in_degree[b] += 1;
+                predecessors.add_edge(a, b);
             }
         }
 
@@ -490,22 +501,6 @@ impl Scheduler {
             boundary_predecessors,
             critical_path,
         })
-    }
-
-    /// Returns `true` if `to` is reachable from `from`.
-    fn reaches(edges: &[Vec<DependencyEdge>], from: usize, to: usize) -> bool {
-        let mut stack = vec![from];
-        let mut seen = vec![false; edges.len()];
-        while let Some(node) = stack.pop() {
-            if node == to {
-                return true;
-            }
-            if std::mem::replace(&mut seen[node], true) {
-                continue;
-            }
-            stack.extend(edges[node].iter().map(|e| e.to));
-        }
-        false
     }
 
     /// Longest chain length from every node, or `SchedulerCycle`.
