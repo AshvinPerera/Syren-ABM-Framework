@@ -222,6 +222,22 @@ fn deferring_to_a_second_world_from_a_query_is_safe() {
 }
 
 #[test]
+fn deferring_while_another_thread_is_exclusive_does_not_wait() {
+    let w = world();
+    w.ecs
+        .world_ref()
+        .with_exclusive(|_| {
+            std::thread::scope(|scope| {
+                let deferred = scope.spawn(|| w.ecs.world_ref().defer(spawn_payload(w.payload, 3)));
+                deferred.join().unwrap()
+            })
+        })
+        .unwrap();
+    w.ecs.apply_deferred_commands().unwrap();
+    assert_eq!(w.payloads(), vec![3]);
+}
+
+#[test]
 fn a_failing_stage_discards_only_its_own_commands() {
     let w = world();
     let payload = w.payload;

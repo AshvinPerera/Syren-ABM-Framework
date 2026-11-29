@@ -66,7 +66,9 @@ whose id selects it, the write does not re-enter the slot table, and slots are
 drained only while every writer is excluded - by `&mut` access, or for deferred
 commands by the exclusive phase. A command is staged while its thread is in the
 read phase of *that* world: inside a block of one of the world's queries, whose
-query holds it, or by taking it for the duration of the call.
+query holds it, or by taking it for the duration of the call. While another
+thread holds the exclusive phase, the command goes to a locked overflow list
+instead.
 
 ## Batch atomicity
 

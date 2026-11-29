@@ -164,6 +164,8 @@ pub struct ECSManager {
     pub(super) active_iters: AtomicUsize,
     /// Per-thread command staging; see [`ECSReference::defer`].
     pub(super) deferred: WorkerSlots<CommandStage>,
+    /// Commands issued by other threads while one holds the exclusive phase.
+    overflow: Mutex<CommandStage>,
     /// Commands left unapplied by a failed drain; applied first next time.
     pub(super) pending: Mutex<Vec<Command>>,
 
@@ -219,6 +221,7 @@ impl ECSManager {
             borrows: BorrowTracker::new(),
             active_iters: AtomicUsize::new(0),
             deferred: WorkerSlots::new(),
+            overflow: Mutex::new(CommandStage::default()),
             pending: Mutex::new(Vec::new()),
             registry,
             boundary_resources: Mutex::new(BoundaryRegistry::new()),
@@ -242,6 +245,7 @@ impl ECSManager {
             borrows: BorrowTracker::new(),
             active_iters: AtomicUsize::new(0),
             deferred: WorkerSlots::new(),
+            overflow: Mutex::new(CommandStage::default()),
             pending: Mutex::new(Vec::new()),
             registry,
             boundary_resources: Mutex::new(BoundaryRegistry::new()),
@@ -368,14 +372,19 @@ impl ECSManager {
         user: u64,
         command: Command,
     ) -> ECSResult<()> {
-        // Inside a query block, or in a system body already holding it, the
-        // read phase is re-entered without locking. A thread inside
-        // `with_exclusive` already excludes every drain.
+        // Inside a query block the read phase is re-entered without locking.
+        // A thread inside `with_exclusive` already excludes every drain.
+        // Staging never waits: the exclusive phase may belong to a thread
+        // that is itself waiting for this one.
         let world = self as *const Self as usize;
         let _phase = if PhaseWrite::held_by_current_thread(world) {
             None
+        } else if let Some(phase) = self.try_phase_read() {
+            Some(phase)
         } else {
-            Some(self.phase_read()?)
+            let mut overflow = self.overflow.lock().unwrap_or_else(|p| p.into_inner());
+            overflow.push(key, user, command);
+            return Ok(());
         };
         // SAFETY: a drain needs this world's exclusive phase, which is
         // excluded by its read phase (held above) or held by this thread
@@ -391,6 +400,8 @@ impl ECSManager {
     /// The caller must hold the exclusive phase.
     fn take_staged_commands(&self) -> ECSResult<Vec<Command>> {
         let mut out = std::mem::take(&mut *self.pending.lock().unwrap_or_else(|p| p.into_inner()));
+        let mut overflow =
+            std::mem::take(&mut *self.overflow.lock().unwrap_or_else(|p| p.into_inner()));
         // SAFETY: the caller holds the exclusive phase; every push holds the
         // read phase (directly or through its query), so no slot is being
         // written.
@@ -399,6 +410,7 @@ impl ECSManager {
             .all_ptrs()
             .map(|p| unsafe { &mut *p })
             .filter(|stage| !stage.commands.is_empty())
+            .chain(std::iter::once(&mut overflow))
             .collect();
         let mut segments: Vec<(OrderKey, u64, usize, usize, usize)> = Vec::new();
         for (s, stage) in stages.iter().enumerate() {
@@ -439,6 +451,10 @@ impl ECSManager {
             // SAFETY: exclusive phase held; see `take_staged_commands`.
             unsafe { (*stage).take_systems(systems, &mut discarded) };
         }
+        self.overflow
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take_systems(systems, &mut discarded);
         drop(discarded);
     }
 
@@ -613,6 +629,15 @@ impl ECSManager {
     // -------------------------------------------------------------------------
     // Phase lock helpers
     // -------------------------------------------------------------------------
+
+    /// Enters the read phase unless another thread holds the exclusive phase.
+    fn try_phase_read(&self) -> Option<PhaseRead<'_>> {
+        let world = self as *const Self as usize;
+        PhaseRead::nested(world).or_else(|| {
+            let guard = self.phase.try_read().ok()?;
+            Some(PhaseRead::outer(guard, world))
+        })
+    }
 
     /// Enters the read phase, re-entrantly for a thread that already holds
     /// it.
