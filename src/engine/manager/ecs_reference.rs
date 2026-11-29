@@ -37,13 +37,14 @@
 //! locked.
 
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 use parking_lot::ArcRwLockReadGuard;
 use parking_lot::RawRwLock;
 
 use crate::engine::activation::{
     current_activation_context, current_position, current_run_context, set_order_key,
-    ActivationOrder, OrderKey, RunContext, Scope, SystemContext, ThreadPosition,
+    ActivationOrder, OrderKey, Owner, RunContext, Scope, SystemContext, ThreadPosition,
 };
 use crate::engine::borrow::BorrowGuard;
 use crate::engine::boundary::BoundaryResource;
@@ -59,8 +60,9 @@ use crate::engine::types::GPUResourceID;
 use crate::gpu::GPUResource;
 use crate::{ComponentID, Entity};
 
+use super::command_stage::{CommandKey, StageRun};
 use super::data::ECSData;
-use super::ecs_manager::{CommandDrainError, CommandKey, ECSManager};
+use super::ecs_manager::{CommandDrainError, ECSManager};
 use super::iteration::IterationScope;
 use super::query_executor::{BlockRows, QueryContext};
 use super::query_param::{EntityQueryParam, QueryParam, Read, Write};
@@ -96,10 +98,15 @@ impl<'a> ECSReference<'a> {
         self.manager.apply_deferred_commands_with_events()
     }
 
-    /// Discards the deferred commands of `systems` that have not been applied.
-    #[inline]
-    pub(crate) fn discard_deferred_commands(&self, systems: &[crate::engine::types::SystemID]) {
-        self.manager.discard_deferred_commands(systems);
+    /// Starts a run of a scheduler stage of `systems` systems.
+    pub(crate) fn begin_stage_run(&self, systems: usize) -> Arc<StageRun> {
+        self.manager.begin_stage_run(systems)
+    }
+
+    /// Ends a stage run whose systems have all returned, discarding the
+    /// commands they deferred if `discard` is set.
+    pub(crate) fn end_stage_run(&self, run: &Arc<StageRun>, discard: bool) {
+        self.manager.end_stage_run(run, discard);
     }
 
     /// Executes a closure with **exclusive access** to the ECS world.
@@ -161,8 +168,10 @@ impl<'a> ECSReference<'a> {
     /// belongs to that system, whichever thread runs the call.
     #[inline]
     pub fn defer(&self, command: Command) -> ECSResult<()> {
-        let key = CommandKey::unkeyed(self.position().key);
-        self.manager.stage_command(key, command)
+        let position = self.position();
+        let key = CommandKey::unkeyed(position.key);
+        self.manager.stage_command(position.owner, key, command);
+        Ok(())
     }
 
     /// Enqueues a command with a caller-chosen ordering key.
@@ -185,12 +194,13 @@ impl<'a> ECSReference<'a> {
     /// concurrent queries.
     #[inline]
     pub fn defer_keyed(&self, key: u64, command: Command) -> ECSResult<()> {
-        let scope = match self.context {
-            Some(ctx) => Scope::system(ctx.run.system_id),
-            None => Scope::OUTSIDE,
+        let (scope, owner) = match self.context {
+            Some(ctx) => (Scope::system(ctx.run.system_id), ctx.owner()),
+            None => (Scope::OUTSIDE, Owner::default()),
         };
         let key = CommandKey::keyed(scope, key, self.position().key);
-        self.manager.stage_command(key, command)
+        self.manager.stage_command(owner, key, command);
+        Ok(())
     }
 
     /// Begins construction of a component query against this world's registry.

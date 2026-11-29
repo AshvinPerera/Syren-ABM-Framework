@@ -55,22 +55,24 @@
 
 use std::cell::UnsafeCell;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use parking_lot::RwLock as ResourceLock;
 
+use super::command_stage::{CommandKey, CommandStage, StageRun};
 use super::data::ECSData;
 use super::ecs_reference::ECSReference;
 use super::phase::{PhaseRead, PhaseWrite};
-use crate::engine::activation::{reset_outside_position, OrderKey, Scope};
+use crate::engine::activation::{reset_outside_position, Owner};
 use crate::engine::borrow::BorrowTracker;
 use crate::engine::boundary::{BoundaryChannelProfile, BoundaryContext, BoundaryResource};
 use crate::engine::commands::{Command, CommandEvents};
 use crate::engine::component::ComponentRegistry;
 use crate::engine::error::{ECSError, ECSResult, ExecutionError};
 use crate::engine::scheduler::Scheduler;
-use crate::engine::types::{BoundaryID, ChannelID, SystemID};
+use crate::engine::types::{BoundaryID, ChannelID};
 use crate::engine::worker_stage::WorkerSlots;
 
 /// Per-resource lock used to serialise lifecycle writes against system
@@ -89,73 +91,6 @@ pub(super) struct BoundaryRegistry {
 pub(crate) struct CommandDrainError {
     pub(crate) error: ECSError,
     pub(crate) events: CommandEvents,
-}
-
-/// Apply order of a command: by the code it belongs to, unkeyed commands
-/// before keyed ones, keyed ones by their key, and otherwise by position.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct CommandKey {
-    scope: Scope,
-    user: Option<u64>,
-    position: OrderKey,
-}
-
-impl CommandKey {
-    /// Key of a command ordered by `position` alone.
-    #[inline]
-    pub(super) fn unkeyed(position: OrderKey) -> Self {
-        Self {
-            scope: position.scope(),
-            user: None,
-            position,
-        }
-    }
-
-    /// Key of a command ordered by `user` among the keyed commands of `scope`.
-    #[inline]
-    pub(super) fn keyed(scope: Scope, user: u64, position: OrderKey) -> Self {
-        Self {
-            scope,
-            user: Some(user),
-            position,
-        }
-    }
-}
-
-/// One thread's staged commands, with the key of each run.
-#[derive(Default)]
-pub(super) struct CommandStage {
-    commands: Vec<Command>,
-    /// `(key, first command)` of each run of commands that share a key.
-    runs: Vec<(CommandKey, usize)>,
-}
-
-impl CommandStage {
-    fn push(&mut self, key: CommandKey, command: Command) {
-        match self.runs.last() {
-            Some((last, _)) if *last == key => {}
-            _ => self.runs.push((key, self.commands.len())),
-        }
-        self.commands.push(command);
-    }
-
-    /// Moves the commands issued by `systems` into `out`.
-    fn take_systems(&mut self, systems: &[SystemID], out: &mut Vec<Command>) {
-        let runs = std::mem::take(&mut self.runs);
-        let total = self.commands.len();
-        let mut commands = std::mem::take(&mut self.commands).into_iter();
-        for (r, &(key, start)) in runs.iter().enumerate() {
-            let end = runs.get(r + 1).map_or(total, |next| next.1);
-            let run = commands.by_ref().take(end - start);
-            if systems.iter().any(|&id| key.scope == Scope::system(id)) {
-                out.extend(run);
-            } else {
-                for command in run {
-                    self.push(key, command);
-                }
-            }
-        }
-    }
 }
 
 impl BoundaryRegistry {
@@ -196,6 +131,8 @@ pub struct ECSManager {
     pub(super) deferred: WorkerSlots<CommandStage>,
     /// Commands issued outside query blocks.
     shared: Mutex<CommandStage>,
+    /// Stage runs in progress.
+    stage_runs: Mutex<Vec<Arc<StageRun>>>,
     /// Commands left unapplied by a failed drain; applied first next time.
     pub(super) pending: Mutex<Vec<Command>>,
 
@@ -252,6 +189,7 @@ impl ECSManager {
             active_iters: AtomicUsize::new(0),
             deferred: WorkerSlots::new(),
             shared: Mutex::new(CommandStage::default()),
+            stage_runs: Mutex::new(Vec::new()),
             pending: Mutex::new(Vec::new()),
             registry,
             boundary_resources: Mutex::new(BoundaryRegistry::new()),
@@ -276,6 +214,7 @@ impl ECSManager {
             active_iters: AtomicUsize::new(0),
             deferred: WorkerSlots::new(),
             shared: Mutex::new(CommandStage::default()),
+            stage_runs: Mutex::new(Vec::new()),
             pending: Mutex::new(Vec::new()),
             registry,
             boundary_resources: Mutex::new(BoundaryRegistry::new()),
@@ -361,17 +300,15 @@ impl ECSManager {
             });
         }
 
+        // Declared before the phase guard, so dropped after it is released:
+        // payloads may run arbitrary drop glue.
+        let mut discarded = Vec::new();
         let _phase = self.try_phase_write().map_err(|error| CommandDrainError {
             error,
             events: CommandEvents::default(),
         })?;
 
-        let commands = self
-            .take_staged_commands()
-            .map_err(|error| CommandDrainError {
-                error,
-                events: CommandEvents::default(),
-            })?;
+        let commands = self.take_staged_commands(&mut discarded);
 
         // SAFETY: We hold the exclusive phase lock (`_phase`).
         let data = unsafe { self.data_mut_unchecked(&_phase) };
@@ -395,29 +332,85 @@ impl ECSManager {
         }
     }
 
-    /// Stages `command` on the calling thread under `key`.
-    pub(super) fn stage_command(&self, key: CommandKey, command: Command) -> ECSResult<()> {
+    /// Stages `command`, issued by `owner`, on the calling thread under `key`.
+    #[inline]
+    pub(super) fn stage_command(&self, owner: Owner, key: CommandKey, command: Command) {
+        let stage_run_of = |owner| self.stage_run_of(owner);
         // Inside a query block the thread is already in the read phase, so
         // its own slot is safe to use without locking. Elsewhere the command
         // goes to the locked stage: entering the read phase here could make a
         // concurrent drain fail, or wait for a thread that waits for this one.
-        let Some(_phase) = PhaseRead::nested(self as *const Self as usize) else {
-            let mut shared = self.shared.lock().unwrap_or_else(|p| p.into_inner());
-            shared.push(key, command);
-            return Ok(());
+        let discarded = match PhaseRead::nested(self as *const Self as usize) {
+            // SAFETY: a drain needs this world's exclusive phase, which is
+            // excluded by the read phase this thread is in; the push does not
+            // re-enter the slot table.
+            Some(_phase) => self
+                .deferred
+                .with_local(|stage| stage.push(owner, key, command, stage_run_of)),
+            None => self.shared.lock().unwrap_or_else(|p| p.into_inner()).push(
+                owner,
+                key,
+                command,
+                stage_run_of,
+            ),
         };
-        // SAFETY: a drain needs this world's exclusive phase, which is
-        // excluded by the read phase this thread is in; the push does not
-        // re-enter the slot table.
-        self.deferred.with_local(|stage| stage.push(key, command));
-        Ok(())
+        // Payloads may run arbitrary drop glue, including another `defer`, so
+        // they are dropped once the stage is no longer borrowed.
+        drop(discarded);
+    }
+
+    /// The stage run in progress that `owner` is part of.
+    #[cold]
+    fn stage_run_of(&self, owner: Owner) -> Option<Arc<StageRun>> {
+        let stage_runs = self.stage_runs.lock().unwrap_or_else(|p| p.into_inner());
+        stage_runs.iter().find(|run| run.contains(owner)).cloned()
+    }
+
+    /// Starts a run of a stage of `systems` systems.
+    pub(super) fn begin_stage_run(&self, systems: usize) -> Arc<StageRun> {
+        let run = Arc::new(StageRun::new(systems));
+        self.stage_runs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(Arc::clone(&run));
+        run
+    }
+
+    /// Ends `run`, whose systems have all returned. If `discard` is set, the
+    /// commands they deferred are discarded; everything else stays queued.
+    pub(super) fn end_stage_run(&self, run: &Arc<StageRun>, discard: bool) {
+        self.stage_runs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|other| !Arc::ptr_eq(other, run));
+        if !discard {
+            return;
+        }
+        run.discard();
+        // Dropped after every lock and slot borrow is gone: payloads may run
+        // arbitrary drop glue.
+        let mut discarded = Vec::new();
+        // While another thread reads the world, each slot keeps its discarded
+        // commands until its thread or the next drain removes them.
+        if let Ok(_phase) = self.try_phase_write() {
+            for stage in self.deferred.all_ptrs() {
+                // SAFETY: exclusive phase held; see `take_staged_commands`.
+                discarded.push(unsafe { (*stage).take_discarded() });
+            }
+        }
+        {
+            let mut shared = self.shared.lock().unwrap_or_else(|p| p.into_inner());
+            discarded.push(shared.take_discarded());
+        }
+        drop(discarded);
     }
 
     /// Collects every staged command in apply order: leftovers from a failed
-    /// drain, then staged runs sorted by [`CommandKey`].
+    /// drain, then staged runs sorted by [`CommandKey`]. Discarded commands
+    /// go to `discarded` instead.
     ///
     /// The caller must hold the exclusive phase.
-    fn take_staged_commands(&self) -> ECSResult<Vec<Command>> {
+    fn take_staged_commands(&self, discarded: &mut Vec<Command>) -> Vec<Command> {
         let mut out = std::mem::take(&mut *self.pending.lock().unwrap_or_else(|p| p.into_inner()));
         let mut shared =
             std::mem::take(&mut *self.shared.lock().unwrap_or_else(|p| p.into_inner()));
@@ -427,53 +420,27 @@ impl ECSManager {
             .deferred
             .all_ptrs()
             .map(|p| unsafe { &mut *p })
-            .filter(|stage| !stage.commands.is_empty())
             .chain(std::iter::once(&mut shared))
-            .collect();
-        let mut segments: Vec<(CommandKey, usize, usize, usize)> = Vec::new();
-        for (s, stage) in stages.iter().enumerate() {
-            for (r, &(key, start)) in stage.runs.iter().enumerate() {
-                let end = stage
-                    .runs
-                    .get(r + 1)
-                    .map_or(stage.commands.len(), |next| next.1);
-                segments.push((key, s, start, end));
-            }
-        }
-        segments.sort_by_key(|&(key, _, _, _)| key);
-        let mut taken: Vec<Vec<Option<Command>>> = stages
-            .into_iter()
-            .map(|stage| {
-                stage.runs.clear();
-                stage.commands.drain(..).map(Some).collect()
+            .filter_map(|stage| {
+                discarded.append(&mut stage.take_discarded());
+                (!stage.is_empty()).then_some(stage)
             })
             .collect();
-        out.reserve(segments.iter().map(|&(_, _, a, b)| b - a).sum());
-        for (_, s, start, end) in segments {
-            out.extend(taken[s][start..end].iter_mut().filter_map(Option::take));
+        let mut segments: Vec<(CommandKey, usize, Range<usize>)> = Vec::new();
+        for (s, stage) in stages.iter().enumerate() {
+            segments.extend(stage.keyed_ranges().map(|(key, range)| (key, s, range)));
+        }
+        segments.sort_by_key(|&(key, _, _)| key);
+        let mut taken: Vec<Vec<Option<Command>>> = stages
+            .into_iter()
+            .map(|stage| stage.drain().map(Some).collect())
+            .collect();
+        out.reserve(segments.iter().map(|(_, _, range)| range.len()).sum());
+        for (_, s, range) in segments {
+            out.extend(taken[s][range].iter_mut().filter_map(Option::take));
         }
         reset_outside_position();
-        Ok(out)
-    }
-
-    /// Discards the staged commands of `systems`; everything else stays
-    /// queued.
-    pub(super) fn discard_deferred_commands(&self, systems: &[SystemID]) {
-        let Ok(_phase) = self.try_phase_write() else {
-            return;
-        };
-        // Dropped after every slot reference is gone: a command's payload may
-        // run arbitrary drop glue.
-        let mut discarded: Vec<Command> = Vec::new();
-        for stage in self.deferred.all_ptrs() {
-            // SAFETY: exclusive phase held; see `take_staged_commands`.
-            unsafe { (*stage).take_systems(systems, &mut discarded) };
-        }
-        self.shared
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take_systems(systems, &mut discarded);
-        drop(discarded);
+        out
     }
 
     // -------------------------------------------------------------------------

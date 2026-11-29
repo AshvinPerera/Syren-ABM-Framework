@@ -44,6 +44,7 @@
 //! Each unsafe block documents the invariants it relies on.
 //! Violating these invariants results in undefined behaviour.
 
+mod command_stage;
 mod data;
 mod ecs_manager;
 mod ecs_reference;

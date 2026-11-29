@@ -140,7 +140,8 @@ calibrated numbers after upgrading.
 - **A failing stage** reports the error of the lowest system id and discards
   the commands its systems deferred; commands deferred earlier stay queued. A
   stage in which a system panics discards its commands too, and the panic
-  propagates.
+  propagates. Discarding needs no exclusive access, so it also holds while
+  another thread reads the world, and it covers exactly the failed run.
 - Fallible queries report the error of the lowest failing data block, the
   same at any thread count.
 - Queries issued from threads a system spawns use the system's activation

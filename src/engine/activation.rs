@@ -104,6 +104,7 @@ pub(crate) struct SystemContext {
     pub(crate) run: RunContext,
     /// Declared component access, when the scheduler enforces it.
     pub(crate) declared: Option<(crate::Signature, crate::Signature)>,
+    owner: Owner,
     /// Index of the next query the system issues.
     next_query: std::sync::atomic::AtomicU32,
 }
@@ -113,11 +114,13 @@ impl SystemContext {
         activation: ActivationContext,
         run: RunContext,
         declared: Option<(crate::Signature, crate::Signature)>,
+        owner: Owner,
     ) -> Self {
         Self {
             activation,
             run,
             declared,
+            owner,
             next_query: std::sync::atomic::AtomicU32::new(0),
         }
     }
@@ -131,7 +134,7 @@ impl SystemContext {
     /// Identifies this run of the system among all running systems.
     #[inline]
     pub(crate) fn owner(&self) -> Owner {
-        Owner(std::ptr::from_ref(self) as usize)
+        self.owner
     }
 
     /// Position of the system's code between queries: after every query it
@@ -322,14 +325,53 @@ impl Scope {
 }
 
 /// Identity of one run of one system, distinct from every other system
-/// running in any world of the process; the default is no system.
+/// run in any world of the process; the default is no system.
 ///
 /// A thread waiting inside one system can execute a task another system
 /// spawned. Comparing owners tells whether the thread's position belongs to
 /// the system that issued the task, also when several worlds run systems with
 /// the same id.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Owner(usize);
+pub(crate) struct Owner(u64);
+
+/// Consecutive [`Owner`]s.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OwnerRange {
+    first: u64,
+    len: u64,
+}
+
+impl OwnerRange {
+    /// Reserves `len` unused owners.
+    pub(crate) fn reserve(len: usize) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let len = len as u64;
+        Self {
+            first: NEXT.fetch_add(len, std::sync::atomic::Ordering::Relaxed),
+            len,
+        }
+    }
+
+    /// The range holding `owner` alone.
+    pub(crate) fn single(owner: Owner) -> Self {
+        Self {
+            first: owner.0,
+            len: 1,
+        }
+    }
+
+    /// The `index`-th owner of the range.
+    pub(crate) fn get(self, index: usize) -> Owner {
+        debug_assert!((index as u64) < self.len);
+        Owner(self.first + index as u64)
+    }
+
+    /// Whether the range holds `owner`.
+    #[inline]
+    pub(crate) fn contains(self, owner: Owner) -> bool {
+        owner.0.wrapping_sub(self.first) < self.len
+    }
+}
 
 /// Where a thread is executing: its position and the system run it is in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

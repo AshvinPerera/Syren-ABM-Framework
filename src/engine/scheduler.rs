@@ -1000,7 +1000,8 @@ impl Scheduler {
                         profiler::Arg::U64(stage.system_indices.len() as u64),
                     );
 
-                    let run_one = |i: usize| -> ECSResult<()> {
+                    let stage_run = ecs.begin_stage_run(stage.system_indices.len());
+                    let run_one = |member: usize, i: usize| -> ECSResult<()> {
                         let sys = &self.systems[i];
                         let id = sys.id();
                         #[cfg(feature = "profiling")]
@@ -1025,7 +1026,12 @@ impl Scheduler {
                         };
                         let declared = (!self.allow_undeclared_access)
                             .then(|| (sys.access().read, sys.access().write));
-                        let context = SystemContext::new(activation, run_context, declared);
+                        let context = SystemContext::new(
+                            activation,
+                            run_context,
+                            declared,
+                            stage_run.owner(member),
+                        );
                         let result = with_run_context(run_context, || {
                             with_activation_context(activation, || {
                                 with_position(context.body_position(), || {
@@ -1038,10 +1044,11 @@ impl Scheduler {
                     };
 
                     let run_stage = || match stage.system_indices.as_slice() {
-                        [only] => run_one(*only),
+                        [only] => run_one(0, *only),
                         indices => indices
                             .par_iter()
-                            .map(|&i| run_one(i))
+                            .enumerate()
+                            .map(|(member, &i)| run_one(member, i))
                             .collect::<Vec<_>>()
                             .into_iter()
                             // Stage members are sorted by system id, so the
@@ -1054,14 +1061,8 @@ impl Scheduler {
                     // when the commands are discarded. No state of the caught
                     // run is used: the panic always continues.
                     let outcome = catch_unwind(AssertUnwindSafe(run_stage));
-                    if !matches!(outcome, Ok(Ok(()))) {
-                        let ids: Vec<SystemID> = stage
-                            .system_indices
-                            .iter()
-                            .map(|&i| self.systems[i].id())
-                            .collect();
-                        ecs.discard_deferred_commands(&ids);
-                    }
+                    let failed = !matches!(outcome, Ok(Ok(())));
+                    ecs.end_stage_run(&stage_run, failed);
                     outcome.unwrap_or_else(|panic| resume_unwind(panic))?;
                 }
 
