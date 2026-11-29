@@ -276,6 +276,23 @@ impl Environment {
         }
     }
 
+    #[cfg(feature = "gpu")]
+    pub(super) fn id(&self) -> EnvironmentId {
+        self.id
+    }
+
+    /// Number of writes of a slot of this environment.
+    #[cfg(feature = "gpu")]
+    pub(super) fn version_at(&self, slot: u32) -> u64 {
+        self.slots[slot as usize].version.load(Ordering::Acquire)
+    }
+
+    /// Value of a slot of this environment.
+    #[cfg(feature = "gpu")]
+    pub(super) fn value_at<T: EnvValue>(&self, slot: u32) -> EnvironmentResult<T> {
+        self.slots[slot as usize].get()
+    }
+
     /// Returns the number of registered keys.
     #[inline]
     pub fn len(&self) -> usize {

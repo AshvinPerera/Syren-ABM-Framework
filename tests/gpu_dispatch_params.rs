@@ -95,6 +95,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn gpu_dispatch_params_match_each_archetype() {
     let result = run_gpu_dispatch_params_test();
     if let Err(ECSError::Execute(ExecutionError::GpuInitFailed { message })) = result {
+        assert!(std::env::var_os("SYREN_REQUIRE_GPU").is_none(), "{message}");
         eprintln!("skipping GPU dispatch params test: {message}");
         return;
     }

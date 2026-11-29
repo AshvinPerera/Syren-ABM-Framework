@@ -18,13 +18,9 @@ use crate::messaging::{
 };
 
 use super::super::error::ModelError;
-use super::{ModelBoundaryKind, ModelBuilder};
-
 #[cfg(feature = "messaging_gpu")]
-pub(super) struct PendingGpuMessageResource {
-    pub(super) resource_id: GPUResourceID,
-    pub(super) resource: GpuMessageResource,
-}
+use super::gpu::PendingGpuResource;
+use super::{ModelBoundaryKind, ModelBuilder};
 
 impl ModelBuilder {
     /// Boundary ID that will hold model messages after build.
@@ -263,16 +259,14 @@ impl ModelBuilder {
             key,
         )?;
         let cpu = register_cpu(self)?;
-        let resource_id = self.gpu_message_resources.len() as GPUResourceID;
+        let resource_id = self.gpu_resources.len() as GPUResourceID;
         let gpu = GpuMessageDescriptor {
             resource: resource_id,
             policy: resource.policy(),
         };
         self.message_registry.attach_gpu_resource(cpu, gpu);
-        self.gpu_message_resources.push(PendingGpuMessageResource {
-            resource_id,
-            resource,
-        });
+        self.gpu_resources
+            .push(PendingGpuResource::Messages(Box::new(resource)));
         Ok(GpuMessageHandle::new(cpu, specialisation, resource_id))
     }
 }

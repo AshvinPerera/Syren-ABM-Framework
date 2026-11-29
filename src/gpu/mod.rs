@@ -41,5 +41,7 @@ pub(crate) use pipeline::KernelPipeline;
 #[cfg(feature = "messaging_gpu")]
 pub(crate) use readback::{Readback, Source};
 pub(crate) use resource::uses_conflict;
+#[cfg(feature = "environment")]
+pub(crate) use runtime::check_limit;
 #[cfg(feature = "messaging_gpu")]
 pub(crate) use runtime::DeviceRuntime;

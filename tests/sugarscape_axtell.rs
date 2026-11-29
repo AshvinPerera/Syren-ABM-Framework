@@ -133,6 +133,7 @@ fn gpu_metabolism_path_matches_cpu_oracle() -> ECSResult<()> {
         match gpu_world.run(&mut gpu_scheduler) {
             Ok(()) => {}
             Err(ECSError::Execute(ExecutionError::GpuInitFailed { message })) => {
+                assert!(std::env::var_os("SYREN_REQUIRE_GPU").is_none(), "{message}");
                 eprintln!("skipping Sugarscape GPU equality test: {message}");
                 return Ok(());
             }

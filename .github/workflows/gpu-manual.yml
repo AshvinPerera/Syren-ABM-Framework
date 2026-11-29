@@ -31,7 +31,7 @@ jobs:
       - name: GPU library tests
         run: cargo test --all-features --lib
       - name: GPU dispatch and CPU/GPU equality
-        run: cargo test --all-features --test gpu_dispatch_params --test gpu_behaviour --test gpu_options
+        run: cargo test --all-features --test gpu_dispatch_params --test gpu_behaviour --test gpu_options --test env_uniform
       - name: GPU messaging economy
         run: cargo test --all-features --test economy_messaging_gpu --test gpu_messages
       - name: Examples with GPU systems

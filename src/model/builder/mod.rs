@@ -27,6 +27,8 @@ use super::model::Model;
 use super::nested::NestedModel;
 use super::sub_scheduler::SubScheduler;
 
+#[cfg(feature = "gpu")]
+mod gpu;
 #[cfg(feature = "messaging")]
 mod messages;
 mod populations;
@@ -34,8 +36,8 @@ mod populations;
 mod tests;
 mod validate;
 
-#[cfg(feature = "messaging_gpu")]
-use messages::PendingGpuMessageResource;
+#[cfg(feature = "gpu")]
+use gpu::PendingGpuResource;
 use populations::PendingAgentPopulation;
 
 /// Fluent builder for top-level models.
@@ -64,8 +66,9 @@ pub struct ModelBuilder {
     boundary_resources: Vec<RegisterBoundary>,
     #[cfg(feature = "messaging")]
     message_registry: MessageRegistry,
-    #[cfg(feature = "messaging_gpu")]
-    gpu_message_resources: Vec<PendingGpuMessageResource>,
+    /// GPU resources; their ids are their positions.
+    #[cfg(feature = "gpu")]
+    gpu_resources: Vec<PendingGpuResource>,
 }
 
 /// Registers a boundary resource on the world of a model.
@@ -123,8 +126,8 @@ impl ModelBuilder {
             boundary_resources: Vec::new(),
             #[cfg(feature = "messaging")]
             message_registry: MessageRegistry::new(),
-            #[cfg(feature = "messaging_gpu")]
-            gpu_message_resources: Vec::new(),
+            #[cfg(feature = "gpu")]
+            gpu_resources: Vec::new(),
         }
     }
 
@@ -404,6 +407,14 @@ impl ModelBuilder {
             &message_channels,
         )?;
 
+        #[cfg(feature = "gpu")]
+        {
+            gpu::validate_uniforms(&self.scheduler, &self.gpu_resources)?;
+            for sub in &self.sub_schedulers {
+                gpu::validate_uniforms(sub.scheduler(), &self.gpu_resources)?;
+            }
+        }
+
         let ecs = ECSManager::with_registry(shards, registry);
         ecs.attach_environment(Arc::clone(&environment))?;
         ecs.collect_undelivered_events();
@@ -418,13 +429,8 @@ impl ModelBuilder {
             Ok(())
         })?;
 
-        #[cfg(feature = "messaging_gpu")]
-        {
-            for pending in self.gpu_message_resources {
-                let assigned = ecs.world_ref().register_gpu_resource(pending.resource)?;
-                debug_assert_eq!(assigned, pending.resource_id);
-            }
-        }
+        #[cfg(feature = "gpu")]
+        gpu::register_resources(&ecs, &environment, self.gpu_resources)?;
 
         let environment_boundary_id =
             ecs.register_boundary(EnvironmentBoundary::new(Arc::clone(&environment)))?;

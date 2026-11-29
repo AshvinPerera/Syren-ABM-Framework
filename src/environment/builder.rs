@@ -86,6 +86,12 @@ impl EnvironmentBuilder {
         Ok(found)
     }
 
+    /// Identity of the environment to build.
+    #[cfg(all(feature = "gpu", feature = "model"))]
+    pub(crate) fn id(&self) -> EnvironmentId {
+        self.id
+    }
+
     /// Adds or replaces a key and returns its handle. A new key receives a
     /// channel from `allocator`; a registered one keeps its channel. Changes
     /// nothing on error.

@@ -56,4 +56,4 @@ pub use system::EnvironmentSystem;
 pub use view::EnvView;
 
 #[cfg(feature = "gpu")]
-pub use uniform::{EnvPod, EnvUniformBuffer};
+pub use uniform::{EnvPod, EnvUniformBuffer, EnvUniformLayout};

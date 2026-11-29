@@ -441,6 +441,7 @@ fn gpu_order_and_receipt_messages_match_cpu_expectation() -> ECSResult<()> {
     match model.tick() {
         Ok(()) => {}
         Err(ECSError::Execute(ExecutionError::GpuInitFailed { message })) => {
+            assert!(std::env::var_os("SYREN_REQUIRE_GPU").is_none(), "{message}");
             eprintln!("skipping GPU economy messaging test: {message}");
             return Ok(());
         }

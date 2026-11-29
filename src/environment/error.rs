@@ -85,6 +85,10 @@ pub enum EnvironmentError {
     #[error("the world or the environment is already attached")]
     AlreadyAttached,
 
+    /// A uniform buffer has no fields.
+    #[error("an environment uniform needs at least one field")]
+    EmptyUniform,
+
     /// A GPU uniform buffer's packed byte size did not match the expected WGSL layout.
     #[error("uniform layout mismatch: packed {actual} bytes but expected {expected}")]
     UniformLayoutMismatch {
