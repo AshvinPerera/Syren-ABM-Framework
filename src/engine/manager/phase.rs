@@ -103,36 +103,15 @@ impl Drop for BlockPhase {
     }
 }
 
-thread_local! {
-    /// Address of the world whose exclusive phase this thread holds.
-    static WRITE_HELD: Cell<usize> = const { Cell::new(0) };
-}
-
 /// RAII guard representing the ECS write (exclusive) phase.
 /// Holding this guard guarantees no other readers or writers exist.
 pub struct PhaseWrite<'a> {
     _guard: RwLockWriteGuard<'a, ()>,
-    previous: usize,
 }
 
 impl<'a> PhaseWrite<'a> {
-    /// Wraps a freshly acquired write guard and records it for this thread.
-    pub(super) fn new(guard: RwLockWriteGuard<'a, ()>, world: usize) -> Self {
-        let previous = WRITE_HELD.with(|held| held.replace(world));
-        Self {
-            _guard: guard,
-            previous,
-        }
-    }
-
-    /// Returns `true` if the calling thread holds `world`'s exclusive phase.
-    pub(super) fn held_by_current_thread(world: usize) -> bool {
-        WRITE_HELD.with(|held| held.get() == world)
-    }
-}
-
-impl Drop for PhaseWrite<'_> {
-    fn drop(&mut self) {
-        WRITE_HELD.with(|held| held.set(self.previous));
+    /// Wraps a freshly acquired write guard.
+    pub(super) fn new(guard: RwLockWriteGuard<'a, ()>) -> Self {
+        Self { _guard: guard }
     }
 }

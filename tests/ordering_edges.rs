@@ -197,9 +197,7 @@ fn deferring_to_a_second_world_from_a_query_is_safe() {
         let drainer = scope.spawn(move || {
             let mut spawned = 0;
             while !stop.load(Ordering::Acquire) {
-                if let Ok(events) = b.ecs.apply_deferred_commands() {
-                    spawned += events.spawned.len();
-                }
+                spawned += b.ecs.apply_deferred_commands().unwrap().spawned.len();
             }
             spawned
         });

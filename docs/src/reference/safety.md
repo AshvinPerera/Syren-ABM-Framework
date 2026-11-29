@@ -64,11 +64,9 @@ unique among live threads across every Rayon pool, and slots are allocated
 lazily and never moved. The invariants: each slot is written only by the thread
 whose id selects it, the write does not re-enter the slot table, and slots are
 drained only while every writer is excluded - by `&mut` access, or for deferred
-commands by the exclusive phase. A command is staged while its thread is in the
-read phase of *that* world: inside a block of one of the world's queries, whose
-query holds it, or by taking it for the duration of the call. While another
-thread holds the exclusive phase, the command goes to a locked overflow list
-instead.
+commands by the exclusive phase. A command is staged in a slot only from inside
+a block of one of *that* world's queries, whose query holds the read phase;
+anywhere else it goes to a stage behind a lock.
 
 ## Batch atomicity
 
