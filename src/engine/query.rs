@@ -1,4 +1,4 @@
-﻿//! ECS query description and construction.
+//! ECS query description and construction.
 //!
 //! This module defines data structures and a builder-style API for
 //! *describing* ECS queries: which components are required, which are read,
@@ -141,6 +141,9 @@ pub struct BuiltQuery {
     writes: Vec<QueryComponent>,
     read_ids: Vec<ComponentID>,
     write_ids: Vec<ComponentID>,
+    /// Every accessed component with its mode (`true` = write), sorted by
+    /// id: the lock and borrow order, computed once at build time.
+    access_order: smallvec::SmallVec<[(ComponentID, bool); 8]>,
 }
 
 impl BuiltQuery {
@@ -148,6 +151,12 @@ impl BuiltQuery {
     #[inline]
     pub(crate) fn signature(&self) -> &QuerySignature {
         &self.signature
+    }
+
+    /// Every accessed component and whether it is written, ascending by id.
+    #[inline]
+    pub(crate) fn access_order(&self) -> &[(ComponentID, bool)] {
+        &self.access_order
     }
 
     /// Component IDs accessed in read-only mode, in declaration order.
@@ -225,19 +234,21 @@ impl BuiltQuery {
         let Some(column) = columns.get(index) else {
             return Err(ECSError::from(InternalViolation::QueryShapeMismatch {
                 method,
-                expected_reads: self.reads.len(),
-                expected_writes: self.writes.len(),
+                expected_reads: self.reads.len() as u16,
+                expected_writes: self.writes.len() as u16,
             }));
         };
         if column.type_id != TypeId::of::<T>() {
-            return Err(ECSError::from(ExecutionError::QueryTypeMismatch {
-                method,
-                access: access.into(),
-                index,
-                component_id: column.component_id,
-                expected: column.type_name,
-                actual: type_name::<T>(),
-            }));
+            return Err(ECSError::from(ExecutionError::from(
+                crate::engine::error::QueryTypeMismatchError {
+                    method,
+                    access: access.into(),
+                    index,
+                    component_id: column.component_id,
+                    expected: column.type_name,
+                    actual: type_name::<T>(),
+                },
+            )));
         }
         Ok(())
     }
@@ -498,12 +509,19 @@ impl QueryBuilder {
             }
         }
 
+        let mut access_order: smallvec::SmallVec<[(ComponentID, bool); 8]> = read_ids
+            .iter()
+            .map(|&cid| (cid, false))
+            .chain(write_ids.iter().map(|&cid| (cid, true)))
+            .collect();
+        access_order.sort_unstable_by_key(|&(cid, _)| cid);
         Ok(BuiltQuery {
             signature: self.signature,
             reads: self.reads,
             writes: self.writes,
             read_ids,
             write_ids,
+            access_order,
         })
     }
 

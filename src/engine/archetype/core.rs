@@ -32,7 +32,11 @@
 //! ascending `ComponentID` order. The sorted `components` vec naturally
 //! enforces this ordering during iteration.
 
-use std::sync::{RwLock, RwLockWriteGuard};
+use std::sync::RwLock;
+
+use parking_lot::RwLockWriteGuard;
+
+use smallvec::SmallVec;
 
 use crate::engine::types::{ArchetypeID, ComponentID, CHUNK_CAP};
 
@@ -48,12 +52,12 @@ use crate::engine::entity::Entity;
 // Internal metadata
 // ---------------------------------------------------------------------------
 
-pub(super) struct ArchetypeMeta {
+pub(crate) struct ArchetypeMeta {
     pub(super) length: usize,
     /// Row -> owning entity back-map. Free slots hold
     /// `Entity::PLACEHOLDER` (8 bytes/slot; `Option<Entity>` would double
     /// this to 16 for one niche bit).
-    pub(super) entity_positions: Vec<Vec<Entity>>,
+    pub(crate) entity_positions: Vec<Vec<Entity>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -203,19 +207,38 @@ impl Archetype {
         self.signature.has(component_id)
     }
 
-    /// Ensures that `entity_positions` contains at least `chunk_count` chunks.
+    /// Ensures `entity_positions` can hold rows `0..rows`.
     ///
-    /// ## Purpose
-    /// Expands chunk metadata storage to match component column allocations.
-    ///
-    /// ## Invariants
-    /// - Each added chunk contains exactly `CHUNK_CAP` rows.
-    /// - Does not allocate component data; only entity metadata.
-    pub(super) fn ensure_capacity(meta: &mut ArchetypeMeta, chunk_count: usize) {
-        while meta.entity_positions.len() < chunk_count {
-            meta.entity_positions
-                .push(vec![Entity::PLACEHOLDER; CHUNK_CAP]);
+    /// Every chunk but the last is sized to `CHUNK_CAP`; the last grows
+    /// geometrically from 64 slots, so a small archetype's metadata stays
+    /// small. Does not change `length`.
+    pub(super) fn ensure_rows(meta: &mut ArchetypeMeta, rows: usize) {
+        let chunks = rows.div_ceil(CHUNK_CAP);
+        let first = meta.entity_positions.len().saturating_sub(1);
+        while meta.entity_positions.len() < chunks {
+            meta.entity_positions.push(Vec::new());
         }
+        for c in first..chunks {
+            let needed = (rows - c * CHUNK_CAP).min(CHUNK_CAP);
+            let positions = &mut meta.entity_positions[c];
+            if positions.len() < needed {
+                let target = if c + 1 < chunks {
+                    CHUNK_CAP
+                } else {
+                    needed
+                        .next_power_of_two()
+                        .max(positions.len() * 2)
+                        .clamp(64, CHUNK_CAP)
+                };
+                positions.resize(target, Entity::PLACEHOLDER);
+            }
+        }
+    }
+
+    /// Ensures `entity_positions[chunk][row]` exists.
+    #[inline]
+    pub(super) fn ensure_row(meta: &mut ArchetypeMeta, chunk: usize, row: usize) {
+        Self::ensure_rows(meta, chunk * CHUNK_CAP + row + 1);
     }
 
     /// Reserves storage for at least `additional_rows` more appended rows.
@@ -230,11 +253,7 @@ impl Archetype {
             ((current_len - 1) / CHUNK_CAP) + 1
         };
         let needed_len = current_len.saturating_add(additional_rows);
-        let needed_chunks = if needed_len == 0 {
-            0
-        } else {
-            ((needed_len - 1) / CHUNK_CAP) + 1
-        };
+        let needed_chunks = needed_len.div_ceil(CHUNK_CAP);
         let additional_chunks = needed_chunks.saturating_sub(current_chunks);
 
         for (_, attr) in &self.components {
@@ -246,7 +265,7 @@ impl Archetype {
             .meta
             .write()
             .map_err(|_| ECSError::from(InternalViolation::ArchetypeMetaLockPoisoned))?;
-        Self::ensure_capacity(&mut meta, needed_chunks);
+        Self::ensure_rows(&mut meta, needed_len);
         Ok(())
     }
 
@@ -291,7 +310,8 @@ impl Archetype {
     pub(super) fn lock_write_spawn<'a>(
         attr: &'a LockedAttribute,
     ) -> Result<RwLockWriteGuard<'a, Box<dyn TypeErasedAttribute>>, SpawnError> {
-        attr.write().map_err(SpawnError::StoragePushFailedWith)
+        attr.write()
+            .map_err(|e| SpawnError::StoragePushFailedWith(Box::new(e)))
     }
 
     #[inline]
@@ -301,7 +321,7 @@ impl Archetype {
     ) -> Result<RwLockWriteGuard<'a, Box<dyn TypeErasedAttribute>>, MoveError> {
         attr.write().map_err(|e| MoveError::PushFromFailed {
             component_id,
-            source_error: e,
+            source_error: Box::new(e),
         })
     }
 
@@ -321,55 +341,35 @@ impl Archetype {
 
     /// Returns the number of valid rows in the specified chunk.
     ///
-    /// ## Behaviour
-    /// - Returns `0` if the chunk is unused.
-    /// - Returns `CHUNK_CAP` for fully populated chunks.
-    /// - Returns remaining entity count for the final partial chunk.
-    ///
-    /// ## Invariants
-    /// Must reflect row count across all component attributes.
+    /// `CHUNK_CAP` for a full chunk, the remainder for the final partial
+    /// chunk, and `0` for any chunk at or beyond the end (including every
+    /// chunk of an empty archetype).
     pub fn chunk_valid_length(&self, chunk_index: usize) -> ECSResult<usize> {
-        let max_chunk = self.chunk_count()?.saturating_sub(1);
-        if chunk_index > max_chunk {
-            return Ok(0);
-        }
-
-        if chunk_index < max_chunk {
-            Ok(CHUNK_CAP)
-        } else {
-            let len = self.length()?;
-            let used = len % CHUNK_CAP;
-            Ok(if used == 0 { CHUNK_CAP } else { used })
-        }
+        let len = self.length()?;
+        Ok(len
+            .saturating_sub(chunk_index.saturating_mul(CHUNK_CAP))
+            .min(CHUNK_CAP))
     }
 
-    pub(crate) fn entity_chunks(&self, chunk_lens: &[usize]) -> ECSResult<Vec<Vec<Entity>>> {
-        let meta = self
-            .meta
-            .read()
-            .map_err(|_| ECSError::from(InternalViolation::ArchetypeMetaLockPoisoned))?;
-        let mut out = Vec::with_capacity(chunk_lens.len());
-        for (chunk, &len) in chunk_lens.iter().enumerate() {
-            let Some(positions) = meta.entity_positions.get(chunk) else {
-                return Err(ECSError::from(
-                    InternalViolation::ArchetypeEntityPositionMissing,
-                ));
-            };
-            let mut entities = Vec::with_capacity(len);
-            for row in 0..len {
-                let Some(entity) = positions
-                    .get(row)
-                    .copied()
-                    .filter(|entity| *entity != Entity::PLACEHOLDER)
-                else {
-                    return Err(ECSError::from(
-                        InternalViolation::ArchetypeEntityPositionMissing,
-                    ));
-                };
-                entities.push(entity);
-            }
-            out.push(entities);
+    /// Returns the valid row count of every chunk, taking the metadata lock
+    /// once.
+    pub fn chunk_lens(&self) -> ECSResult<SmallVec<[usize; 8]>> {
+        let len = self.length()?;
+        let mut lens = SmallVec::with_capacity(len.div_ceil(CHUNK_CAP));
+        let mut remaining = len;
+        while remaining > 0 {
+            let n = remaining.min(CHUNK_CAP);
+            lens.push(n);
+            remaining -= n;
         }
-        Ok(out)
+        Ok(lens)
+    }
+
+    /// Read-locks the archetype metadata (entity positions) for the duration
+    /// of a query, so entity slices can be lent without copying.
+    pub(crate) fn meta_view(&self) -> ECSResult<std::sync::RwLockReadGuard<'_, ArchetypeMeta>> {
+        self.meta
+            .read()
+            .map_err(|_| ECSError::from(InternalViolation::ArchetypeMetaLockPoisoned))
     }
 }

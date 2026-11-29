@@ -113,16 +113,19 @@ pub use engine::scheduler::{Scheduler, Stage};
 // Deferred commands
 
 pub use engine::commands::Command;
-pub use engine::commands::{BatchColumn, SpawnBatch};
+pub use engine::commands::{
+    BatchColumn, CommandEvents, DespawnEvent, SpawnBatch, SpawnEvent, StaleCommands,
+};
 
 // Error types
 
 pub use engine::error::{
-    AttributeError, ECSError, ECSResult, ExecutionError, MoveError, RegistryError, SpawnError,
+    AttributeError, ECSError, ECSResult, ExecutionError, MoveError, QueryTypeMismatchError,
+    RegistryError, SpawnError,
 };
 
 // User-attributable error context for boundary access.
-pub use engine::error::BoundaryAccessFailure;
+pub use engine::error::{AccessKind, BoundaryAccessFailure, InvalidAccessReason};
 
 // Primitive type aliases and constants
 
@@ -156,7 +159,7 @@ pub use profiling::profiler::{
 pub mod advanced {
     pub use crate::engine::archetype::{Archetype, ChunkBorrow};
     pub use crate::engine::channel_allocator::ChannelAllocator;
-    pub use crate::engine::entity::EntityShards;
+    pub use crate::engine::entity::{EntityShards, DEFAULT_SHARDS};
     pub use crate::engine::manager::ECSData;
     pub use crate::engine::storage::{cast_slice, cast_slice_mut, Attribute, TypeErasedAttribute};
     pub use crate::engine::worker_stage::WorkerStage;

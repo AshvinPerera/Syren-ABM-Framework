@@ -1,62 +1,99 @@
-//! Stable per-thread worker identifiers shared by all parallel extension
-//! modules.
+//! Per-thread worker identifiers shared by all parallel extension modules.
 //!
-//! Extensions that accumulate per-worker state - message emit slots, agent
-//! spawn buckets, env-write tracking - need a deterministic worker index so
-//! that drain/merge passes produce identical output across runs and across
-//! thread counts. This module exposes that index on top of Rayon's pool so
-//! every extension uses the same numbering.
+//! Extensions that accumulate per-thread state (message staging, command
+//! buffers, spatial reindexing) need a slot that only the calling thread
+//! writes. [`worker_id`] selects that slot.
 //!
 //! # Identifier semantics
 //!
-//! - Inside a Rayon parallel section, [`worker_id`] returns the calling
-//!   worker's pool-relative index.
-//! - On the main thread (or any other non-Rayon thread), [`worker_id`]
-//!   returns a stable identifier obtained from a process-wide registry.
-//!   Foreign-thread IDs are allocated downward from `u32::MAX` so they cannot
-//!   collide with Rayon's dense pool-relative IDs.
-//! - The returned `u32` is stable for the lifetime of the calling thread.
+//! - Every thread, Rayon worker or not, draws an id from one process-wide
+//!   allocator on its first call. Two threads that are alive at the same time
+//!   never share an id, even when they belong to different Rayon pools.
+//! - Ids are dense: the allocator hands out the lowest free id, and a thread
+//!   returns its id when it exits, so rebuilding a pool for every run keeps
+//!   the id range small.
+//! - The id is stable for the lifetime of the calling thread.
+//!
+//! A worker id is a **scratch-slot selector, never an order**. Which thread
+//! processes which piece of work depends on Rayon's work stealing, so
+//! concatenating per-worker results in worker-id order is not reproducible.
+//! Code that combines per-worker partial results must impose an order derived
+//! from the data (for example the entity or the row each value came from),
+//! or use [`ECSReference::reduce_read`](crate::ECSReference::reduce_read),
+//! whose result is bit-identical at any thread count.
+//!
+//! ```
+//! let a = syren::worker_id();
+//! let b = std::thread::spawn(syren::worker_id).join().unwrap();
+//! // Two live threads may hold ids in any order; only uniqueness matters.
+//! assert_eq!(a, syren::worker_id());
+//! let _ = b;
+//! ```
 //!
 //! # Capacity
 //!
-//! [`max_workers`] returns Rayon's current pool size. It is only an initial
-//! sizing hint for Rayon-worker storage, not an upper bound for every possible
-//! [`worker_id`], because foreign-thread IDs are intentionally sparse.
+//! [`max_workers`] returns the current Rayon pool size. It is a sizing hint
+//! only; ids may exceed it when several pools or foreign threads are alive.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::collections::BTreeSet;
+use std::sync::{Mutex, PoisonError};
 
-/// Counter producing monotonically increasing IDs for non-Rayon threads.
-/// Starts at `u32::MAX` and decreases so it cannot collide with Rayon's
-/// pool-relative indices, which start at `0`.
-static NEXT_FOREIGN_ID: AtomicU32 = AtomicU32::new(u32::MAX);
-
-thread_local! {
-    /// The cached worker ID for the current thread, computed on first call.
-    static THIS_WORKER: std::cell::OnceCell<u32> = const { std::cell::OnceCell::new() };
+/// Lowest-free-first allocator for worker ids.
+struct IdAllocator {
+    next: u32,
+    free: BTreeSet<u32>,
 }
 
-/// Returns the stable worker identifier for the calling thread.
+static ALLOCATOR: Mutex<IdAllocator> = Mutex::new(IdAllocator {
+    next: 0,
+    free: BTreeSet::new(),
+});
+
+fn acquire_id() -> u32 {
+    let mut allocator = ALLOCATOR.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(id) = allocator.free.pop_first() {
+        return id;
+    }
+    let id = allocator.next;
+    allocator.next = allocator
+        .next
+        .checked_add(1)
+        .expect("worker id space exhausted");
+    id
+}
+
+/// Owns the calling thread's id and returns it to the allocator when the
+/// thread exits.
+struct WorkerIdGuard(u32);
+
+impl Drop for WorkerIdGuard {
+    fn drop(&mut self) {
+        ALLOCATOR
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .free
+            .insert(self.0);
+    }
+}
+
+thread_local! {
+    static THIS_WORKER: WorkerIdGuard = WorkerIdGuard(acquire_id());
+}
+
+/// Returns the calling thread's worker identifier.
 ///
-/// Identifiers are dense for Rayon workers (`0..rayon::current_num_threads()`)
-/// and sparse-from-the-top for foreign threads. Treat the result as opaque
-/// for indexing into a `Vec<Option<...>>` and grow the vec lazily on first
-/// observation of an ID.
+/// Unique among live threads and dense across the process; see the module
+/// documentation. During thread teardown, after the thread's own id has been
+/// released, this returns `u32::MAX`.
+#[inline]
 pub fn worker_id() -> u32 {
-    THIS_WORKER.with(|cell| {
-        *cell.get_or_init(|| {
-            if let Some(idx) = rayon::current_thread_index() {
-                idx as u32
-            } else {
-                NEXT_FOREIGN_ID.fetch_sub(1, Ordering::Relaxed)
-            }
-        })
-    })
+    THIS_WORKER.try_with(|guard| guard.0).unwrap_or(u32::MAX)
 }
 
 /// Returns Rayon's current pool size.
 ///
 /// Useful as an initial sizing hint for per-worker accumulators; not an
-/// upper bound, because foreign threads may also observe a [`worker_id`].
+/// upper bound on [`worker_id`].
 #[inline]
 pub fn max_workers() -> u32 {
     rayon::current_num_threads() as u32
@@ -66,43 +103,41 @@ pub fn max_workers() -> u32 {
 mod tests {
     use super::*;
     use std::collections::HashSet;
-    use std::sync::Mutex;
 
     #[test]
     fn worker_id_stable_within_thread() {
-        let a = worker_id();
-        let b = worker_id();
-        assert_eq!(a, b);
+        assert_eq!(worker_id(), worker_id());
     }
 
     #[test]
-    fn worker_ids_are_unique_in_rayon_pool() {
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(4)
-            .build()
-            .unwrap();
-        let observed: Mutex<HashSet<u32>> = Mutex::new(HashSet::new());
-        pool.install(|| {
-            (0..1024usize).for_each(|_| {
-                observed.lock().unwrap().insert(worker_id());
-            });
-        });
-        // Should see at most one ID per pool worker; foreign threads not used.
-        let ids = observed.into_inner().unwrap();
-        assert!(ids.len() <= 4);
-        for id in ids {
-            assert!(id < 4, "rayon worker id {id} out of pool range");
+    fn live_threads_never_share_an_id() {
+        let pools: Vec<_> = (0..3)
+            .map(|_| {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(4)
+                    .build()
+                    .unwrap()
+            })
+            .collect();
+        let seen = Mutex::new(Vec::new());
+        for pool in &pools {
+            pool.broadcast(|_| seen.lock().unwrap().push(worker_id()));
         }
+        seen.lock().unwrap().push(worker_id());
+        let ids = seen.into_inner().unwrap();
+        let unique: HashSet<u32> = ids.iter().copied().collect();
+        assert_eq!(unique.len(), ids.len());
     }
 
     #[test]
-    fn foreign_thread_id_is_distinct_from_rayon_range() {
-        let id = worker_id();
-        // On the main thread the index is None for global rayon, so we
-        // get a foreign id; assert it's outside the typical pool range.
-        assert!(
-            id >= u32::MAX - 1024 || id < max_workers(),
-            "expected foreign id near u32::MAX or rayon pool id; got {id}"
-        );
+    fn exited_threads_return_their_ids() {
+        // Repeatedly spawning short-lived threads must not grow the id range
+        // without bound.
+        let mut max_seen = 0;
+        for _ in 0..200 {
+            let id = std::thread::spawn(worker_id).join().unwrap();
+            max_seen = max_seen.max(id);
+        }
+        assert!(max_seen < 1_000, "ids are recycled, saw {max_seen}");
     }
 }

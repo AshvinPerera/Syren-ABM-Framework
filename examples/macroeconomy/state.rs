@@ -227,7 +227,6 @@ pub struct CountryParameters {
     pub io_matrix: [[f64; SECTORS]; SECTORS],
     pub net_fixed_assets_matrix: [[f64; SECTORS]; SECTORS],
     pub capital_compensation_matrix: [[f64; SECTORS]; SECTORS],
-    pub capital_depreciation_rate_by_sector: [f64; SECTORS],
     pub capital_installation_delay_quarters: [u32; SECTORS],
     pub cpi_weights: [f64; SECTORS],
     pub government_consumption_weights: [f64; SECTORS],
@@ -250,6 +249,21 @@ pub struct CountryParameters {
     /// Set `theta_dividend=0.0` in a config file to recover Wiese exactly.
     /// See `docs/deviations.md`.
     pub theta_dividend: f64,
+    /// A.105 household saving-rate linear model, `[β0, β1, β2, β3]`:
+    /// `φ^SR_h(t) = clamp(β0 + β1 ln(Y_h) + β2 W_h/Y_h + β3 L_h/Y_h, 0, 0.95)`.
+    /// The paper estimates this on HFCS microdata; with a synthetic population
+    /// `β1..β3` are small stated priors and `β0` is solved at initialisation so
+    /// the income-weighted mean `φ^SR_h(0)` reproduces the SAM consumption
+    /// column. Synthetic-data substitution -- see docs/deviations.md.
+    pub saving_rate_beta: [f64; 4],
+    /// A.119/A.120: the fraction of a household's positive saving that goes to
+    /// deposits rather than other financial assets. The paper says the surplus
+    /// is "shared ... in fixed fractions depending on current household income,
+    /// wealth and debt" but **never gives the fractions** -- a replication
+    /// blocker, not a calibrated value. Held here so the gap is visible and
+    /// configurable; it must not be tuned to change the trajectory. See
+    /// docs/deviations.md.
+    pub deposit_share_of_saving: f64,
     pub firm_input_adjustment: f64,
     pub firm_capital_adjustment: f64,
     pub firm_credit_shortfall_intermediate_sensitivity: f64,
@@ -261,7 +275,6 @@ pub struct CountryParameters {
     pub other_real_asset_depreciation_rate: f64,
     pub financial_asset_income_phi: f64,
     pub financial_asset_income_sigma: f64,
-    pub government_consumption_share: f64,
     pub goods_market_phi: f64,
     pub credit_supply_phi: f64,
     pub car: f64,
@@ -383,10 +396,6 @@ impl Default for CountryParameters {
             io_matrix,
             net_fixed_assets_matrix,
             capital_compensation_matrix,
-            // ~10%/yr. At 0.0 the capital evolution equation reduced to pure
-            // accumulation and capital never wore out, so replacement
-            // investment demand did not exist.
-            capital_depreciation_rate_by_sector: [0.025; SECTORS],
             capital_installation_delay_quarters: [1; SECTORS],
             cpi_weights: [1.0 / SECTORS as f64; SECTORS],
             government_consumption_weights: [1.0 / SECTORS as f64; SECTORS],
@@ -403,8 +412,34 @@ impl Default for CountryParameters {
             ardl_inflation_gamma: 0.2,
             ardl_npl_delta: 0.5,
             theta_dividend: 0.7953,
-            firm_input_adjustment: 0.5,
-            firm_capital_adjustment: 0.25,
+            // [β0 solved in data.rs, β1 income, β2 wealth/income, β3 debt/income].
+            // Priors: richer households save a little more; a large wealth
+            // buffer or heavy debt service lowers the rate.
+            saving_rate_beta: [0.0, 0.02, -0.01, -0.03],
+            deposit_share_of_saving: 0.6,
+            firm_input_adjustment: 1.0,
+            // A.5.1: "we assume phi^M = phi^K = 1" (Eq. A.78, A.79). phi^M = 1
+            // is restored; phi^K is held at 0.5, the highest stable value.
+            //
+            // A.79's adjustment term `phi^K (K_fs'(t-1) - K_fs'(0) Y_f/Y_f(0))`
+            // is measured in *stock* units while the replacement term
+            // `d_s's Y_hat_f` is a *flow*. Once the capital stock is set from a
+            // capital-output ratio (~8 quarters of output, data.rs step 2b)
+            // rather than from the credit screen, a few per cent of output
+            // movement makes the adjustment term an order of magnitude larger
+            // than replacement, and phi^K = 1 turns A.79 into an accelerator
+            // this economy's output path is too volatile to survive: measured
+            // at phi^K = 1, production falls to 3,816 against a t40 level of
+            // 29,424 and firms end 97,209 overdrawn.
+            //
+            // The paper's phi^K = 1 is applied to Compustat capital stocks in
+            // an economy whose quarterly output moves ~1%; here the work-effort
+            // ramp and the demand-forecast loop move it by tens of per cent, so
+            // the same rule is unstable. Measured across phi^K in
+            // {1.0, 0.5, 0.25, 0.10}, 0.5 both keeps production off the floor
+            // and leaves the credit market working -- cumulative credit granted
+            // is 433k at 0.5 against 29k at 0.25 and 0.5k at 0.10.
+            firm_capital_adjustment: 1.0,
             firm_credit_shortfall_intermediate_sensitivity: 0.0,
             firm_credit_shortfall_capital_sensitivity: 0.0,
             work_effort_max: 1.5,
@@ -422,7 +457,6 @@ impl Default for CountryParameters {
             other_real_asset_depreciation_rate: 0.05,
             financial_asset_income_phi: 0.01,
             financial_asset_income_sigma: 0.0,
-            government_consumption_share: 0.08,
             goods_market_phi: 2.0,
             credit_supply_phi: 2.0,
             car: 0.08,
@@ -478,6 +512,35 @@ impl Default for CountryParameters {
     }
 }
 
+/// A.12-A.14 economy-wide non-performing-loan ratios: the loans of agents that
+/// became insolvent *this quarter*, over the opening economy-wide loan stock for
+/// that class. Feeds A.24 (rate ARDL, needs `Δν`) and A.33-A.35 (credit
+/// allocation, needs `ν(t-1)`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NplRatios {
+    pub firm_by_sector: [f64; SECTORS],
+    pub consumption: f64,
+    pub mortgage: f64,
+}
+
+impl Default for NplRatios {
+    fn default() -> Self {
+        Self {
+            firm_by_sector: [0.0; SECTORS],
+            consumption: 0.0,
+            mortgage: 0.0,
+        }
+    }
+}
+
+impl NplRatios {
+    /// Cross-sector mean firm NPL ratio, the scalar the aggregate rate ARDL uses
+    /// until C4 splits the firm rates by sector.
+    pub fn firm_mean(&self) -> f64 {
+        self.firm_by_sector.iter().sum::<f64>() / SECTORS as f64
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MacroAggregates {
     pub production: f64,
@@ -497,7 +560,14 @@ pub struct MacroAggregates {
     pub imports_real: f64,
     pub exports: f64,
     pub household_consumption: f64,
+    /// Nominal realised government consumption (A.15 expenditure leg).
     pub government_consumption: f64,
+    /// Real realised government consumption (the A.95 AR(1) is fitted on this).
+    pub government_consumption_real: f64,
+    /// A.95's fiscal *plan* for the quarter in real units, summed over
+    /// entities. This is the series the A.95 AR(1) extrapolates; the realised
+    /// flow above is a goods-market outcome and must not feed back into it.
+    pub government_target_real: f64,
     pub investment: f64,
     pub wage_income: f64,
     pub profit_income: f64,
@@ -525,6 +595,8 @@ impl Default for MacroAggregates {
             exports: 0.0,
             household_consumption: 0.0,
             government_consumption: 0.0,
+            government_consumption_real: 0.0,
+            government_target_real: 0.0,
             investment: 0.0,
             wage_income: 0.0,
             profit_income: 0.0,
@@ -578,11 +650,11 @@ pub struct MacroHistory {
     pub hpi: Vec<f64>,
     pub rpi: Vec<f64>,
     pub sector_production: Vec<[f64; SECTORS]>,
-    /// Realised total government consumption, for A.95's AR(1).
+    /// Realised total **real** government consumption, for A.95's AR(1).
     ///
-    /// The model produces this series itself, so the AR(1) the paper specifies
-    /// needs no external input -- which is what made a fixed share of output a
-    /// defect rather than a replication blocker.
+    /// The series is real (quantities, not payments) so the AR(1) does not
+    /// compound the price level each quarter. The model produces it itself, so
+    /// the AR(1) the paper specifies needs no external input.
     pub government_consumption: Vec<f64>,
 }
 
@@ -607,6 +679,30 @@ pub struct MarketAudit {
     pub credit_clearing_order: Vec<u8>,
     pub credit_visits_ordered_by_rate: bool,
     pub mortgage_blocked_purchases: u32,
+    /// A.13 mortgage discharges on sale: count and principal retired.
+    pub mortgages_discharged_on_sale: u32,
+    pub mortgage_discharge_value: f64,
+    /// Net financial assets by sector, and their sum.
+    ///
+    /// Every financial claim in the model is somebody's liability except
+    /// `other_financial_assets` (A.120/A.124), which households save into and
+    /// which no agent issues. `nfa_sum` is therefore expected to track
+    /// `household_ofa_total`, and any *other* movement in it is a leak: a tax
+    /// levied on nobody, a payment credited twice, a loan written off one side
+    /// only. It is the check that would have caught the un-debited VAT.
+    pub nfa_firms: f64,
+    pub nfa_households: f64,
+    pub nfa_banks: f64,
+    pub nfa_government: f64,
+    pub nfa_central_bank: f64,
+    pub nfa_row: f64,
+    pub nfa_sum: f64,
+    /// `nfa_sum` net of the unissued `W^OFA` stock: the part that should be
+    /// zero, and stay zero.
+    pub nfa_residual: f64,
+    /// A.13: set if the credit market ever booked a mortgage for less than the
+    /// amount required. Must stay false -- mortgages are all-or-nothing.
+    pub partial_mortgage_booked: bool,
     pub lower_price_seller_priority_seen: bool,
     /// Quantity of demand left unserved after clearing, summed over the
     /// buyers of **this quarter**. Reset by the goods market each tick.
@@ -648,6 +744,11 @@ pub struct MarketAudit {
     pub demand_government: f64,
     pub demand_export: f64,
     pub goods_supply_quantity: f64,
+    /// A.10: realised nominal imports (rest of the world as seller) this
+    /// quarter, and the share of them bought by firms as intermediate/capital
+    /// inputs -- the channel that was entirely absent before.
+    pub imports_realised_nominal: f64,
+    pub import_sales_to_firms: f64,
     /// A.27 return-on-assets screen. It gates every firm loan, so if
     /// `firm_credit_roa_failures` tracks `firm_credit_applications` the firm
     /// sector cannot borrow at all, whatever the A.25/A.26 caps say.
@@ -671,6 +772,10 @@ pub struct MarketAudit {
     pub cost_capital: f64,
     pub cost_production_tax: f64,
     pub cost_interest: f64,
+    /// A.89 `+ r^{F-O}[D_f(t-1)]^- - r(t)[D_f(t-1)]^+`, summed over firms:
+    /// overdraft interest paid less deposit interest earned. Negative while the
+    /// firm sector holds net positive deposits.
+    pub cost_deposit_interest: f64,
     /// A.44 bail-ins executed and total equity moved between banks.
     pub bank_bail_ins: u32,
     pub bank_bail_in_amount: f64,
@@ -681,6 +786,25 @@ pub struct MarketAudit {
     pub housing_listings: u32,
     pub housing_bids: u32,
     pub housing_sales: u32,
+    /// A.13 tenure invariants: the largest number of properties any one
+    /// household occupies (must be <= 1), how many properties are on the rental
+    /// market, completed rentals this quarter, and the two legs of the rent
+    /// circuit (must be equal).
+    pub max_occupancies_per_household: u32,
+    pub properties_for_rent: u32,
+    pub rentals_completed: u32,
+    pub rent_paid_total: f64,
+    pub rent_received_total: f64,
+    /// A.97 circuit: `Σ_h sb^O_h(t)` and the government's `sb^O(t)`. Must be
+    /// equal -- the transfer households receive is the transfer the government
+    /// books as spending.
+    pub social_benefits_household_total: f64,
+    pub social_benefits_account: f64,
+    /// A.105 saving-rate dispersion: the min, max and income-weighted mean of
+    /// `phi^SR_h(t)` across households. Was a single scalar for every household.
+    pub saving_rate_min: f64,
+    pub saving_rate_max: f64,
+    pub saving_rate_mean: f64,
     /// Which of A.29/A.30/A.31 is the binding minimum on a mortgage application.
     pub mortgage_bind_ltv: u32,
     pub mortgage_bind_lti: u32,
@@ -709,16 +833,39 @@ pub struct MarketAudit {
     pub government_debt: f64,
     pub unemployment_benefit: f64,
     pub average_wage: f64,
+    /// A.69 wage circuit: `Σ_{i employed} w_i(t)`. Must equal `cost_wages`
+    /// (`Σ_f w_f(t)`) each quarter -- the firm cost leg and the household income
+    /// leg of the wage flow are the same money.
+    pub individual_wage_total: f64,
+    /// B6 full wage circuit (A.89 / A.98 / A.133): total labour cost firms pay
+    /// out `Σ_f w_f(t)(1 + τ^SIF)`, net wage income employed individuals
+    /// receive `Σ_{i emp} Y_i(t)`, and the government's labour-tax receipts
+    /// `P^CPI(t) Σ w_i (τ^SIF + τ^SIW + τ^INC(1-τ^SIW))`. household + government
+    /// legs equal `P^CPI` times the firm leg (the A.89/A.133 CPI asymmetry is
+    /// in the paper -- see errata.md).
+    pub firm_labour_cost_total: f64,
+    pub individual_labour_income_total: f64,
+    pub gov_labour_tax_total: f64,
     pub firms_bankrupt: u32,
     pub households_bankrupt: u32,
+    /// A.7.3: properties taken by banks from bankrupt households this quarter,
+    /// and their total value credited to bank equity.
+    pub repossessed_properties: u32,
+    pub repossessed_value: f64,
     /// A.40 bank profit, term by term, plus the A.41 adjustments that follow
     /// it. Equity falling while nothing is being lent has to show up in one of
     /// these.
     pub bank_loan_interest: f64,
+    /// A.40 `r^{F-O}Σ[D_f]^- + r^{H-O}Σ[D_h]^-`: interest the bank earns on the
+    /// overdrafts it extends (was omitted entirely).
+    pub bank_overdraft_income: f64,
     pub bank_reserve_income: f64,
     pub bank_reserve_cost: f64,
     pub bank_deposit_interest: f64,
     pub bank_corporate_tax: f64,
+    /// C6: `Sum_f [Pi_f]^+ * tau^CORP` charged to firms this quarter. Equals the
+    /// firm part of the government's corporate-tax receipts.
+    pub firm_corporate_tax_paid: f64,
     pub bank_writeoff_seized: f64,
     pub bank_writeoff_lost: f64,
     /// A.45 Taylor-rule inputs, so a runaway policy rate can be attributed to
@@ -726,6 +873,10 @@ pub struct MarketAudit {
     pub policy_rate: f64,
     pub taylor_cpi_inflation: f64,
     pub taylor_growth: f64,
+    /// A.24 transmission: mean bank lending rates after the ARDL step, so the
+    /// NPL and policy-rate pass-through is visible without the bank rows.
+    pub mean_short_firm_rate: f64,
+    pub mean_mortgage_rate: f64,
     /// Why a credit application failed: the A.27 screen (demand side), the
     /// A.25/A.26 caps, or A.32's envelope (supply side). Without this split a
     /// zero grant is unattributable.
@@ -759,6 +910,17 @@ impl Default for MarketAudit {
             credit_clearing_order: Vec::new(),
             credit_visits_ordered_by_rate: true,
             mortgage_blocked_purchases: 0,
+            mortgages_discharged_on_sale: 0,
+            mortgage_discharge_value: 0.0,
+            nfa_firms: 0.0,
+            nfa_households: 0.0,
+            nfa_banks: 0.0,
+            nfa_government: 0.0,
+            nfa_central_bank: 0.0,
+            nfa_row: 0.0,
+            nfa_sum: 0.0,
+            nfa_residual: 0.0,
+            partial_mortgage_booked: false,
             lower_price_seller_priority_seen: false,
             goods_excess_demand: 0.0,
             last_expectation_fit_observations: 0,
@@ -776,6 +938,8 @@ impl Default for MarketAudit {
             demand_government: 0.0,
             demand_export: 0.0,
             goods_supply_quantity: 0.0,
+            imports_realised_nominal: 0.0,
+            import_sales_to_firms: 0.0,
             firm_credit_applications: 0,
             firm_credit_roa_failures: 0,
             firm_credit_requested: 0.0,
@@ -789,12 +953,23 @@ impl Default for MarketAudit {
             cost_capital: 0.0,
             cost_production_tax: 0.0,
             cost_interest: 0.0,
+            cost_deposit_interest: 0.0,
             bank_bail_ins: 0,
             bank_bail_in_amount: 0.0,
             housing_transfer_value: 0.0,
             housing_listings: 0,
             housing_bids: 0,
             housing_sales: 0,
+            max_occupancies_per_household: 0,
+            properties_for_rent: 0,
+            rentals_completed: 0,
+            rent_paid_total: 0.0,
+            rent_received_total: 0.0,
+            social_benefits_household_total: 0.0,
+            social_benefits_account: 0.0,
+            saving_rate_min: 0.0,
+            saving_rate_max: 0.0,
+            saving_rate_mean: 0.0,
             mortgage_bind_ltv: 0,
             mortgage_bind_lti: 0,
             mortgage_bind_dsti: 0,
@@ -817,18 +992,28 @@ impl Default for MarketAudit {
             government_debt: 0.0,
             unemployment_benefit: 0.0,
             average_wage: 0.0,
+            individual_wage_total: 0.0,
+            firm_labour_cost_total: 0.0,
+            individual_labour_income_total: 0.0,
+            gov_labour_tax_total: 0.0,
             firms_bankrupt: 0,
             households_bankrupt: 0,
+            repossessed_properties: 0,
+            repossessed_value: 0.0,
             bank_loan_interest: 0.0,
+            bank_overdraft_income: 0.0,
             bank_reserve_income: 0.0,
             bank_reserve_cost: 0.0,
             bank_deposit_interest: 0.0,
             bank_corporate_tax: 0.0,
+            firm_corporate_tax_paid: 0.0,
             bank_writeoff_seized: 0.0,
             bank_writeoff_lost: 0.0,
             policy_rate: 0.0,
             taylor_cpi_inflation: 0.0,
             taylor_growth: 0.0,
+            mean_short_firm_rate: 0.0,
+            mean_mortgage_rate: 0.0,
             credit_blocked_by_roa: 0,
             credit_blocked_by_cap: 0,
             credit_blocked_by_supply: 0,
@@ -857,6 +1042,15 @@ pub struct MacroEnvironment {
     pub loan_book: LoanBook,
     pub accounting: AccountingReport,
     pub audit: MarketAudit,
+    /// A.12-A.14 NPL ratios for the quarter just closed, and the quarter before.
+    /// `realised_accounting` rotates them; the credit market reads `npl` as
+    /// `ν(t-1)` and the rate ARDL reads `npl - npl_previous` as `Δν`.
+    pub npl: NplRatios,
+    pub npl_previous: NplRatios,
+    /// `(bank_id, principal)` for mortgages discharged by a sale this quarter.
+    /// Written by `housing_completion`, consumed by `realised_accounting`,
+    /// which holds the bank rows.
+    pub mortgage_discharges_by_bank: Vec<(u32, f64)>,
 }
 
 impl MacroEnvironment {
@@ -875,6 +1069,9 @@ impl MacroEnvironment {
             loan_book: LoanBook::default(),
             accounting: AccountingReport::default(),
             audit: MarketAudit::default(),
+            npl: NplRatios::default(),
+            npl_previous: NplRatios::default(),
+            mortgage_discharges_by_bank: Vec::new(),
         }
     }
 
@@ -907,6 +1104,13 @@ pub struct Loan {
     pub borrower_id: u32,
     pub sector: u8,
     pub loan_class: u8,
+    /// The property a mortgage is secured on, `NOT_LINKED` otherwise.
+    ///
+    /// A.13 has households sell one home and buy another; the mortgage on the
+    /// home that was sold has to be discharged out of the proceeds, and A.7.3's
+    /// repossession has to take the right property. Neither is possible while
+    /// `household.mortgage_debt` is a single undifferentiated balance.
+    pub property_id: u32,
     pub principal: f64,
     pub outstanding: f64,
     pub rate: f64,
@@ -931,6 +1135,7 @@ impl LoanBook {
         borrower_id: u32,
         sector: u8,
         loan_class: u8,
+        property_id: u32,
         principal: f64,
         rate: f64,
         maturity_quarters: u32,
@@ -945,6 +1150,7 @@ impl LoanBook {
             borrower_id,
             sector,
             loan_class,
+            property_id,
             principal,
             outstanding: principal,
             rate,

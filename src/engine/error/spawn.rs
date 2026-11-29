@@ -40,7 +40,6 @@
 //! }
 //! ```
 
-use std::any::TypeId;
 use std::fmt;
 
 use crate::engine::types::{ChunkID, ComponentID, RowID};
@@ -90,7 +89,7 @@ pub enum SpawnError {
     /// the maximum representable count given `SHARD_BITS`.
     InvalidShardCount {
         /// Number of shards that was requested.
-        requested: u16,
+        requested: usize,
 
         /// Maximum number of shards supported by the current bit layout.
         max: u16,
@@ -106,18 +105,22 @@ pub enum SpawnError {
     /// contained entities.
     ArchetypeNotEmpty,
 
+    /// Every archetype id is in use; no further component signature can be
+    /// stored.
+    ArchetypeCapacityExceeded {
+        /// Number of archetypes the id type can address.
+        capacity: usize,
+    },
+
     /// Failed while swap-removing a component from storage.
-    StorageSwapRemoveFailed(AttributeError),
+    StorageSwapRemoveFailed(Box<AttributeError>),
 
     /// Failed while pushing component data into storage.
-    StoragePushFailedWith(AttributeError),
+    StoragePushFailedWith(Box<AttributeError>),
 
     /// A required component was missing during entity construction.
     MissingComponent {
-        /// Runtime type identifier of the missing component.
-        type_id: TypeId,
-
-        /// Human-readable component name.
+        /// Type name of the missing component.
         name: &'static str,
     },
 
@@ -157,7 +160,7 @@ pub enum SpawnError {
     InvalidComponentId,
 
     /// Component registry / factory error encountered during spawn or structural mutation.
-    Registry(RegistryError),
+    Registry(Box<RegistryError>),
 }
 
 impl fmt::Display for SpawnError {
@@ -174,6 +177,9 @@ impl fmt::Display for SpawnError {
             SpawnError::EmptyArchetype => write!(f, "archetype contains no components"),
             SpawnError::ArchetypeNotEmpty => {
                 write!(f, "cannot remove component from non-empty archetype")
+            }
+            SpawnError::ArchetypeCapacityExceeded { capacity } => {
+                write!(f, "archetype capacity of {capacity} exceeded")
             }
             SpawnError::StorageSwapRemoveFailed(e) => {
                 write!(f, "failed to swap-remove from storage: {e}")
@@ -238,12 +244,12 @@ impl From<StaleEntityError> for SpawnError {
 
 impl From<AttributeError> for SpawnError {
     fn from(e: AttributeError) -> Self {
-        SpawnError::StoragePushFailedWith(e)
+        SpawnError::StoragePushFailedWith(Box::new(e))
     }
 }
 
 impl From<RegistryError> for SpawnError {
     fn from(e: RegistryError) -> Self {
-        SpawnError::Registry(e)
+        SpawnError::Registry(Box::new(e))
     }
 }

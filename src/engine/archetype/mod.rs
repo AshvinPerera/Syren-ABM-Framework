@@ -66,3 +66,5 @@ mod migration;
 
 pub use access::ChunkBorrow;
 pub use core::Archetype;
+pub(crate) use core::ArchetypeMeta;
+pub(crate) use migration::AddedValues;

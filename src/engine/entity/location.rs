@@ -8,7 +8,7 @@
 //!
 //! Locations are kept in sync with the storage layer - any operation that
 //! moves component rows (insertion, removal, archetype migration, or despawn)
-//! must update or invalidate the corresponding `EntityLocation` atomically.
+//! must update or invalidate the corresponding `EntityLocation` in the same structural change.
 
 use crate::engine::types::{ArchetypeID, ChunkID, RowID};
 
@@ -20,7 +20,7 @@ use crate::engine::types::{ArchetypeID, ChunkID, RowID};
 ///
 /// ## Invariants
 /// - Must always reflect the true location of the entity's component row.
-/// - Updated atomically with archetype row moves.
+/// - Updated together with archetype row moves.
 /// - Invalidated immediately on despawn.
 #[derive(Clone, Copy, Debug, Default)]
 #[must_use]

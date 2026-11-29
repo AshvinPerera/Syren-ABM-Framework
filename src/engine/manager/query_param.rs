@@ -85,6 +85,77 @@ pub unsafe trait QueryParam: 'static {
     unsafe fn for_each_chunk<F>(reads: &[&[u8]], writes: &mut [&mut [u8]], f: &F)
     where
         F: for<'a> Fn(Self::Item<'a>);
+
+    /// Fallible form of [`for_each_chunk`](Self::for_each_chunk): stops at
+    /// the first error and returns it.
+    ///
+    /// # Safety
+    ///
+    /// As [`for_each_chunk`](Self::for_each_chunk).
+    unsafe fn for_each_chunk_fallible<F>(
+        reads: &[&[u8]],
+        writes: &mut [&mut [u8]],
+        f: &F,
+    ) -> ECSResult<()>
+    where
+        F: for<'a> Fn(Self::Item<'a>) -> ECSResult<()>,
+    {
+        let first: std::cell::Cell<Option<ECSError>> = std::cell::Cell::new(None);
+        let visit = |item: Self::Item<'_>| {
+            let pending = first.take();
+            if pending.is_none() {
+                if let Err(error) = f(item) {
+                    first.set(Some(error));
+                    return;
+                }
+            }
+            first.set(pending);
+        };
+        // SAFETY: forwarded from the caller.
+        unsafe { Self::for_each_chunk(reads, writes, &visit) };
+        first.into_inner().map_or(Ok(()), Err)
+    }
+
+    /// Visits the rows `rows` of one chunk, given as column base pointers
+    /// and element sizes. Used for shuffled activation orders.
+    ///
+    /// The default builds one-row slices; the provided tuple
+    /// implementations index the typed columns directly.
+    ///
+    /// # Safety
+    ///
+    /// Each pointer is the base of a column of the declared type holding at
+    /// least `max(rows) + 1` initialised rows; `rows` holds no duplicates,
+    /// and no other reference to those rows exists.
+    #[doc(hidden)]
+    unsafe fn for_each_indexed<F>(
+        rows: &[u32],
+        reads: &[*const u8],
+        writes: &[*mut u8],
+        read_sizes: &[usize],
+        write_sizes: &[usize],
+        f: &F,
+    ) where
+        F: for<'a> Fn(Self::Item<'a>),
+    {
+        let mut r: smallvec::SmallVec<[&[u8]; 8]> = smallvec::SmallVec::new();
+        let mut w: smallvec::SmallVec<[&mut [u8]; 8]> = smallvec::SmallVec::new();
+        for &row in rows {
+            let row = row as usize;
+            r.clear();
+            w.clear();
+            // SAFETY: forwarded from the caller; rows are distinct.
+            unsafe {
+                for (&p, &size) in reads.iter().zip(read_sizes) {
+                    r.push(std::slice::from_raw_parts(p.add(row * size), size));
+                }
+                for (&p, &size) in writes.iter().zip(write_sizes) {
+                    w.push(std::slice::from_raw_parts_mut(p.add(row * size), size));
+                }
+                Self::for_each_chunk(&r, &mut w, f);
+            }
+        }
+    }
 }
 
 /// Entity-aware variant of [`QueryParam`].
@@ -163,6 +234,19 @@ unsafe impl<A: 'static + Send + Sync> QueryParam for Read<A> {
             f(v);
         }
     }
+
+    unsafe fn for_each_chunk_fallible<F>(
+        reads: &[&[u8]],
+        _writes: &mut [&mut [u8]],
+        f: &F,
+    ) -> ECSResult<()>
+    where
+        F: for<'a> Fn(Self::Item<'a>) -> ECSResult<()>,
+    {
+        // SAFETY: Caller guarantees the byte slice is correctly typed for A.
+        let a = unsafe { cast_slice::<A>(reads[0].as_ptr(), reads[0].len()) };
+        a.iter().try_for_each(f)
+    }
 }
 
 unsafe impl<A: 'static + Send + Sync> EntityQueryParam for Read<A> {
@@ -228,6 +312,19 @@ unsafe impl<A: 'static + Send + Sync> QueryParam for Write<A> {
             f(v);
         }
     }
+
+    unsafe fn for_each_chunk_fallible<F>(
+        _reads: &[&[u8]],
+        writes: &mut [&mut [u8]],
+        f: &F,
+    ) -> ECSResult<()>
+    where
+        F: for<'a> Fn(Self::Item<'a>) -> ECSResult<()>,
+    {
+        // SAFETY: Caller guarantees the byte slice is correctly typed for A.
+        let a = unsafe { cast_slice_mut::<A>(writes[0].as_mut_ptr(), writes[0].len()) };
+        a.iter_mut().try_for_each(f)
+    }
 }
 
 unsafe impl<A: 'static + Send + Sync> EntityQueryParam for Write<A> {
@@ -286,8 +383,8 @@ macro_rules! impl_query_param_tuple {
                 if query.reads().len() != expected_reads || query.writes().len() != expected_writes {
                     return Err(ECSError::from(InternalViolation::QueryShapeMismatch {
                         method: $method,
-                        expected_reads,
-                        expected_writes,
+                        expected_reads: expected_reads as u16,
+                        expected_writes: expected_writes as u16,
                     }));
                 }
                 $(
@@ -326,11 +423,65 @@ macro_rules! impl_query_param_tuple {
                 let _len: usize;
                 impl_query_param_tuple!(@first_len _len, [$($R),*], [$($W),*]);
 
-                $( debug_assert_eq!($R.len(), _len); )*
-                $( debug_assert_eq!($W.len(), _len); )*
+                // Reslice every column to the common length once, so the loop
+                // below carries no bounds checks.
+                $( let $R = &$R[.._len]; )*
+                $( let $W = &mut $W[.._len]; )*
 
                 for _i in 0.._len {
                     f(($(&$R[_i],)* $(&mut $W[_i],)*));
+                }
+            }
+
+            #[allow(unused_variables, unused_assignments, non_snake_case)]
+            unsafe fn for_each_chunk_fallible<Func>(
+                reads: &[&[u8]],
+                writes: &mut [&mut [u8]],
+                f: &Func,
+            ) -> ECSResult<()>
+            where
+                Func: for<'a> Fn(Self::Item<'a>) -> ECSResult<()>,
+            {
+                // SAFETY: Caller guarantees byte slices are correctly typed
+                // and aligned for the corresponding component types.
+                $(
+                    let $R = unsafe {
+                        cast_slice::<$R>(reads[$ri].as_ptr(), reads[$ri].len())
+                    };
+                )*
+                $(
+                    let $W = unsafe {
+                        cast_slice_mut::<$W>(writes[$wi].as_mut_ptr(), writes[$wi].len())
+                    };
+                )*
+                let _len: usize;
+                impl_query_param_tuple!(@first_len _len, [$($R),*], [$($W),*]);
+                $( let $R = &$R[.._len]; )*
+                $( let $W = &mut $W[.._len]; )*
+                for _i in 0.._len {
+                    f(($(&$R[_i],)* $(&mut $W[_i],)*))?;
+                }
+                Ok(())
+            }
+
+            #[allow(unused_variables, non_snake_case)]
+            unsafe fn for_each_indexed<Func>(
+                rows: &[u32],
+                reads: &[*const u8],
+                writes: &[*mut u8],
+                _read_sizes: &[usize],
+                _write_sizes: &[usize],
+                f: &Func,
+            ) where
+                Func: for<'a> Fn(Self::Item<'a>),
+            {
+                $( let $R = reads[$ri] as *const $R; )*
+                $( let $W = writes[$wi] as *mut $W; )*
+                for &row in rows {
+                    let row = row as usize;
+                    // SAFETY: the caller guarantees typed, initialised,
+                    // distinct rows that nothing else references.
+                    unsafe { f(($(&*$R.add(row),)* $(&mut *$W.add(row),)*)) };
                 }
             }
         }
@@ -368,9 +519,9 @@ macro_rules! impl_query_param_tuple {
                 let _len: usize;
                 impl_query_param_tuple!(@first_len _len, [$($R),*], [$($W),*]);
 
-                debug_assert_eq!(entities.len(), _len);
-                $( debug_assert_eq!($R.len(), _len); )*
-                $( debug_assert_eq!($W.len(), _len); )*
+                let entities = &entities[.._len];
+                $( let $R = &$R[.._len]; )*
+                $( let $W = &mut $W[.._len]; )*
 
                 for _i in 0.._len {
                     f((entities[_i], $(&$R[_i],)* $(&mut $W[_i],)*));
@@ -405,9 +556,9 @@ macro_rules! impl_query_param_tuple {
                 let _len: usize;
                 impl_query_param_tuple!(@first_len _len, [$($R),*], [$($W),*]);
 
-                debug_assert_eq!(entities.len(), _len);
-                $( debug_assert_eq!($R.len(), _len); )*
-                $( debug_assert_eq!($W.len(), _len); )*
+                let entities = &entities[.._len];
+                $( let $R = &$R[.._len]; )*
+                $( let $W = &mut $W[.._len]; )*
 
                 for _i in 0.._len {
                     f((entities[_i], $(&$R[_i],)* $(&mut $W[_i],)*))?;

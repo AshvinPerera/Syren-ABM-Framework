@@ -1,24 +1,37 @@
 //! ECS system scheduling and execution.
 //!
 //! The scheduler compiles declared system access into an execution plan. The
-//! plan is built from a dependency graph so producer/consumer channels and
-//! explicit ordering constraints determine execution order, while component
-//! conflicts are serialized deterministically without forcing a command
-//! boundary.
+//! plan is built from a dependency graph:
+//!
+//! - a producer of a channel runs before its consumers, with a command
+//!   boundary in between (the channel is finalised there);
+//! - an explicit [`Scheduler::add_ordering`] edge runs the dependency first,
+//!   also with a boundary in between;
+//! - two systems whose component access conflicts run in system-id order, in
+//!   different stages but without a forced boundary, unless an explicit
+//!   ordering already orders them the other way.
+//!
+//! Stages are packed greedily; among the systems that are ready, those on
+//! the longest remaining dependency chain are considered first (ties by
+//! system id). Plans are a pure function of the registered systems and
+//! orderings.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 
 use rayon::prelude::*;
 
 use crate::engine::activation::{
-    with_activation_context, with_run_context, ActivationContext, ActivationOrder, RunContext,
+    with_activation_context, with_position, with_run_context, ActivationContext, ActivationOrder,
+    RunContext, SystemContext,
 };
 use crate::engine::boundary::BoundaryChannelProfile;
 use crate::engine::commands::CommandEvents;
 use crate::engine::component::or_signature_in_place;
 use crate::engine::error::{ECSError, ECSResult, ExecutionError};
 use crate::engine::manager::ECSReference;
+use crate::engine::reachability::Predecessors;
 use crate::engine::systems::{AccessSets, System, SystemBackend};
 use crate::engine::types::{ChannelID, SystemID};
 use crate::profiling::profiler;
@@ -162,6 +175,9 @@ struct DependencyGraph {
     edges: Vec<Vec<DependencyEdge>>,
     in_degree: Vec<usize>,
     boundary_predecessors: Vec<Vec<usize>>,
+    /// Number of systems on the longest dependency chain starting at each
+    /// position (the system itself included).
+    critical_path: Vec<usize>,
 }
 
 /// Stores systems, compiles them into conflict-free execution stages, and
@@ -178,10 +194,16 @@ pub struct Scheduler {
     validation_error: Option<ECSError>,
     /// Per-system activation orders.
     activation_orders: Vec<(SystemID, ActivationOrder)>,
+    /// Activation order of `systems[i]`, resolved by `rebuild`.
+    resolved_orders: Vec<ActivationOrder>,
     /// Global RNG seed for shuffle activation orders.
     seed: u64,
     /// Explicit ordering edges.
     ordering_edges: Vec<OrderingEdge>,
+    /// Tick passed to systems by the next [`run`](Scheduler::run).
+    next_tick: u64,
+    /// When set, systems may access components outside their declaration.
+    allow_undeclared_access: bool,
 }
 
 impl Default for Scheduler {
@@ -201,8 +223,11 @@ impl Scheduler {
             cycle_error: None,
             validation_error: None,
             activation_orders: Vec::new(),
+            resolved_orders: Vec::new(),
             seed: 0,
             ordering_edges: Vec::new(),
+            next_tick: 0,
+            allow_undeclared_access: false,
         }
     }
 
@@ -259,6 +284,7 @@ impl Scheduler {
 
     /// Sets the activation order for a specific system.
     pub fn set_activation_order(&mut self, system_id: SystemID, order: ActivationOrder) {
+        self.dirty = true;
         if let Some(entry) = self
             .activation_orders
             .iter_mut()
@@ -280,11 +306,37 @@ impl Scheduler {
     }
 
     /// Sets the global RNG seed used by shuffle activation orders.
-    pub fn seed(&mut self, global_seed: u64) {
+    pub fn set_seed(&mut self, global_seed: u64) {
         self.seed = global_seed;
     }
 
-    /// Adds an explicit ordering constraint.
+    /// Sets the global RNG seed used by shuffle activation orders.
+    #[deprecated(since = "0.7.0", note = "renamed to `set_seed`")]
+    pub fn seed(&mut self, global_seed: u64) {
+        self.set_seed(global_seed);
+    }
+
+    /// Lets systems access components outside their declared
+    /// [`AccessSets`] (`false` by default).
+    ///
+    /// By default every query a system issues, and every
+    /// `read_entity_component`, must stay within the system's declaration;
+    /// otherwise it returns
+    /// [`ExecutionError::UndeclaredAccess`](crate::ExecutionError::UndeclaredAccess).
+    /// The scheduler relies on declarations to keep conflicting systems out
+    /// of one stage, so enabling this can turn the error into blocking or
+    /// `BorrowConflict`s between concurrently running systems. Intended as a
+    /// migration aid while declarations are corrected.
+    pub fn allow_undeclared_access(&mut self, allow: bool) {
+        self.allow_undeclared_access = allow;
+    }
+
+    /// Adds an explicit ordering constraint: `dependent` runs in a later
+    /// stage than `dependency`.
+    ///
+    /// Every ordering edge places a command boundary between the two
+    /// systems, so `dependent` also observes `dependency`'s deferred
+    /// commands.
     pub fn add_ordering(&mut self, dependent: SystemID, dependency: SystemID) {
         self.ordering_edges.push(OrderingEdge {
             dependency,
@@ -306,6 +358,12 @@ impl Scheduler {
             self.dirty = false;
             return;
         }
+
+        self.resolved_orders = self
+            .systems
+            .iter()
+            .map(|system| self.activation_order(system.id()))
+            .collect();
 
         let mut indices: Vec<usize> = (0..self.systems.len()).collect();
         indices.sort_by_key(|&i| self.systems[i].id());
@@ -410,12 +468,71 @@ impl Scheduler {
             );
         }
 
+        // Conflicting systems run in system-id order, without a boundary,
+        // unless an explicit path already orders them the other way.
+        let mut predecessors = Predecessors::new(n);
+        for (from, list) in edges.iter().enumerate() {
+            for edge in list {
+                predecessors.add_edge(from, edge.to);
+            }
+        }
+        for a in 0..n {
+            // Holds for the whole row: the edges it adds leave `a`, so they
+            // give no node a path to `a` that it did not have.
+            let before_a = predecessors.ancestors(a);
+            for b in (a + 1)..n {
+                if !access[a].component_conflict(access[b])
+                    || predecessors.has_edge(a, b)
+                    || before_a.contains(b)
+                {
+                    continue;
+                }
+                edges[a].push(DependencyEdge { to: b });
+                in_degree[b] += 1;
+                predecessors.add_edge(a, b);
+            }
+        }
+
+        let critical_path = Self::critical_paths(&edges)?;
         Ok(DependencyGraph {
             sorted_indices,
             edges,
             in_degree,
             boundary_predecessors,
+            critical_path,
         })
+    }
+
+    /// Longest chain length from every node, or `SchedulerCycle`.
+    fn critical_paths(edges: &[Vec<DependencyEdge>]) -> ECSResult<Vec<usize>> {
+        let n = edges.len();
+        let mut in_degree = vec![0usize; n];
+        for list in edges {
+            for e in list {
+                in_degree[e.to] += 1;
+            }
+        }
+        let mut order = Vec::with_capacity(n);
+        let mut ready: Vec<usize> = (0..n).filter(|&i| in_degree[i] == 0).collect();
+        while let Some(node) = ready.pop() {
+            order.push(node);
+            for e in &edges[node] {
+                in_degree[e.to] -= 1;
+                if in_degree[e.to] == 0 {
+                    ready.push(e.to);
+                }
+            }
+        }
+        if order.len() != n {
+            return Err(ECSError::from(ExecutionError::SchedulerCycle));
+        }
+        let mut path = vec![1usize; n];
+        for &node in order.iter().rev() {
+            for e in &edges[node] {
+                path[node] = path[node].max(path[e.to] + 1);
+            }
+        }
+        Ok(path)
     }
 
     fn add_edge(
@@ -447,9 +564,11 @@ impl Scheduler {
         let mut last_boundary: Option<usize> = None;
 
         while scheduled_count < n {
-            let ready: Vec<usize> = (0..n)
+            let mut ready: Vec<usize> = (0..n)
                 .filter(|&pos| !scheduled[pos] && in_degree[pos] == 0)
                 .collect();
+            // Longest remaining chain first; positions are in system-id order.
+            ready.sort_by_key(|&pos| (std::cmp::Reverse(graph.critical_path[pos]), pos));
 
             if ready.is_empty() {
                 return Err(ECSError::from(ExecutionError::SchedulerCycle));
@@ -535,8 +654,7 @@ impl Scheduler {
             self.plan.push(Stage::boundary());
         }
 
-        self.compute_finalised_channels();
-        Ok(())
+        self.compute_finalised_channels()
     }
 
     fn boundary_predecessors_satisfied(
@@ -607,7 +725,13 @@ impl Scheduler {
         }
     }
 
-    fn compute_finalised_channels(&mut self) {
+    /// Assigns every produced channel to the boundary after its last producer.
+    ///
+    /// # Errors
+    /// [`ExecutionError::SchedulerInvariantViolation`] if a consumer would run
+    /// before that boundary; the packer never produces such a plan, so this
+    /// guards the invariant rather than any user input.
+    fn compute_finalised_channels(&mut self) -> ECSResult<()> {
         for stage in &mut self.plan {
             stage.finalised_channels.clear();
             stage.finalised_channel_profiles.clear();
@@ -639,22 +763,18 @@ impl Scheduler {
             let Some(producer_stage) = last_producer_stage else {
                 continue;
             };
+            let violation = || ECSError::from(ExecutionError::SchedulerInvariantViolation);
             let boundary_idx = match first_consumer_stage {
                 Some(consumer_stage) => {
-                    let Some(boundary_idx) = self.next_boundary_after(producer_stage) else {
-                        continue;
-                    };
+                    let boundary_idx = self
+                        .next_boundary_after(producer_stage)
+                        .ok_or_else(violation)?;
                     if boundary_idx >= consumer_stage {
-                        continue;
+                        return Err(violation());
                     }
                     boundary_idx
                 }
-                None => {
-                    let Some(boundary_idx) = self.trailing_boundary() else {
-                        continue;
-                    };
-                    boundary_idx
-                }
+                None => self.trailing_boundary().ok_or_else(violation)?,
             };
 
             let channels = &mut self.plan[boundary_idx].finalised_channels;
@@ -675,6 +795,22 @@ impl Scheduler {
                 .collect();
             self.plan[stage_idx].finalised_channel_profiles = profiles;
         }
+        Ok(())
+    }
+
+    /// Channels that some system consumes but no system produces.
+    ///
+    /// Their consumers always read an empty channel from the scheduler's
+    /// point of view; this is expected for values written outside systems
+    /// (for example environment keys set during setup) and a declaration
+    /// mistake otherwise.
+    pub fn unproduced_consumed_channels(&self) -> Vec<ChannelID> {
+        let produced = self.aggregate_produces();
+        let consumed: BTreeSet<ChannelID> = self.aggregate_consumes().iter().collect();
+        consumed
+            .into_iter()
+            .filter(|&c| !produced.contains(c))
+            .collect()
     }
 
     fn channel_backend_profile(&self, channel_id: ChannelID) -> BoundaryChannelProfile {
@@ -763,6 +899,11 @@ impl Scheduler {
     }
 
     /// Runs the schedule once.
+    ///
+    /// Systems observe the scheduler's seed and an internal tick counter
+    /// that starts at `0` and advances by one per run (also after
+    /// [`run_with_context`](Self::run_with_context), which sets it to the
+    /// tick after the one it was given).
     pub fn run(&mut self, ecs: ECSReference<'_>) -> ECSResult<()> {
         self.run_with_lifecycle_events(ecs, |_| Ok(()))
     }
@@ -783,11 +924,22 @@ impl Scheduler {
         ecs: ECSReference<'_>,
         on_lifecycle_events: impl FnMut(&CommandEvents) -> ECSResult<()>,
     ) -> ECSResult<()> {
-        self.run_with_context_and_lifecycle_events(ecs, self.seed, 0, on_lifecycle_events)
+        let tick = self.next_tick;
+        self.run_with_context_and_lifecycle_events(ecs, self.seed, tick, on_lifecycle_events)
     }
 
     /// Runs the schedule once with deterministic execution context and reports
     /// lifecycle events after each command drain.
+    ///
+    /// Systems of one stage run concurrently. If any of them fails, the error
+    /// of the system with the lowest id is returned, every command the stage's
+    /// systems deferred is discarded, and later stages do not run. Earlier
+    /// stages' effects remain applied.
+    ///
+    /// # Panics
+    /// If a system panics, the panic propagates once the other systems of its
+    /// stage have finished, and the stage's commands are discarded in the same
+    /// way.
     pub fn run_with_context_and_lifecycle_events(
         &mut self,
         ecs: ECSReference<'_>,
@@ -797,6 +949,7 @@ impl Scheduler {
     ) -> ECSResult<()> {
         let _g = profiler::span("Scheduler::run");
 
+        self.next_tick = tick.wrapping_add(1);
         self.rebuild();
 
         if let Some(ref e) = self.validation_error {
@@ -806,16 +959,15 @@ impl Scheduler {
             return Err(e.clone());
         }
 
+        #[cfg(feature = "profiling")]
         static BACKEND_CPU: &str = "CPU";
-        #[cfg(feature = "gpu")]
+        #[cfg(all(feature = "gpu", feature = "profiling"))]
         static BACKEND_GPU: &str = "GPU";
 
         for stage in &self.plan {
             match stage.stage_type {
                 StageType::Boundary => {
                     let _s = profiler::span("Stage::Boundary");
-
-                    ecs.clear_borrows();
 
                     #[cfg(feature = "gpu")]
                     {
@@ -848,29 +1000,70 @@ impl Scheduler {
                         profiler::Arg::U64(stage.system_indices.len() as u64),
                     );
 
-                    stage.system_indices.par_iter().try_for_each(|&i| {
+                    let stage_run = ecs.begin_stage_run(stage.system_indices.len());
+                    let run_one = |member: usize, i: usize| -> ECSResult<()> {
                         let sys = &self.systems[i];
-                        profiler::next_arg("system_id", profiler::Arg::U64(sys.id() as u64));
-                        profiler::next_arg("backend", profiler::Arg::Str(BACKEND_CPU.to_string()));
+                        let id = sys.id();
+                        #[cfg(feature = "profiling")]
+                        {
+                            profiler::next_arg("system_id", profiler::Arg::U64(id as u64));
+                            profiler::next_arg(
+                                "backend",
+                                profiler::Arg::Str(BACKEND_CPU.to_string()),
+                            );
+                        }
                         let _sg = profiler::span_fmt(format_args!("System::{}", sys.name()));
                         let activation = ActivationContext {
-                            order: self.activation_order(sys.id()),
+                            order: self.resolved_orders[i],
                             seed: self.seed,
-                            system_id: sys.id(),
+                            tick,
+                            system_id: id,
                         };
                         let run_context = RunContext {
                             simulation_seed,
                             tick,
-                            system_id: sys.id(),
+                            system_id: id,
                         };
+                        let declared = (!self.allow_undeclared_access)
+                            .then(|| (sys.access().read, sys.access().write));
+                        let context = SystemContext::new(
+                            activation,
+                            run_context,
+                            declared,
+                            stage_run.owner(member),
+                        );
                         let result = with_run_context(run_context, || {
-                            with_activation_context(activation, || sys.run(ecs))
+                            with_activation_context(activation, || {
+                                with_position(context.body_position(), || {
+                                    sys.run(ecs.with_context(&context))
+                                })
+                            })
                         });
                         profiler::flush_thread();
                         result
-                    })?;
+                    };
 
-                    ecs.clear_borrows();
+                    let run_stage = || match stage.system_indices.as_slice() {
+                        [only] => run_one(0, *only),
+                        indices => indices
+                            .par_iter()
+                            .enumerate()
+                            .map(|(member, &i)| run_one(member, i))
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            // Stage members are sorted by system id, so the
+                            // first error is the lowest id's.
+                            .find(Result::is_err)
+                            .unwrap_or(Ok(())),
+                    };
+                    // Rayon waits for the other systems of the stage before
+                    // it propagates a panic, so nothing is still deferring
+                    // when the commands are discarded. No state of the caught
+                    // run is used: the panic always continues.
+                    let outcome = catch_unwind(AssertUnwindSafe(run_stage));
+                    let failed = !matches!(outcome, Ok(Ok(())));
+                    ecs.end_stage_run(&stage_run, failed);
+                    outcome.unwrap_or_else(|panic| resume_unwind(panic))?;
                 }
 
                 StageType::Gpu => {
@@ -889,11 +1082,17 @@ impl Scheduler {
                     {
                         for &idx in &stage.system_indices {
                             let system = &self.systems[idx];
-                            profiler::next_arg("system_id", profiler::Arg::U64(system.id() as u64));
-                            profiler::next_arg(
-                                "backend",
-                                profiler::Arg::Str(BACKEND_GPU.to_string()),
-                            );
+                            #[cfg(feature = "profiling")]
+                            {
+                                profiler::next_arg(
+                                    "system_id",
+                                    profiler::Arg::U64(system.id() as u64),
+                                );
+                                profiler::next_arg(
+                                    "backend",
+                                    profiler::Arg::Str(BACKEND_GPU.to_string()),
+                                );
+                            }
                             let _sg = profiler::span_fmt(format_args!("System::{}", system.name()));
 
                             let gpu_cap = system.gpu().ok_or_else(|| {
@@ -916,8 +1115,6 @@ impl Scheduler {
                                     )
                                 })?;
                             }
-
-                            ecs.clear_borrows();
                         }
                     }
                 }

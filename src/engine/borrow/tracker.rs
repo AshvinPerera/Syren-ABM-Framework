@@ -20,39 +20,29 @@
 //!
 //! # Contention Handling
 //!
-//! Acquisition methods ([`BorrowTracker::acquire_read`],
-//! [`BorrowTracker::acquire_write`]) spin using [`std::hint::spin_loop`],
-//! yielding the thread every 1 024 iterations. If the configured
-//! [`spin_limit`](BorrowTracker::with_spin_limit) is exceeded,
-//! [`ExecutionError::BorrowConflict`] is returned - signalling a scheduling
-//! bug rather than hanging indefinitely.
+//! Only a conflicting borrow (a writer while reading, anything while
+//! writing) counts toward the [`spin_limit`](BorrowTracker::with_spin_limit);
+//! retries caused by other readers updating the count never fail. With the
+//! default limit of `0` a conflict fails at once with
+//! [`ExecutionError::BorrowConflict`]; with a larger limit acquisition spins
+//! with [`std::hint::spin_loop`], yielding every 1 024 iterations.
 //!
-//! # Stage Boundaries
+//! # Lifetime
 //!
-//! A dirty bitset ([`BorrowTracker::dirty`]) records every component touched
-//! within a stage. [`BorrowTracker::clear`] uses this bitset to reset only
-//! the affected slots at stage boundaries, avoiding a full `O(COMPONENT_CAP)`
-//! sweep on every flush.
-//!
-//! # Allocation
-//!
-//! The per-component state array is heap-allocated to prevent a ~32 KB stack
-//! frame during construction (see [`BorrowTracker::with_spin_limit`]).
+//! Borrows are released by their [`BorrowGuard`](super::BorrowGuard) when it
+//! drops, so the tracker needs no reset between stages.
 
 use crate::engine::error::{AccessKind, ExecutionError};
 use crate::engine::types::{ComponentID, COMPONENT_CAP};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Default maximum number of spin iterations before `acquire_read` or
-/// `acquire_write` gives up and returns `Err(ExecutionError::BorrowConflict)`.
+/// Default number of conflicting spins before `acquire_read` or
+/// `acquire_write` returns `Err(ExecutionError::BorrowConflict)`.
 ///
-/// This value is high enough to tolerate normal contention bursts under
-/// parallel Rayon dispatch, but low enough to surface scheduling bugs
-/// within a reasonable wall-clock window rather than hanging forever.
-pub const DEFAULT_SPIN_LIMIT: u32 = 100_000;
-
-/// Number of `AtomicU64` words needed to cover `COMPONENT_CAP` bits.
-const DIRTY_WORDS: usize = COMPONENT_CAP.div_ceil(64);
+/// `0`: declared access keeps conflicting systems apart, so a conflict is a
+/// caller bug and is reported immediately instead of after a timing-dependent
+/// wait.
+pub const DEFAULT_SPIN_LIMIT: u32 = 0;
 
 /// Tracks runtime read/write borrows for each component type.
 ///
@@ -64,14 +54,8 @@ const DIRTY_WORDS: usize = COMPONENT_CAP.div_ceil(64);
 /// A configurable `spin_limit` controls how many iterations the acquire
 /// methods will attempt before returning an error.
 pub struct BorrowTracker {
-    /// Per-component atomic borrow state.
-    ///
-    /// Heap-allocated to avoid 32 KB stack frame during construction.
+    /// Per-component atomic borrow state (`COMPONENT_CAP` slots).
     pub(super) states: Box<[AtomicUsize; COMPONENT_CAP]>,
-
-    /// Bitset tracking which component IDs were touched
-    /// (borrowed read or write) during the current stage.
-    pub(crate) dirty: [AtomicU64; DIRTY_WORDS],
 
     /// Maximum spin iterations before acquisition fails with
     /// [`ExecutionError::BorrowConflict`].
@@ -89,12 +73,11 @@ impl BorrowTracker {
     ///
     /// ## Parameters
     ///
-    /// - `spin_limit`: Maximum number of spin iterations before `acquire_read`
-    ///   or `acquire_write` returns `Err(ExecutionError::BorrowConflict)`.
-    ///   A value of `0` means the acquire methods will attempt exactly one
-    ///   compare-exchange before failing.
+    /// - `spin_limit`: Number of conflicting spins before `acquire_read` or
+    ///   `acquire_write` returns `Err(ExecutionError::BorrowConflict)`. With
+    ///   `0` a conflict fails at once.
     pub fn with_spin_limit(spin_limit: u32) -> Self {
-        // Heap-allocate `states` to avoid 32 KB on the stack.
+        // Allocate `states` directly on the heap.
         //
         // SAFETY: The layout is valid (non-zero size - COMPONENT_CAP > 0 and
         // AtomicUsize is at least 1 word).  `alloc_zeroed` returns zeroed
@@ -110,46 +93,7 @@ impl BorrowTracker {
             Box::from_raw(ptr)
         };
 
-        Self {
-            states,
-            dirty: std::array::from_fn(|_| AtomicU64::new(0)),
-            spin_limit,
-        }
-    }
-
-    /// Marks a component ID as touched in the dirty bitset.
-    #[inline]
-    fn mark_dirty(&self, component_id: ComponentID) {
-        let word = component_id as usize / 64;
-        let bit = component_id as usize % 64;
-        self.dirty[word].fetch_or(1u64 << bit, Ordering::Relaxed);
-    }
-
-    /// Resets borrow states for all components that were touched during
-    /// the current stage.
-    ///
-    /// ## Purpose
-    ///
-    /// Called at stage boundaries by the scheduler to ensure no stale borrow
-    /// state leaks across execution phases.
-    #[inline]
-    pub fn clear(&self) {
-        for word_idx in 0..DIRTY_WORDS {
-            let bits = self.dirty[word_idx].swap(0, Ordering::Relaxed);
-            if bits == 0 {
-                continue;
-            }
-            let base = word_idx * 64;
-            let mut remaining = bits;
-            while remaining != 0 {
-                let bit = remaining.trailing_zeros() as usize;
-                let component_id = base + bit;
-                if component_id < COMPONENT_CAP {
-                    self.states[component_id].store(0, Ordering::Release);
-                }
-                remaining &= remaining - 1; // clear lowest set bit
-            }
-        }
+        Self { states, spin_limit }
     }
 
     /// Acquires a **shared (read) borrow** for the given component.
@@ -200,31 +144,12 @@ impl BorrowTracker {
                 .compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
             {
-                // Record this component as touched.
-                self.mark_dirty(component_id);
                 return Ok(());
             }
 
-            spins += 1;
-            if spins > self.spin_limit {
-                // CAS contention path: derive the holder from the live state
-                // rather than assuming a writer.
-                let held = if state.load(Ordering::Acquire) == 1 {
-                    AccessKind::Write
-                } else {
-                    AccessKind::Read
-                };
-                return Err(ExecutionError::BorrowConflict {
-                    component_id,
-                    held,
-                    requested: AccessKind::Read,
-                });
-            }
-            if spins.is_multiple_of(1024) {
-                std::thread::yield_now();
-            } else {
-                std::hint::spin_loop();
-            }
+            // Another reader changed the count; retry without counting it as
+            // a conflict.
+            std::hint::spin_loop();
         }
     }
 
@@ -237,22 +162,18 @@ impl BorrowTracker {
     ///   which is indistinguishable from a write lock).
     /// - `N -> N-1` when other readers remain (where `N > 2`).
     ///
-    /// ## Safety
+    /// ## Errors
     ///
-    /// This method assumes a matching `acquire_read` call was made previously.
-    /// Calling without a corresponding 'acquire' is a logic error and will
-    /// trigger a `debug_assert` failure.
-    pub fn release_read(&self, component_id: ComponentID) {
+    /// [`ExecutionError::InternalExecutionError`] if no read borrow is held;
+    /// the state is left unchanged.
+    pub fn release_read(&self, component_id: ComponentID) -> Result<(), ExecutionError> {
         let state = &self.states[component_id as usize];
 
         loop {
             let current = state.load(Ordering::Acquire);
-            debug_assert!(
-                current >= 2,
-                "release_read called with state {} for component {}; expected >= 2",
-                current,
-                component_id
-            );
+            if current < 2 {
+                return Err(ExecutionError::InternalExecutionError);
+            }
 
             // If exactly one reader (state == 2), go straight to 0 (unlocked).
             // If multiple readers (state > 2), decrement by 1.
@@ -264,7 +185,7 @@ impl BorrowTracker {
                 .compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
             {
-                return;
+                return Ok(());
             }
 
             // Another reader released concurrently - retry with fresh state.
@@ -319,31 +240,11 @@ impl BorrowTracker {
                 .compare_exchange_weak(0, 1, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
             {
-                // Record this component as touched.
-                self.mark_dirty(component_id);
                 return Ok(());
             }
 
-            spins += 1;
-            if spins > self.spin_limit {
-                // CAS contention path: derive the holder from the live state
-                // rather than assuming readers.
-                let held = if state.load(Ordering::Acquire) == 1 {
-                    AccessKind::Write
-                } else {
-                    AccessKind::Read
-                };
-                return Err(ExecutionError::BorrowConflict {
-                    component_id,
-                    held,
-                    requested: AccessKind::Write,
-                });
-            }
-            if spins.is_multiple_of(1024) {
-                std::thread::yield_now();
-            } else {
-                std::hint::spin_loop();
-            }
+            // The state changed between the load and the exchange; reload.
+            std::hint::spin_loop();
         }
     }
 

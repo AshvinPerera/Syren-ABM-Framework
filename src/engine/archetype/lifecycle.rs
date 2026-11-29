@@ -20,11 +20,11 @@
 //!
 //! To prevent deadlocks, a strict acquisition order is observed throughout:
 //!
-//! 1. **Column locks** - acquired and released one at a time during the component
-//!    read/write loop.
-//! 2. **Metadata lock** (`self.meta`) - acquired only *after* all column locks
-//!    have been released and, in the case of despawn, after the entity handle
-//!    has been returned to [`EntityShards`].
+//! 1. **Column locks** - in ascending component order; spawn releases each one
+//!    before taking the next, despawn holds them all until it has committed.
+//! 2. **Metadata lock** (`self.meta`) - acquired only *after* the column locks
+//!    and, in the case of despawn, after the entity handle has been returned
+//!    to [`EntityShards`].
 //!
 //! # Error recovery
 //!
@@ -32,10 +32,18 @@
 //! column written so far before the error is propagated. Partial removals during
 //! `despawn_on` leave the entity handle intact so that the archetype state
 //! remains recoverable.
+//!
+//! # Dropping removed values
+//!
+//! A despawn moves the removed values aside in every column, updates metadata
+//! and entity locations, and only then drops them. A component whose `Drop`
+//! panics therefore finds the world consistent, and no value is dropped twice.
 
 use crate::engine::types::{ChunkID, ComponentID, RowID, ShardID, CHUNK_CAP};
 
 use std::any::Any;
+
+use smallvec::SmallVec;
 
 use crate::engine::commands::BatchColumn;
 use crate::engine::component::DynamicBundle;
@@ -91,20 +99,20 @@ impl Archetype {
             let name = guard.as_ref().element_type_name();
 
             let Some(value) = bundle.take(component_id) else {
-                return Err(SpawnError::MissingComponent { type_id, name }.into());
+                return Err(SpawnError::MissingComponent { name }.into());
             };
 
             let actual = value.as_ref().type_id();
             if actual != type_id {
                 return Err(
-                    SpawnError::StoragePushFailedWith(AttributeError::TypeMismatch(
+                    SpawnError::StoragePushFailedWith(Box::new(AttributeError::from(
                         TypeMismatchError {
                             expected: type_id,
                             actual,
                             expected_name: name,
                             actual_name: "",
                         },
-                    ))
+                    )))
                     .into(),
                 );
             }
@@ -126,7 +134,7 @@ impl Archetype {
                 Ok(p) => p,
                 Err(e) => {
                     Self::rollback_written_positions(&self.components, &written_positions);
-                    return Err(SpawnError::StoragePushFailedWith(e).into());
+                    return Err(SpawnError::StoragePushFailedWith(Box::new(e)).into());
                 }
             };
 
@@ -158,7 +166,7 @@ impl Archetype {
                 .write()
                 .map_err(|_| ECSError::from(InternalViolation::ArchetypeMetaLockPoisoned))?;
 
-            Self::ensure_capacity(&mut meta, chunk as usize + 1);
+            Self::ensure_row(&mut meta, chunk as usize, row as usize);
 
             if meta.entity_positions[chunk as usize][row as usize] != Entity::PLACEHOLDER {
                 drop(meta);
@@ -199,11 +207,12 @@ impl Archetype {
     ///
     /// ## Behaviour
     /// 1. Validates the entity is alive and belongs to this archetype.
-    /// 2. Removes component data from all columns via `swap_remove_dyn`.
+    /// 2. Takes the row out of every column, keeping the values.
     ///    All columns must agree on which row (if any) was swapped in.
     /// 3. Despawns the entity handle from `EntityShards`.
     /// 4. Updates `entity_positions` metadata for the despawned entity
     ///    and for any entity relocated via swap.
+    /// 5. Drops the removed values.
     ///
     /// Component data is removed *before* the entity handle is despawned
     /// to ensure that a failure during column removal does not leave a
@@ -216,9 +225,9 @@ impl Archetype {
     /// Component storage and entity metadata must remain synchronized.
     ///
     /// ## Lock ordering
-    /// Column locks are acquired and released per-component during the
-    /// removal loop. The metadata lock is acquired only *after* all column
-    /// removals and the entity despawn have completed.
+    /// Column locks are acquired in ascending component order. The metadata
+    /// lock is acquired only *after* all column removals and the entity
+    /// despawn have completed, and released before the values are dropped.
     pub fn despawn_on(&mut self, shards: &EntityShards, entity: Entity) -> ECSResult<()> {
         let Some(location) = shards.get_location(entity)? else {
             return Err(SpawnError::StaleEntity(StaleEntityError).into());
@@ -235,13 +244,15 @@ impl Archetype {
         // This ensures that if any column removal fails, the entity handle
         // is still alive and the archetype state is recoverable.
         let mut moved_from: Option<(ChunkID, RowID)> = None;
+        let mut guards = SmallVec::<[_; 8]>::new();
 
         for (_, attr) in self.components.iter() {
             let mut guard = Self::lock_write_spawn(attr)?;
             let pos = guard
                 .as_mut()
-                .swap_remove_dyn(entity_chunk, entity_row)
-                .map_err(SpawnError::StorageSwapRemoveFailed)?;
+                .swap_remove_held_dyn(entity_chunk, entity_row)
+                .map_err(|e| SpawnError::StorageSwapRemoveFailed(Box::new(e)))?;
+            guards.push(guard);
 
             if let Some(expected) = moved_from {
                 if pos != Some(expected) {
@@ -266,10 +277,10 @@ impl Archetype {
                 .meta
                 .write()
                 .map_err(|_| ECSError::from(InternalViolation::ArchetypeMetaLockPoisoned))?;
-            Self::ensure_capacity(&mut meta, entity_chunk as usize + 1);
+            Self::ensure_row(&mut meta, entity_chunk as usize, entity_row as usize);
 
             if let Some((moved_chunk, moved_row)) = moved_from {
-                Self::ensure_capacity(&mut meta, moved_chunk as usize + 1);
+                Self::ensure_row(&mut meta, moved_chunk as usize, moved_row as usize);
                 let moved_entity = meta.entity_positions[moved_chunk as usize][moved_row as usize];
                 if moved_entity == Entity::PLACEHOLDER {
                     return Err(InternalViolation::DespawnMovedSlotMissingEntity.into());
@@ -301,7 +312,81 @@ impl Archetype {
             }
         }
 
+        for guard in guards.iter_mut() {
+            guard.drop_held_dyn();
+        }
         Ok(())
+    }
+
+    /// Spawns one entity per bundle, locking each column once.
+    ///
+    /// Every bundle must carry exactly this archetype's components with the
+    /// registered types (the caller checks this). Entity `k` is allocated in
+    /// `shard_ids[k]`, so ids and storage order are those of spawning the
+    /// bundles one at a time. On failure nothing is spawned.
+    pub(crate) fn spawn_bundles(
+        &mut self,
+        shards: &EntityShards,
+        shard_ids: &[ShardID],
+        mut bundles: Vec<crate::engine::component::Bundle>,
+    ) -> ECSResult<Vec<Entity>> {
+        let count = bundles.len();
+        let start = self.length()?;
+        let last = start + count - 1;
+        if ChunkID::try_from(last / CHUNK_CAP).is_err() {
+            return Err(SpawnError::StoragePushFailedWith(Box::new(
+                AttributeError::IndexOverflow("ChunkID"),
+            ))
+            .into());
+        }
+        self.reserve_additional_rows(count)?;
+
+        let ids: Vec<ComponentID> = self.components.iter().map(|(cid, _)| *cid).collect();
+        for (written, (component_id, attr)) in self.components.iter().enumerate() {
+            let mut guard = Self::lock_write_spawn(attr)?;
+            for bundle in bundles.iter_mut() {
+                let pushed = match bundle.take(*component_id) {
+                    Some(value) => guard.push_dyn(value).map(|_| ()),
+                    None => Err(AttributeError::InternalInvariant(
+                        crate::engine::error::AttributeInvariantViolation::LengthMismatch,
+                    )),
+                };
+                if let Err(error) = pushed {
+                    let _ = guard.truncate_to(start);
+                    drop(guard);
+                    self.truncate_columns_to(&ids[..written], start);
+                    return Err(SpawnError::StoragePushFailedWith(Box::new(error)).into());
+                }
+            }
+        }
+
+        let mut entities = Vec::with_capacity(count);
+        for (k, &shard_id) in shard_ids.iter().enumerate().take(count) {
+            let index = start + k;
+            let location = EntityLocation {
+                archetype: self.archetype_id,
+                chunk: (index / CHUNK_CAP) as ChunkID,
+                row: (index % CHUNK_CAP) as RowID,
+            };
+            match shards.spawn_on(shard_id, location) {
+                Ok(entity) => entities.push(entity),
+                Err(error) => {
+                    for entity in entities {
+                        let _ = shards.despawn(entity);
+                    }
+                    self.truncate_columns_to(&ids, start);
+                    return Err(error.into());
+                }
+            }
+        }
+        if let Err(error) = self.commit_batch_rows(start, &entities) {
+            for &entity in &entities {
+                let _ = shards.despawn(entity);
+            }
+            self.truncate_columns_to(&ids, start);
+            return Err(error);
+        }
+        Ok(entities)
     }
 
     fn rollback_written_positions(
@@ -385,7 +470,7 @@ impl Archetype {
                 .and_then(|mut guard| {
                     guard
                         .extend_from_vec_any(column.values)
-                        .map_err(|e| ECSError::from(SpawnError::StoragePushFailedWith(e)))
+                        .map_err(|e| ECSError::from(SpawnError::StoragePushFailedWith(Box::new(e))))
                 });
 
             match result {
@@ -448,9 +533,7 @@ impl Archetype {
             .write()
             .map_err(|_| ECSError::from(InternalViolation::ArchetypeMetaLockPoisoned))?;
 
-        let end = start + entities.len();
-        let last_chunk = if end == 0 { 0 } else { (end - 1) / CHUNK_CAP };
-        Self::ensure_capacity(&mut meta, last_chunk + 1);
+        Self::ensure_rows(&mut meta, start + entities.len());
 
         for (offset, &entity) in entities.iter().enumerate() {
             let index = start + offset;
@@ -483,6 +566,8 @@ impl Archetype {
     /// Column locks are acquired once for the whole batch (ascending
     /// [`ComponentID`] order, before the metadata lock), which is the point
     /// of batching: per-entity despawn pays those acquisitions per entity.
+    /// Removed values are dropped once metadata and entity locations are
+    /// up to date.
     pub(crate) fn despawn_rows_batch(
         &mut self,
         shards: &EntityShards,
@@ -516,8 +601,10 @@ impl Archetype {
             for (_, guard) in guards.iter_mut() {
                 let pos = guard
                     .as_mut()
-                    .swap_remove_dyn(chunk, row)
-                    .map_err(|e| ECSError::from(SpawnError::StorageSwapRemoveFailed(e)))?;
+                    .swap_remove_held_dyn(chunk, row)
+                    .map_err(|e| {
+                        ECSError::from(SpawnError::StorageSwapRemoveFailed(Box::new(e)))
+                    })?;
                 if first {
                     moved_from = pos;
                     first = false;
@@ -526,7 +613,7 @@ impl Archetype {
                 }
             }
 
-            Self::ensure_capacity(&mut meta, chunk as usize + 1);
+            Self::ensure_row(&mut meta, chunk as usize, row as usize);
             if let Some((moved_chunk, moved_row)) = moved_from {
                 let moved_entity = meta.entity_positions[moved_chunk as usize][moved_row as usize];
                 if moved_entity == Entity::PLACEHOLDER {
@@ -553,6 +640,7 @@ impl Archetype {
         if meta.length == 0 {
             meta.entity_positions.clear();
         }
+        drop(meta);
 
         shards
             .set_locations_grouped(&pending_moves)
@@ -562,6 +650,9 @@ impl Archetype {
             .despawn_grouped(&despawn_targets)
             .map_err(ECSError::from)?;
 
+        for (_, guard) in guards.iter_mut() {
+            guard.drop_held_dyn();
+        }
         Ok(())
     }
 }

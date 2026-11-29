@@ -31,7 +31,7 @@
 //! When the `gpu` feature is enabled, [`ComponentRegistry::register_gpu`] registers a
 //! component and marks it as GPU-safe in a single step.  Alternatively,
 //! [`ComponentRegistry::mark_gpu_safe`] can retroactively flag an already-registered
-//! component.  Both methods require the type to implement [`GPUPod`].
+//! component type.  Both methods require the type to implement [`GPUPod`].
 //!
 //! # Invariants
 //!
@@ -184,7 +184,14 @@ impl ComponentRegistry {
         let factory = self
             .get_factory(component_id)
             .ok_or(RegistryError::MissingFactory { component_id })?;
-        Ok(factory())
+        let column = factory();
+        debug_assert_eq!(
+            Some(column.element_type_id()),
+            self.description_by_component_id(component_id)
+                .map(|desc| desc.type_id),
+            "storage factory and descriptor disagree on the element type",
+        );
+        Ok(column)
     }
 
     /// Registers component type `T` and returns its assigned `ComponentID`.
@@ -271,28 +278,29 @@ impl ComponentRegistry {
         Ok(id)
     }
 
-    /// Marks an already-registered component as GPU-safe.
+    /// Marks the already-registered component `T` as GPU-safe.
     ///
-    /// ## Purpose
-    /// Retroactively sets the `gpu_usage` flag on a component that was
-    /// previously registered via [`ComponentRegistry::register`].  This is
-    /// useful when GPU-safety is determined after initial registration, for
-    /// example in test harnesses or plugin-style architectures.
+    /// Sets the `gpu_usage` flag on a component registered with
+    /// [`ComponentRegistry::register`], for when GPU use is decided after
+    /// registration. The [`GPUPod`] bound guarantees that the GPU mirror may
+    /// copy device bytes into the column; types such as `String` or `bool`
+    /// are rejected at compile time:
+    ///
+    /// ```compile_fail
+    /// let mut registry = syren::ComponentRegistry::new();
+    /// registry.register::<String>().unwrap();
+    /// registry.mark_gpu_safe::<String>().unwrap();
+    /// ```
     ///
     /// ## Errors
-    /// - Returns `RegistryError::NotRegistered` if `component_id` does not
-    ///   correspond to a registered component.
+    /// - [`RegistryError::NotRegistered`] if `T` was never registered.
     #[cfg(feature = "gpu")]
-    pub fn mark_gpu_safe(&mut self, component_id: ComponentID) -> Result<(), RegistryError> {
-        match self.by_id.get_mut(component_id as usize) {
-            Some(Some(desc)) => {
-                desc.gpu_usage = true;
-                Ok(())
-            }
-            _ => Err(RegistryError::NotRegistered {
-                type_id: TypeId::of::<()>(),
-            }),
+    pub fn mark_gpu_safe<T: GPUPod + 'static>(&mut self) -> Result<(), RegistryError> {
+        let id = self.require_id_of::<T>()?;
+        if let Some(Some(desc)) = self.by_id.get_mut(id as usize) {
+            desc.gpu_usage = true;
         }
+        Ok(())
     }
 
     /// Returns the `ComponentID` for `T`, if registered.
@@ -324,5 +332,34 @@ impl fmt::Debug for ComponentRegistry {
             .field("frozen", &self.frozen)
             .field("registered_count", &self.by_type.len())
             .finish()
+    }
+}
+
+#[cfg(all(test, feature = "gpu"))]
+mod gpu_tests {
+    use super::*;
+
+    #[derive(Clone, Copy)]
+    #[repr(C)]
+    struct Heat(f32);
+    // SAFETY: a single `f32`, `repr(C)`, no padding.
+    unsafe impl crate::engine::component::GPUPod for Heat {}
+
+    #[test]
+    fn mark_gpu_safe_flags_a_registered_pod_type() {
+        let mut registry = ComponentRegistry::new();
+        let id = registry.register::<Heat>().unwrap();
+        assert!(!registry.description_by_component_id(id).unwrap().gpu_usage);
+        registry.mark_gpu_safe::<Heat>().unwrap();
+        assert!(registry.description_by_component_id(id).unwrap().gpu_usage);
+    }
+
+    #[test]
+    fn mark_gpu_safe_rejects_an_unregistered_type() {
+        let mut registry = ComponentRegistry::new();
+        assert!(matches!(
+            registry.mark_gpu_safe::<Heat>(),
+            Err(RegistryError::NotRegistered { .. })
+        ));
     }
 }

@@ -6,12 +6,12 @@
 |---|---|---|
 | Firm | 595, across 18 NACE-2 sectors | Produces one sectoral good from labour, intermediates, capital |
 | Individual | 9,571 | Employed, unemployed, or not economically active (`I^N`) |
-| Household | ~2,393 | Groups individuals; consumes, invests, borrows, owns property |
+| Household | ~4,350 | Groups 1–5 individuals (mean size ~2.2); consumes, invests, borrows, owns property |
 | Bank | 2 | Takes deposits, extends credit subject to A.25–A.32 |
 | Central bank | 1 | Sets the policy rate by Taylor rule (A.45) |
 | Government entity | ~149, i.e. 25% of firms | Consumes on the goods market |
 | Rest of world | 1 | Exports and imports (A.136–A.139) |
-| Property | ~2,400 | Owner-occupied, rented, or for sale |
+| Property | ~4,350 | One per household: owner-occupied, rented, or for sale |
 
 One tick is one quarter.
 
@@ -78,8 +78,10 @@ and cost-push (A.76–A.77) terms. Under the Austrian calibration
 identical path — see [limitations.md](limitations.md).
 
 **Wages** (A.69): `w_i(t) = (1 + π̄^PPI)(1 + μ^WN) φ^WE w_i(t−1)`. The labour
-market tightness markup `μ^WN` (A.70) is zero for Austria (`φ^WN = 0`). This
-equation is one of the three [deviations](deviations.md).
+market tightness markup `μ^WN` (A.70) is wired but zero for Austria
+(`φ^WN = 0`). Whether the work-effort factor `φ^WE` is applied as a growth
+factor (Wiese A.69) or to a base wage (Poledna A.26) is a
+[deviation](deviations.md); the default is the base-wage form.
 
 ### Finance and accounting
 
@@ -121,15 +123,21 @@ income, and income from financial assets. Predicted income (A.103) is the same
 sum on predicted terms.
 
 **Consumption** (A.105) is the maximum of three terms: a floor based on
-unemployment benefit, a fraction `1 − φ^SR` of predicted income, and a smoothed
-average of the last `T^CO` quarters. **Investment** (A.106) is a fixed rate
-`φ^IR` on predicted income.
+unemployment benefit, a fraction `1 − φ^SR_h` of predicted income, and a smoothed
+average of the last `T^CO` quarters. The saving rate `φ^SR_h` is per household —
+a synthetic linear model in log income, wealth/income and debt/income with the
+intercept solved so the income-weighted mean reproduces the SAM consumption
+column (see [deviations.md](deviations.md)). **Investment** (A.106) is a rate
+`φ^IR` on predicted income, a single solved scalar here.
 
 **Housing** (A.107–A.116) depends on tenure. A household forms a maximum
 affordable price from predicted income (A.107), compares the annual cost of
 renting (A.108) with that of buying (A.109), and buys with a logistic
 probability in the difference (A.110); renters move with probability `1 − p^RS`
-and owners with `1 − p^OS`. Owners list at `(1 + π̄^HPI) V_p` (A.112) and cut the
+and owners with `1 − p^OS`. A.109's printed annuity exponent has no coherent
+reading and is corrected (see [errata.md](errata.md)); A.30's loan-to-income
+cap is applied against annual income following Baptista et al. (2016), the
+source Wiese cites (see [deviations.md](deviations.md)). Owners list at `(1 + π̄^HPI) V_p` (A.112) and cut the
 price randomly while unsold (A.113); let properties are marked up on predicted
 RPI (A.114), cut while unlet (A.115), and indexed to lagged CPI once tenanted
 (A.116). Consumption-loan demand is A.117; mortgage demand is the price less a
@@ -170,6 +178,8 @@ input-output table. Net exports accumulate once per quarter.
 ## Accounting identities
 
 GDP is computed three ways and cross-checked each tick (A.15): output, income,
-and expenditure. In the current build output and expenditure agree to
-within ~1% over 40 quarters, which is the model's main stock-flow-consistency
-check.
+and expenditure. All three agree to machine precision (`|gap| < 1e-6 × output`)
+every quarter from tick 1 — the model's primary stock-flow-consistency check,
+asserted by `gdp_identity_closes_every_quarter`. The monetary circuits (wage,
+rent, social benefit, corporate tax) and the bank loan book each balance to
+`1e-6` as well.

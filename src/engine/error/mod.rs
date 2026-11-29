@@ -69,9 +69,9 @@
 //!
 //! Handling execution-time safety violations:
 //! ```text
-//! match world.run_systems() {
+//! match world.run(&mut scheduler) {
 //!     Ok(()) => {}
-//!     Err(ExecutionError::BorrowConflict { component_id, .. }) => {
+//!     Err(ECSError::Execute(ExecutionError::BorrowConflict { component_id, .. })) => {
 //!         eprintln!("borrow conflict on component {}", component_id);
 //!     }
 //!     Err(e) => {
@@ -106,11 +106,16 @@ pub use spawn::SpawnError;
 
 pub use move_error::MoveError;
 
-pub use execution::{AccessKind, BoundaryAccessFailure, ExecutionError, InvalidAccessReason};
+pub use execution::{
+    AccessKind, BoundaryAccessFailure, ExecutionError, InvalidAccessReason, QueryTypeMismatchError,
+};
 
 pub use internal::InternalViolation;
 
 /// Unified error type for the public ECS API.
+///
+/// Kept at most 32 bytes so that `ECSResult<()>` stays cheap on per-row
+/// paths; large, rare payloads are boxed.
 #[non_exhaustive]
 #[derive(Debug, Clone)]
 pub enum ECSError {
@@ -140,7 +145,7 @@ pub enum ECSError {
     /// so that environment failures propagate with full diagnostic context
     /// through scheduler and system boundaries.
     #[cfg(feature = "environment")]
-    Environment(crate::environment::error::EnvironmentError),
+    Environment(Box<crate::environment::error::EnvironmentError>),
 
     /// Messaging module error.
     ///
@@ -148,11 +153,11 @@ pub enum ECSError {
     /// so that messaging failures propagate through scheduler and system
     /// boundaries with full diagnostic context.
     #[cfg(feature = "messaging")]
-    Messaging(crate::messaging::error::MessagingError),
+    Messaging(Box<crate::messaging::error::MessagingError>),
 
     /// Agent module error.
     #[cfg(feature = "agents")]
-    Agent(crate::agents::error::AgentError),
+    Agent(Box<crate::agents::error::AgentError>),
 }
 
 impl std::fmt::Display for ECSError {
@@ -226,15 +231,17 @@ impl From<InternalViolation> for ECSError {
 #[cfg(feature = "environment")]
 impl From<crate::environment::error::EnvironmentError> for ECSError {
     fn from(e: crate::environment::error::EnvironmentError) -> Self {
-        ECSError::Environment(e)
+        ECSError::Environment(Box::new(e))
     }
 }
 #[cfg(feature = "messaging")]
 impl From<crate::messaging::error::MessagingError> for ECSError {
     fn from(e: crate::messaging::error::MessagingError) -> Self {
-        ECSError::Messaging(e)
+        ECSError::Messaging(Box::new(e))
     }
 }
 
 /// Result type used by the ECS engine.
 pub type ECSResult<T> = Result<T, ECSError>;
+
+const _: () = assert!(std::mem::size_of::<ECSError>() <= 32);

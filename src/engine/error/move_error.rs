@@ -1,4 +1,4 @@
-﻿//! Error types for archetype-to-archetype entity migration.
+//! Error types for archetype-to-archetype entity migration.
 //!
 //! This module defines [`MoveError`], which is returned by archetype migration
 //! logic when transferring component rows between archetypes during add/remove
@@ -10,7 +10,7 @@
 
 use std::fmt;
 
-use crate::engine::types::{ArchetypeID, ChunkID, ComponentID, EntityID, RowID};
+use crate::engine::types::{ArchetypeID, ChunkID, ComponentID, RowID};
 
 use super::attribute::AttributeError;
 
@@ -29,13 +29,20 @@ pub enum MoveError {
     /// Component storage layouts were inconsistent between archetypes.
     InconsistentStorage,
 
+    /// A value was supplied for a component that the destination archetype
+    /// does not add (it is shared, absent, or supplied twice).
+    UnexpectedAddedComponent {
+        /// The component of the unexpected value.
+        component_id: ComponentID,
+    },
+
     /// Failed to move component data from the source archetype.
     PushFromFailed {
         /// Component being transferred.
         component_id: ComponentID,
 
         /// Underlying attribute error.
-        source_error: AttributeError,
+        source_error: Box<AttributeError>,
     },
 
     /// Component columns disagreed on the destination row.
@@ -65,7 +72,7 @@ pub enum MoveError {
         component_id: ComponentID,
 
         /// Underlying attribute error.
-        source_error: AttributeError,
+        source_error: Box<AttributeError>,
     },
 
     /// Failed while removing component data from the source archetype.
@@ -74,7 +81,7 @@ pub enum MoveError {
         component_id: ComponentID,
 
         /// Underlying attribute error.
-        source_error: AttributeError,
+        source_error: Box<AttributeError>,
     },
 
     /// Swap-remove operations yielded inconsistent metadata.
@@ -91,28 +98,6 @@ pub enum MoveError {
         /// Conflicting archetype encountered.
         got: ArchetypeID,
     },
-
-    /// A batched remove-component would leave entities with no components.
-    ///
-    /// The per-entity `Command::Remove` despawns such entities; the batched
-    /// form refuses instead - use `Command::DespawnBatchTagged` to remove the
-    /// agents outright.
-    BatchWouldEmptyEntity {
-        /// Component whose removal would empty the signature.
-        component_id: ComponentID,
-    },
-
-    /// Entity metadata could not be updated consistently after the move.
-    MetadataFailure {
-        /// The entity being moved, if known.
-        entity: Option<EntityID>,
-
-        /// The archetype the entity was being moved from, if known.
-        source_archetype: Option<ArchetypeID>,
-
-        /// The archetype the entity was being moved into, if known.
-        destination_archetype: Option<ArchetypeID>,
-    },
 }
 
 impl fmt::Display for MoveError {
@@ -121,6 +106,11 @@ impl fmt::Display for MoveError {
             MoveError::InconsistentStorage => {
                 f.write_str("component storage layouts are inconsistent between archetypes")
             }
+
+            MoveError::UnexpectedAddedComponent { component_id } => write!(
+                f,
+                "a value was supplied for component {component_id}, which the move does not add"
+            ),
 
             MoveError::PushFromFailed {
                 component_id,
@@ -184,31 +174,6 @@ impl fmt::Display for MoveError {
                     f,
                     "add-component batch spans archetypes ({expected} and {got}); issue one batch per archetype"
                 )
-            }
-
-            MoveError::BatchWouldEmptyEntity { component_id } => {
-                write!(
-                    f,
-                    "removing component {component_id} would leave entities empty; despawn them instead"
-                )
-            }
-
-            MoveError::MetadataFailure {
-                entity,
-                source_archetype,
-                destination_archetype,
-            } => {
-                write!(f, "failed to update entity metadata after archetype move")?;
-                if let Some(e) = entity {
-                    write!(f, " (entity: {})", e)?;
-                }
-                if let Some(src) = source_archetype {
-                    write!(f, " (source archetype: {})", src)?;
-                }
-                if let Some(dst) = destination_archetype {
-                    write!(f, " (destination archetype: {})", dst)?;
-                }
-                Ok(())
             }
         }
     }

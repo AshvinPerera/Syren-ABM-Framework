@@ -22,12 +22,14 @@
 //! Internally, an attribute stores its values as:
 //!
 //! ```text
-//! Vec<Box<[MaybeUninit<T>; CHUNK_CAP]>>
+//! Vec<Box<[MaybeUninit<T>]>>
 //! ```
 //!
 //! Values are written densely from the beginning of chunk 0 upward, with no gaps.
-//! All chunks except the final chunk are fully initialized. Only the last chunk
-//! may be partially filled, tracked by `last_chunk_length`.
+//! All chunks except the final chunk hold `CHUNK_CAP` initialized rows. Only the
+//! last chunk may be partially filled, tracked by `last_chunk_length`. Chunk 0
+//! starts small and doubles up to `CHUNK_CAP` rows, so small columns stay small;
+//! later chunks are allocated at full capacity.
 //!
 //! Positions are addressed using `(ChunkID, RowID)` coordinates rather than a
 //! single linear index.
@@ -52,6 +54,7 @@
 //! - the element [`TypeId`] and human-readable element type name,
 //! - downcasting hooks via `as_any` / `as_any_mut`,
 //! - typed chunk views (`chunk_slice` / `chunk_slice_mut`) guarded by type checks,
+//! - the element size (`element_size`), which iteration uses to size raw slices,
 //! - mutation APIs that mirror the typed operations (`push_dyn`, `swap_remove_dyn`,
 //!   `push_from_dyn`).
 //!
@@ -65,6 +68,8 @@
 //!
 //! - `length` equals the total number of initialized elements stored.
 //! - All chunks except the last are fully initialized (`CHUNK_CAP` elements).
+//! - `length` is updated before any drop glue runs, so a panicking `Drop` can
+//!   leak values but never drops one twice.
 //! - Only `0 to last_chunk_length` in the last chunk are initialized.
 //! - No method exposes references to uninitialized memory.
 //!

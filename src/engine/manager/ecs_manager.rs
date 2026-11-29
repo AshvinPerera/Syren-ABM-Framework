@@ -13,7 +13,7 @@
 //!                        |  RwLock<()> phase       |  <- read/write phase gate
 //!                        |  BorrowTracker          |  <- per-component borrows
 //!                        |  AtomicUsize iters      |  <- active iteration count
-//!                        |  Mutex<Vec<Command>>    |  <- deferred command queue
+//!                        |  WorkerSlots<Commands>  |  <- per-thread command staging
 //!                        |  Mutex<BoundaryRegistry>|  <- tick-lifecycle hooks
 //!                        |                         |    (per-resource locks)
 //!                        +---------+---------------+
@@ -55,14 +55,17 @@
 
 use std::cell::UnsafeCell;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use parking_lot::RwLock as ResourceLock;
 
+use super::command_stage::{CommandKey, CommandStage, StageRun};
 use super::data::ECSData;
 use super::ecs_reference::ECSReference;
 use super::phase::{PhaseRead, PhaseWrite};
+use crate::engine::activation::{reset_outside_position, Owner};
 use crate::engine::borrow::BorrowTracker;
 use crate::engine::boundary::{BoundaryChannelProfile, BoundaryContext, BoundaryResource};
 use crate::engine::commands::{Command, CommandEvents};
@@ -70,6 +73,7 @@ use crate::engine::component::ComponentRegistry;
 use crate::engine::error::{ECSError, ECSResult, ExecutionError};
 use crate::engine::scheduler::Scheduler;
 use crate::engine::types::{BoundaryID, ChannelID};
+use crate::engine::worker_stage::WorkerSlots;
 
 /// Per-resource lock used to serialise lifecycle writes against system
 /// reads while keeping inter-resource access independent.
@@ -123,7 +127,14 @@ pub struct ECSManager {
     pub(super) phase: RwLock<()>,
     pub(super) borrows: BorrowTracker,
     pub(super) active_iters: AtomicUsize,
-    pub(super) deferred: Mutex<Vec<Command>>,
+    /// Per-thread command staging; see [`ECSReference::defer`].
+    pub(super) deferred: WorkerSlots<CommandStage>,
+    /// Commands issued outside query blocks.
+    shared: Mutex<CommandStage>,
+    /// Stage runs in progress.
+    stage_runs: Mutex<Vec<Arc<StageRun>>>,
+    /// Commands left unapplied by a failed drain; applied first next time.
+    pub(super) pending: Mutex<Vec<Command>>,
 
     /// Direct handle to the instance-owned component registry.
     ///
@@ -176,7 +187,10 @@ impl ECSManager {
             phase: RwLock::new(()),
             borrows: BorrowTracker::new(),
             active_iters: AtomicUsize::new(0),
-            deferred: Mutex::new(Vec::new()),
+            deferred: WorkerSlots::new(),
+            shared: Mutex::new(CommandStage::default()),
+            stage_runs: Mutex::new(Vec::new()),
+            pending: Mutex::new(Vec::new()),
             registry,
             boundary_resources: Mutex::new(BoundaryRegistry::new()),
         }
@@ -198,7 +212,10 @@ impl ECSManager {
             phase: RwLock::new(()),
             borrows: BorrowTracker::new(),
             active_iters: AtomicUsize::new(0),
-            deferred: Mutex::new(Vec::new()),
+            deferred: WorkerSlots::new(),
+            shared: Mutex::new(CommandStage::default()),
+            stage_runs: Mutex::new(Vec::new()),
+            pending: Mutex::new(Vec::new()),
             registry,
             boundary_resources: Mutex::new(BoundaryRegistry::new()),
         }
@@ -221,7 +238,10 @@ impl ECSManager {
     /// caller to respect API-level exclusivity guarantees.
     #[inline]
     pub fn world_ref(&self) -> ECSReference<'_> {
-        ECSReference { manager: self }
+        ECSReference {
+            manager: self,
+            context: None,
+        }
     }
 
     /// Runs the given scheduler for one full tick.
@@ -231,10 +251,10 @@ impl ECSManager {
     /// 1. `begin_tick` on every registered boundary resource (no systems
     ///    running).
     /// 2. Scheduler executes all stages; boundary stages internally
-    ///    invoke `clear_borrows`, GPU sync (if enabled),
-    ///    `apply_deferred_commands`, and `finalise_boundaries`.
-    /// 3. A final `clear_borrows` and `apply_deferred_commands` drain any
-    ///    tail state produced in the last stage.
+    ///    invoke GPU sync (if enabled), `apply_deferred_commands`, and
+    ///    `finalise_boundaries`.
+    /// 3. A final `apply_deferred_commands` drains any commands produced
+    ///    in the last stage.
     /// 4. `end_tick` on every registered boundary resource.
     ///
     /// If any step fails, the error is returned immediately and subsequent
@@ -246,7 +266,6 @@ impl ECSManager {
 
         let world = self.world_ref();
         scheduler.run(world)?;
-        world.clear_borrows();
         let _spawned = self.apply_deferred_commands()?;
 
         self.end_tick()?;
@@ -256,8 +275,13 @@ impl ECSManager {
     /// Applies all queued deferred commands under the exclusive phase lock.
     ///
     /// This is a synchronisation point where structural changes requested
-    /// during parallel or shared access phases are applied. Commands are
-    /// drained and executed in FIFO order.
+    /// during parallel or shared access phases are applied. Commands left
+    /// over from a failed drain come first, then new commands in the order
+    /// documented on [`ECSReference::defer`].
+    ///
+    /// # Errors
+    /// [`ExecutionError::StructuralMutationDuringIteration`] if any query or
+    /// read phase is active; the call never blocks waiting for readers.
     pub fn apply_deferred_commands(&self) -> ECSResult<CommandEvents> {
         self.apply_deferred_commands_with_events()
             .map_err(|failure| failure.error)
@@ -276,20 +300,15 @@ impl ECSManager {
             });
         }
 
-        let _phase = self.phase_write().map_err(|error| CommandDrainError {
+        // Declared before the phase guard, so dropped after it is released:
+        // payloads may run arbitrary drop glue.
+        let mut discarded = Vec::new();
+        let _phase = self.try_phase_write().map_err(|error| CommandDrainError {
             error,
             events: CommandEvents::default(),
         })?;
 
-        let commands = {
-            let mut queue = self.deferred.lock().map_err(|_| CommandDrainError {
-                events: CommandEvents::default(),
-                error: ECSError::from(ExecutionError::LockPoisoned {
-                    what: "deferred command queue",
-                }),
-            })?;
-            std::mem::take(&mut *queue)
-        };
+        let commands = self.take_staged_commands(&mut discarded);
 
         // SAFETY: We hold the exclusive phase lock (`_phase`).
         let data = unsafe { self.data_mut_unchecked(&_phase) };
@@ -303,23 +322,125 @@ impl ECSManager {
                 } = failure;
 
                 if !unapplied.is_empty() {
-                    let mut queue = self.deferred.lock().map_err(|_| CommandDrainError {
-                        events: events.clone(),
-                        error: ECSError::from(ExecutionError::LockPoisoned {
-                            what: "deferred command queue",
-                        }),
-                    })?;
-                    if queue.is_empty() {
-                        *queue = unapplied;
-                    } else {
-                        unapplied.append(&mut *queue);
-                        *queue = unapplied;
-                    }
+                    let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+                    unapplied.append(&mut pending);
+                    *pending = unapplied;
                 }
 
                 Err(CommandDrainError { error, events })
             }
         }
+    }
+
+    /// Stages `command`, issued by `owner`, on the calling thread under `key`.
+    #[inline]
+    pub(super) fn stage_command(&self, owner: Owner, key: CommandKey, command: Command) {
+        let stage_run_of = |owner| self.stage_run_of(owner);
+        // Inside a query block the thread is already in the read phase, so
+        // its own slot is safe to use without locking. Elsewhere the command
+        // goes to the locked stage: entering the read phase here could make a
+        // concurrent drain fail, or wait for a thread that waits for this one.
+        let discarded = match PhaseRead::nested(self as *const Self as usize) {
+            // SAFETY: a drain needs this world's exclusive phase, which is
+            // excluded by the read phase this thread is in; the push does not
+            // re-enter the slot table.
+            Some(_phase) => self
+                .deferred
+                .with_local(|stage| stage.push(owner, key, command, stage_run_of)),
+            None => self.shared.lock().unwrap_or_else(|p| p.into_inner()).push(
+                owner,
+                key,
+                command,
+                stage_run_of,
+            ),
+        };
+        // Payloads may run arbitrary drop glue, including another `defer`, so
+        // they are dropped once the stage is no longer borrowed.
+        drop(discarded);
+    }
+
+    /// The stage run in progress that `owner` is part of.
+    #[cold]
+    fn stage_run_of(&self, owner: Owner) -> Option<Arc<StageRun>> {
+        let stage_runs = self.stage_runs.lock().unwrap_or_else(|p| p.into_inner());
+        stage_runs.iter().find(|run| run.contains(owner)).cloned()
+    }
+
+    /// Starts a run of a stage of `systems` systems.
+    pub(super) fn begin_stage_run(&self, systems: usize) -> Arc<StageRun> {
+        let run = Arc::new(StageRun::new(systems));
+        self.stage_runs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(Arc::clone(&run));
+        run
+    }
+
+    /// Ends `run`, whose systems have all returned. If `discard` is set, the
+    /// commands they deferred are discarded; everything else stays queued.
+    pub(super) fn end_stage_run(&self, run: &Arc<StageRun>, discard: bool) {
+        self.stage_runs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|other| !Arc::ptr_eq(other, run));
+        if !discard {
+            return;
+        }
+        run.discard();
+        // Dropped after every lock and slot borrow is gone: payloads may run
+        // arbitrary drop glue.
+        let mut discarded = Vec::new();
+        // While another thread reads the world, each slot keeps its discarded
+        // commands until its thread or the next drain removes them.
+        if let Ok(_phase) = self.try_phase_write() {
+            for stage in self.deferred.all_ptrs() {
+                // SAFETY: exclusive phase held; see `take_staged_commands`.
+                discarded.push(unsafe { (*stage).take_discarded() });
+            }
+        }
+        {
+            let mut shared = self.shared.lock().unwrap_or_else(|p| p.into_inner());
+            discarded.push(shared.take_discarded());
+        }
+        drop(discarded);
+    }
+
+    /// Collects every staged command in apply order: leftovers from a failed
+    /// drain, then staged runs sorted by [`CommandKey`]. Discarded commands
+    /// go to `discarded` instead.
+    ///
+    /// The caller must hold the exclusive phase.
+    fn take_staged_commands(&self, discarded: &mut Vec<Command>) -> Vec<Command> {
+        let mut out = std::mem::take(&mut *self.pending.lock().unwrap_or_else(|p| p.into_inner()));
+        let mut shared =
+            std::mem::take(&mut *self.shared.lock().unwrap_or_else(|p| p.into_inner()));
+        // SAFETY: the caller holds the exclusive phase; every push into a slot
+        // happens inside the read phase, so no slot is being written.
+        let stages: Vec<&mut CommandStage> = self
+            .deferred
+            .all_ptrs()
+            .map(|p| unsafe { &mut *p })
+            .chain(std::iter::once(&mut shared))
+            .filter_map(|stage| {
+                discarded.append(&mut stage.take_discarded());
+                (!stage.is_empty()).then_some(stage)
+            })
+            .collect();
+        let mut segments: Vec<(CommandKey, usize, Range<usize>)> = Vec::new();
+        for (s, stage) in stages.iter().enumerate() {
+            segments.extend(stage.keyed_ranges().map(|(key, range)| (key, s, range)));
+        }
+        segments.sort_by_key(|&(key, _, _)| key);
+        let mut taken: Vec<Vec<Option<Command>>> = stages
+            .into_iter()
+            .map(|stage| stage.drain().map(Some).collect())
+            .collect();
+        out.reserve(segments.iter().map(|(_, _, range)| range.len()).sum());
+        for (_, s, range) in segments {
+            out.extend(taken[s][range].iter_mut().filter_map(Option::take));
+        }
+        reset_outside_position();
+        out
     }
 
     // -------------------------------------------------------------------------
@@ -401,7 +522,7 @@ impl ECSManager {
     }
 
     /// Called by the scheduler at each boundary stage, after
-    /// `clear_borrows`, GPU sync, and `apply_deferred_commands`.
+    /// GPU sync and `apply_deferred_commands`.
     ///
     /// Routes the call to each resource that owns at least one of
     /// `channels`. A resource that owns no listed channel is skipped.
@@ -471,7 +592,7 @@ impl ECSManager {
                 ExecutionError::StructuralMutationDuringIteration,
             ));
         }
-        let phase = self.phase_write()?;
+        let phase = self.try_phase_write()?;
         // SAFETY: We hold the exclusive phase lock.
         let data = unsafe { self.data_mut_unchecked(&phase) };
         let mut ctx =
@@ -491,27 +612,43 @@ impl ECSManager {
     }
 
     // -------------------------------------------------------------------------
-    // Phase lock helpers (unchanged from original)
+    // Phase lock helpers
     // -------------------------------------------------------------------------
 
+    /// Enters the read phase, re-entrantly for a thread that already holds
+    /// it.
     #[inline]
     pub(crate) fn phase_read(&self) -> ECSResult<PhaseRead<'_>> {
+        let world = self as *const Self as usize;
+        if let Some(nested) = PhaseRead::nested(world) {
+            return Ok(nested);
+        }
         let g = self.phase.read().map_err(|_| {
             ECSError::from(ExecutionError::LockPoisoned {
                 what: "ECS phase (read)",
             })
         })?;
-        Ok(PhaseRead(g))
+        Ok(PhaseRead::outer(g, world))
     }
 
+    /// Enters the exclusive phase without waiting.
+    ///
+    /// # Errors
+    /// [`ExecutionError::StructuralMutationDuringIteration`] if the read
+    /// phase is held anywhere, including by the calling thread.
     #[inline]
-    pub(crate) fn phase_write(&self) -> ECSResult<PhaseWrite<'_>> {
-        let g = self.phase.write().map_err(|_| {
-            ECSError::from(ExecutionError::LockPoisoned {
-                what: "ECS phase (write)",
-            })
-        })?;
-        Ok(PhaseWrite(g))
+    pub(crate) fn try_phase_write(&self) -> ECSResult<PhaseWrite<'_>> {
+        match self.phase.try_write() {
+            Ok(g) => Ok(PhaseWrite::new(g)),
+            Err(std::sync::TryLockError::WouldBlock) => Err(ECSError::from(
+                ExecutionError::StructuralMutationDuringIteration,
+            )),
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                Err(ECSError::from(ExecutionError::LockPoisoned {
+                    what: "ECS phase (write)",
+                }))
+            }
+        }
     }
 
     /// Returns a shared reference to the inner `ECSData`.
@@ -637,12 +774,10 @@ mod tests {
 
         assert!(matches!(
             err,
-            ECSError::Execute(ExecutionError::QueryTypeMismatch {
-                method: "for_each<(Read,)>",
-                access: crate::engine::error::AccessKind::Read,
-                index: 0,
-                ..
-            })
+            ECSError::Execute(ExecutionError::QueryTypeMismatch(ref e))
+                if e.method == "for_each<(Read,)>"
+                    && e.access == crate::engine::error::AccessKind::Read
+                    && e.index == 0
         ));
     }
 
@@ -662,12 +797,10 @@ mod tests {
 
         assert!(matches!(
             err,
-            ECSError::Execute(ExecutionError::QueryTypeMismatch {
-                method: "for_each<(Write,)>",
-                access: crate::engine::error::AccessKind::Write,
-                index: 0,
-                ..
-            })
+            ECSError::Execute(ExecutionError::QueryTypeMismatch(ref e))
+                if e.method == "for_each<(Write,)>"
+                    && e.access == crate::engine::error::AccessKind::Write
+                    && e.index == 0
         ));
     }
 
@@ -694,12 +827,10 @@ mod tests {
 
         assert!(matches!(
             err,
-            ECSError::Execute(ExecutionError::QueryTypeMismatch {
-                method: "reduce_read",
-                access: crate::engine::error::AccessKind::Read,
-                index: 0,
-                ..
-            })
+            ECSError::Execute(ExecutionError::QueryTypeMismatch(ref e))
+                if e.method == "reduce_read"
+                    && e.access == crate::engine::error::AccessKind::Read
+                    && e.index == 0
         ));
     }
 

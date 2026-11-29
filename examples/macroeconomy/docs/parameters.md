@@ -48,9 +48,10 @@ consumption 1 quarter, mortgages 25 years (100 quarters).
 | `χ^H`, `χ^M`, `χ^K` | `chi_h`, `chi_m`, `chi_k` | 0.53, 0.03, 0.18 | Influence of each input ceiling on A.62 |
 | `φ^Q_F` | demand adjustment | 0.0 | Firm-specific growth does not enter A.60 |
 | `φ^DP`, `φ^CP` | price channels | 0.0 | **Both inert** — see [limitations.md](limitations.md) |
-| `φ^WN` | wage markup | 0.0 | A.70 deliberately inert |
+| `φ^WN` | `wage_markup_phi` | 0.0 | A.70 labour-shortfall markup — wired (C13), zero by default |
 | `ω^M`, `ω^K` | utilisation rates | 0.85 | |
-| `φ^M`, `φ^K` | stock influence | 1.0 | |
+| `φ^M` | `firm_input_adjustment` | 1.0 | A.5.1 "we assume `φ^M = φ^K = 1`" — restored |
+| `φ^K` | `firm_capital_adjustment` | 1.0 | A.5.1 value; usable once the capital stock follows A.5.1's own `k`/`d` construction |
 | `φ^FM`, `φ^FK` | financial friction on targets | 0.0 | Left to future research by the authors |
 | `T^KD` | capital acquisition delay | 1 | Short horizons |
 | `δ_s` | inventory depreciation | 0.0 | Short horizons |
@@ -74,7 +75,7 @@ consumption 1 quarter, mortgages 25 years (100 quarters).
 |---|---|---|
 | `θ^DIV` | 0.7953 | Poledna Table 1. A [deviation](deviations.md) — Wiese omits the term |
 | `θ^UB` | 0.3586 | Unemployment benefit replacement rate |
-| `π*` | 0.02 | CB inflation target (A.4.1) |
+| `π*` | 0.02 | CB inflation target (A.4.1). Stored at the paper's annual figure; converted to a quarterly basis where A.45 uses it — see [errata.md](errata.md) |
 | `d^RA` | 0.05 | Depreciation of other real assets |
 | `T^CO` | 12 | Consumption smoothing window |
 | `sb^O` | 0.415 × wage bill | Austria ESA D.62 ~21% of GDP against compensation ~47%, less the ~1.5 points A.99 handles as `\|I^U\| w^U` |
@@ -85,8 +86,13 @@ consumption 1 quarter, mortgages 25 years (100 quarters).
 |---|---|---|
 | `inactive_rate` | 0.4661 | Poledna Table 5: H^inact 4,130,385 vs H^act 4,729,215 |
 | `unemployment_rate` | 0.07 | Synthetic |
-| `individuals_per_household` | 4 | Synthetic |
+| household size | 1–5, shares `[.37 .30 .15 .12 .06]` | HFCS-like Austrian; see [synthetic-data.md](synthetic-data.md) |
 | government entities | 25% of firms | Wiese A.6.1, following Poledna |
+
+Household composition (which members are employed / unemployed / inactive) is
+drawn per household from a shuffled pool sized to the aggregate rates, so a
+single household can be a lone earner, dual-earner, or pensioner-only while the
+economy-wide E/U/N split is exact.
 
 At `--firms-per-sector 33` the population is 595 firms and 9,571 individuals,
 which is Austria at the paper's stated 1:1000 scale (Poledna Table 5 gives 8.86M
@@ -103,3 +109,10 @@ are therefore synthetic:
 - `n^LF`, `n^LH` labour and housing search intensities
 - Voluntary job-exit probability
 - The split of household saving between deposits and other financial assets
+  (`deposit_share_of_saving = 0.6`, A.119/A.120 — the paper never states the
+  fractions)
+- The A.105/A.106 saving- and investment-rate linear models (HFCS-estimated in
+  the paper; synthetic priors with the intercept solved to the SAM here)
+- HFCS microdata for the household cross-section — the marginal shapes in
+  [synthetic-data.md](synthetic-data.md) stand in for it, but not the joint
+  distribution

@@ -1,4 +1,4 @@
-﻿//! Aggregate error type for component column (attribute) storage operations.
+//! Aggregate error type for component column (attribute) storage operations.
 //!
 //! This module defines [`AttributeError`], a unified error enum that surfaces
 //! precise, low-level failures arising from pushing or writing component data
@@ -118,13 +118,13 @@ impl fmt::Display for AttributeInvariantViolation {
 /// }
 /// ```
 #[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AttributeError {
     /// A `(ChunkID, RowID)` addressed storage outside valid bounds.
-    Position(PositionOutOfBoundsError),
+    Position(Box<PositionOutOfBoundsError>),
 
     /// The dynamic type of value did not match the component storage type.
-    TypeMismatch(TypeMismatchError),
+    TypeMismatch(Box<TypeMismatchError>),
 
     /// Index arithmetic overflow occurred while constructing a storage index.
     ///
@@ -154,12 +154,12 @@ impl std::error::Error for AttributeError {}
 
 impl From<PositionOutOfBoundsError> for AttributeError {
     fn from(e: PositionOutOfBoundsError) -> Self {
-        AttributeError::Position(e)
+        AttributeError::Position(Box::new(e))
     }
 }
 
 impl From<TypeMismatchError> for AttributeError {
     fn from(e: TypeMismatchError) -> Self {
-        AttributeError::TypeMismatch(e)
+        AttributeError::TypeMismatch(Box::new(e))
     }
 }

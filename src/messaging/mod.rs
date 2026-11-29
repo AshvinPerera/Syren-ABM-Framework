@@ -13,7 +13,7 @@ pub mod gpu;
 pub(crate) mod message;
 pub(crate) mod registry;
 pub(crate) mod specialisations;
-pub(crate) mod thread_local_emit;
+pub(crate) mod staging;
 
 pub use error::MessagingError;
 
@@ -33,6 +33,6 @@ pub use registry::{Capacity, MessageDescriptor, MessageRegistry, SpatialConfig, 
 
 pub use buffer_set::MessageBufferSet;
 
-pub use thread_local_emit::MessageEmitter;
+pub use staging::MessageEmitter;
 
 pub use specialisations::{BruteForceIter, BucketIter, InboxIter, SpatialQueryIter};

@@ -15,6 +15,9 @@ pub const GOODS_CAPITAL: u8 = 2;
 pub const GOODS_CONSUMPTION: u8 = 3;
 pub const GOODS_GOVERNMENT: u8 = 4;
 pub const GOODS_EXPORT: u8 = 5;
+/// A.85: firms buy inputs without distinguishing intermediate from capital; the
+/// goods market fills intermediate need first and spills the rest to capital.
+pub const GOODS_INPUT: u8 = 6;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct LabourOffer {
@@ -41,8 +44,11 @@ pub struct GoodsDemand {
     pub buyer_id: u32,
     pub purpose: u8,
     pub sector: u8,
+    /// Real quantity demanded. There is no budget field: Wiese's A.83/A.84
+    /// already adjust requested quantities for financing frictions (and
+    /// phi^FM = phi^FK = 0), and the A.1/A.140 clearing rules carry no budget
+    /// constraint.
     pub quantity: f64,
-    pub max_spend: f64,
 }
 impl Message for GoodsDemand {}
 impl BruteForceMessage for GoodsDemand {}
@@ -77,6 +83,9 @@ pub struct CreditApplication {
     pub borrower_id: u32,
     pub loan_class: u8,
     pub sector: u8,
+    /// The property a mortgage application is secured on; `NOT_LINKED` for
+    /// every other loan class.
+    pub property_id: u32,
     pub amount: f64,
     pub collateral: f64,
     pub income: f64,
@@ -133,7 +142,10 @@ pub struct TentativeRental {
     pub household_id: u32,
     pub owner_household_id: u32,
     pub property_id: u32,
-    pub annual_rent: f64,
+    /// `property.rent` is a **quarterly** rent (A.108 annualises it as
+    /// `4(1+μ^PS)r̄`); the tenancy transfer and A.98 rental-income tax use it
+    /// undivided, matching A.103/A.104.
+    pub quarterly_rent: f64,
 }
 impl Message for TentativeRental {}
 impl BruteForceMessage for TentativeRental {}

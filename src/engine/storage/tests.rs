@@ -439,7 +439,7 @@ mod tests {
 
         // Copy phase: bitwise copies, no ownership transfer yet.
         let rows = [(0u16, 99u32), (0, 50), (0, 5)]; // descending
-        let (start, count) = destination.extend_from_rows(&source, &rows).unwrap();
+        let (start, count) = unsafe { destination.extend_from_rows(&source, &rows) }.unwrap();
         assert_eq!((start, count), (0, 3));
         assert_eq!(
             counter.load(Ordering::Relaxed),
@@ -449,7 +449,7 @@ mod tests {
 
         // Commit phase: forgotten removal transfers ownership to destination.
         for &(chunk, row) in &rows {
-            source.swap_remove_forgotten(chunk, row).unwrap();
+            unsafe { source.swap_remove_forgotten(chunk, row) }.unwrap();
         }
         assert_eq!(counter.load(Ordering::Relaxed), 0, "commit must not drop");
         assert_eq!(source.length, 97);
@@ -473,8 +473,8 @@ mod tests {
             source.push(DropCounter(Arc::clone(&counter))).unwrap();
         }
         let mut destination: Attribute<DropCounter> = Attribute::default();
-        let rows: Vec<(u16, u32)> = (0..10).map(|row| (0u16, row as u32)).collect();
-        destination.extend_from_rows(&source, &rows).unwrap();
+        let rows: Vec<(u16, u32)> = (0..10).rev().map(|row| (0u16, row as u32)).collect();
+        unsafe { destination.extend_from_rows(&source, &rows) }.unwrap();
 
         // Rollback: the copies are discarded, source still owns everything.
         destination.truncate_forgotten(0).unwrap();
@@ -490,14 +490,21 @@ mod tests {
     #[test]
     fn extend_permuted_from_vec_applies_the_order() {
         let mut attr: Attribute<u32> = Attribute::default();
-        attr.extend_permuted_from_vec(vec![10, 11, 12, 13], &[3, 1, 2, 0])
+        attr.extend_permuted_from_vec(&mut vec![10, 11, 12, 13], 4, &[3, 1, 2, 0])
             .unwrap();
         let observed: Vec<u32> = attr.iter().copied().collect();
         assert_eq!(observed, vec![13, 11, 12, 10]);
 
         // Length mismatch and out-of-range indices are rejected untouched.
-        assert!(attr.extend_permuted_from_vec(vec![1, 2], &[0]).is_err());
-        assert!(attr.extend_permuted_from_vec(vec![1, 2], &[0, 5]).is_err());
+        assert!(attr
+            .extend_permuted_from_vec(&mut vec![1, 2], 1, &[0])
+            .is_err());
+        assert!(attr
+            .extend_permuted_from_vec(&mut vec![1, 2], 2, &[0, 5])
+            .is_err());
+        assert!(attr
+            .extend_permuted_from_vec(&mut vec![1, 2], 2, &[1, 1])
+            .is_err());
         assert_eq!(attr.length, 4);
     }
 
@@ -514,5 +521,115 @@ mod tests {
         assert!(s.contains("length"));
         assert!(s.contains("chunk_count"));
         assert!(s.contains("last_chunk_length"));
+    }
+
+    // -----------------------------------------------------------------------
+    // Panic safety and first-chunk growth
+    // -----------------------------------------------------------------------
+
+    /// Counts drops per id and panics on the first drop of a flagged id.
+    struct PanicOnce {
+        id: usize,
+        counts: Arc<Vec<AtomicUsize>>,
+        panics: bool,
+    }
+
+    impl Drop for PanicOnce {
+        fn drop(&mut self) {
+            let previous = self.counts[self.id].fetch_add(1, Ordering::SeqCst);
+            if self.panics && previous == 0 {
+                panic!("drop panics");
+            }
+        }
+    }
+
+    fn panic_once(id: usize, counts: &Arc<Vec<AtomicUsize>>, panics: bool) -> PanicOnce {
+        PanicOnce {
+            id,
+            counts: Arc::clone(counts),
+            panics,
+        }
+    }
+
+    #[test]
+    fn truncate_to_with_a_panicking_drop_never_drops_twice() {
+        let counts: Arc<Vec<AtomicUsize>> = Arc::new((0..5).map(|_| AtomicUsize::new(0)).collect());
+        let mut attr: Attribute<PanicOnce> = Attribute::default();
+        for id in 0..5 {
+            attr.push(panic_once(id, &counts, id == 3)).unwrap();
+        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| attr.truncate_to(1)));
+        assert!(result.is_err());
+        assert_eq!(attr.length, 1);
+        drop(attr);
+        for count in counts.iter() {
+            assert!(count.load(Ordering::SeqCst) <= 1);
+        }
+        assert_eq!(counts[0].load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn replace_slot_with_a_panicking_old_value_keeps_the_new_value() {
+        use crate::engine::storage::TypeErasedAttribute;
+        let counts: Arc<Vec<AtomicUsize>> = Arc::new((0..2).map(|_| AtomicUsize::new(0)).collect());
+        let mut attr: Attribute<PanicOnce> = Attribute::default();
+        attr.push(panic_once(0, &counts, true)).unwrap();
+        let replacement: Box<dyn std::any::Any> = Box::new(panic_once(1, &counts, false));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            attr.replace_slot_dyn(0, 0, replacement)
+        }));
+        assert!(result.is_err());
+        assert_eq!(attr.get(0, 0).unwrap().id, 1);
+        drop(attr);
+        assert_eq!(counts[0].load(Ordering::SeqCst), 1);
+        assert_eq!(counts[1].load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn first_chunk_grows_geometrically_and_keeps_values() {
+        let mut attr: Attribute<u64> = Attribute::default();
+        attr.push(7).unwrap();
+        assert_eq!(
+            attr.chunks[0].len(),
+            crate::engine::storage::attribute::FIRST_CHUNK_ROWS
+        );
+        for i in 1..(CHUNK_CAP as u64 + 10) {
+            attr.push(i).unwrap();
+        }
+        assert_eq!(attr.chunks[0].len(), CHUNK_CAP);
+        assert_eq!(attr.chunks[1].len(), CHUNK_CAP);
+        assert_eq!(*attr.get(0, 0).unwrap(), 7);
+        for i in 1..(CHUNK_CAP as u64 + 10) {
+            let (chunk, row) = ((i as usize) / CHUNK_CAP, (i as usize) % CHUNK_CAP);
+            assert_eq!(*attr.get(chunk as u16, row as u32).unwrap(), i);
+        }
+    }
+
+    #[test]
+    fn bulk_append_sizes_the_first_chunk_once() {
+        let mut attr: Attribute<u32> = Attribute::default();
+        attr.extend_from_vec((0..1000).collect()).unwrap();
+        assert_eq!(attr.chunks[0].len(), 1024);
+        assert_eq!(
+            attr.iter().copied().collect::<Vec<_>>(),
+            (0..1000).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn an_emptied_column_keeps_its_first_chunk_for_reuse() {
+        let mut attr: Attribute<u32> = Attribute::default();
+        for cycle in 0..10 {
+            for i in 0..100 {
+                attr.push(i + cycle).unwrap();
+            }
+            for _ in 0..100 {
+                attr.swap_remove(0, 0).unwrap();
+            }
+            assert!(attr.chunks.is_empty());
+            assert!(attr.spare_chunk.is_some());
+        }
+        attr.clear();
+        assert!(attr.spare_chunk.is_none());
     }
 }

@@ -63,42 +63,72 @@ impl SpatialConfig {
         self.cols() as usize * self.rows() as usize
     }
 
-    /// Converts a world-space `(x, y)` coordinate to a flat cell index,
-    /// clamped to the grid bounds.
-    #[inline]
-    pub fn cell_id_of(&self, x: f32, y: f32) -> u32 {
-        let col = ((x / self.cell_size) as u32).min(self.cols() - 1);
-        let row = ((y / self.cell_size) as u32).min(self.rows() - 1);
-        row * self.cols() + col
+    /// Checks that every dimension is finite and positive and that the grid
+    /// has between one and `u32::MAX` cells.
+    pub fn validate(&self) -> Result<(), MessagingError> {
+        let finite_positive = |v: f32| v.is_finite() && v > 0.0;
+        let invalid = || MessagingError::InvalidSpatialConfig {
+            cell_size: self.cell_size,
+            width: self.width,
+            height: self.height,
+        };
+        if !finite_positive(self.width)
+            || !finite_positive(self.height)
+            || !finite_positive(self.cell_size)
+        {
+            return Err(invalid());
+        }
+        let cols = (self.width / self.cell_size).ceil();
+        let rows = (self.height / self.cell_size).ceil();
+        // `f64` keeps the product of two `f32` cell counts exact.
+        let cells = f64::from(cols) * f64::from(rows);
+        if cols < 1.0 || rows < 1.0 || cells > f64::from(u32::MAX) {
+            return Err(invalid());
+        }
+        Ok(())
     }
 
-    /// Returns the range of cells (inclusive on both ends) covered by a
-    /// circle centred at `(cx, cy)` with radius `r`.
+    /// Converts a world-space `(x, y)` coordinate to a flat cell index.
+    ///
+    /// Coordinates outside the grid are clamped to the nearest edge cell, so
+    /// edge cells also collect off-grid messages. A NaN coordinate maps to
+    /// cell `(0, 0)`.
+    #[inline]
+    pub fn cell_id_of(&self, x: f32, y: f32) -> u32 {
+        let cols = self.cols();
+        let col = ((x / self.cell_size) as u32).min(cols - 1) as usize;
+        let row = ((y / self.cell_size) as u32).min(self.rows() - 1) as usize;
+        (row * cols as usize + col) as u32
+    }
+
+    /// Returns the range of cells (inclusive on both ends) covered by the
+    /// bounding box of a circle centred at `(cx, cy)` with radius `r`.
     ///
     /// Returns `(col_lo, col_hi, row_lo, row_hi)`.
     ///
-    /// If the circle's bounding box does not intersect the grid at all (or
-    /// any input is NaN), an **inverted range** (`lo > hi`) is returned so
-    /// callers can detect emptiness. All indices of a non-inverted range are
-    /// guaranteed to lie within the grid.
+    /// If the bounding box does not intersect the grid at all (or any input
+    /// is NaN), an **inverted range** (`lo > hi`) is returned so callers can
+    /// detect emptiness. All indices of a non-inverted range lie within the
+    /// grid.
     #[inline]
     pub fn cell_range_for_radius(&self, cx: f32, cy: f32, r: f32) -> (u32, u32, u32, u32) {
         let cols = self.cols();
         let rows = self.rows();
 
-        // A circle whose bounding box lies entirely outside the grid covers
-        // no cells. The comparison form also routes NaN inputs here.
         let intersects =
             cx + r >= 0.0 && cy + r >= 0.0 && cx - r < self.width && cy - r < self.height;
         if !intersects {
             return (1, 0, 1, 0);
         }
 
-        let col_lo = ((((cx - r) / self.cell_size).floor().max(0.0)) as u32).min(cols - 1);
-        let col_hi = ((cx + r) / self.cell_size).ceil().min((cols - 1) as f32) as u32;
-        let row_lo = ((((cy - r) / self.cell_size).floor().max(0.0)) as u32).min(rows - 1);
-        let row_hi = ((cy + r) / self.cell_size).ceil().min((rows - 1) as f32) as u32;
-        (col_lo, col_hi, row_lo, row_hi)
+        let lo = |v: f32, n: u32| (((v / self.cell_size).floor().max(0.0)) as u32).min(n - 1);
+        let hi = |v: f32, n: u32| ((v / self.cell_size).floor().min((n - 1) as f32)) as u32;
+        (
+            lo(cx - r, cols),
+            hi(cx + r, cols),
+            lo(cy - r, rows),
+            hi(cy + r, rows),
+        )
     }
 }
 
@@ -257,6 +287,27 @@ impl MessageRegistry {
     // Registration helpers
     // -------------------------------------------------------------------------
 
+    /// Rejects zero-sized types and capacities that cannot be allocated.
+    fn check_layout<M: Message>(capacity: Capacity) -> Result<(), MessagingError> {
+        let type_name = std::any::type_name::<M>();
+        if std::mem::size_of::<M>() == 0 {
+            return Err(MessagingError::ZeroSizedMessage { type_name });
+        }
+        // Only `initial` is allocated up front; `max` is a limit, not a size.
+        let fits = super::aligned_buffer::AlignedBuffer::layout_for(
+            capacity.initial,
+            std::mem::size_of::<M>(),
+            std::mem::align_of::<M>(),
+        );
+        if fits.is_none() {
+            return Err(MessagingError::CapacityOverflow {
+                type_name,
+                capacity: capacity.initial,
+            });
+        }
+        Ok(())
+    }
+
     fn check_not_registered<M: Message>(&self) -> Result<(), MessagingError> {
         if self.by_type.contains_key(&TypeId::of::<M>()) {
             return Err(MessagingError::AlreadyRegistered(std::any::type_name::<M>()));
@@ -284,14 +335,17 @@ impl MessageRegistry {
     /// # Errors
     ///
     /// Returns [`MessagingError::AlreadyRegistered`] if `M` was already
-    /// registered, or [`MessagingError::RegistryFrozen`] if the registry is
-    /// frozen.
+    /// registered, [`MessagingError::RegistryFrozen`] if the registry is
+    /// frozen, [`MessagingError::ZeroSizedMessage`] for a zero-sized `M`, or
+    /// [`MessagingError::CapacityOverflow`] if `capacity` cannot be
+    /// allocated. Every `register_*` method performs these checks.
     pub fn register_brute_force<M: BruteForceMessage>(
         &mut self,
         allocator: &mut ChannelAllocator,
         capacity: Capacity,
     ) -> Result<MessageHandle<M>, MessagingError> {
         self.check_not_registered::<M>()?;
+        Self::check_layout::<M>(capacity)?;
         let mtid = MessageTypeID(self.descriptors.len() as u32);
         let channel_id = allocator
             .alloc()
@@ -330,6 +384,7 @@ impl MessageRegistry {
         capacity: Capacity,
     ) -> Result<MessageHandle<M>, MessagingError> {
         self.check_not_registered::<M>()?;
+        Self::check_layout::<M>(capacity)?;
         if max_buckets == 0 {
             return Err(MessagingError::InvalidBucketConfig);
         }
@@ -366,8 +421,9 @@ impl MessageRegistry {
     ///
     /// # Errors
     ///
-    /// Returns [`MessagingError::InvalidSpatialConfig`] if `cell_size <= 0`,
-    /// `width <= 0`, or `height <= 0`.
+    /// Returns [`MessagingError::InvalidSpatialConfig`] unless every dimension
+    /// is finite and positive and the grid has at most `u32::MAX` cells (see
+    /// [`SpatialConfig::validate`]).
     pub fn register_spatial<M: SpatialMessage>(
         &mut self,
         allocator: &mut ChannelAllocator,
@@ -375,13 +431,8 @@ impl MessageRegistry {
         capacity: Capacity,
     ) -> Result<MessageHandle<M>, MessagingError> {
         self.check_not_registered::<M>()?;
-        if config.cell_size <= 0.0 || config.width <= 0.0 || config.height <= 0.0 {
-            return Err(MessagingError::InvalidSpatialConfig {
-                cell_size: config.cell_size,
-                width: config.width,
-                height: config.height,
-            });
-        }
+        Self::check_layout::<M>(capacity)?;
+        config.validate()?;
         let mtid = MessageTypeID(self.descriptors.len() as u32);
         let channel_id = allocator
             .alloc()
@@ -417,6 +468,7 @@ impl MessageRegistry {
         capacity: Capacity,
     ) -> Result<MessageHandle<M>, MessagingError> {
         self.check_not_registered::<M>()?;
+        Self::check_layout::<M>(capacity)?;
         let mtid = MessageTypeID(self.descriptors.len() as u32);
         let channel_id = allocator
             .alloc()
@@ -511,6 +563,7 @@ impl MessageRegistry {
     /// Panics if `mtid` was not produced by this registry (index
     /// out of bounds).
     #[inline]
+    #[cfg(feature = "messaging_gpu")]
     pub(crate) fn descriptor(&self, mtid: MessageTypeID) -> &MessageDescriptor {
         &self.descriptors[mtid.index()]
     }
@@ -543,6 +596,25 @@ mod tests {
             .register_bucket::<TestBucket>(&mut alloc, 0, Capacity::unbounded(1))
             .unwrap_err();
         assert!(matches!(err, MessagingError::InvalidBucketConfig));
+    }
+
+    #[test]
+    fn a_cap_is_a_limit_and_not_an_allocation() {
+        let mut alloc = ChannelAllocator::new();
+        let mut registry = MessageRegistry::new();
+        registry
+            .register_bucket::<TestBucket>(&mut alloc, 4, Capacity::bounded(8, usize::MAX))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_grid_without_cells_is_rejected() {
+        let config = SpatialConfig {
+            width: f32::MIN_POSITIVE,
+            height: 1.0,
+            cell_size: f32::MAX,
+        };
+        assert!(config.validate().is_err());
     }
 
     #[test]

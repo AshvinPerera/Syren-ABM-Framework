@@ -108,7 +108,6 @@ impl Model {
                 self.tick_count,
                 |events| Self::flush_agent_hooks(agents, ecs, events),
             )?;
-            self.ecs.world_ref().clear_borrows();
             match self.ecs.apply_deferred_commands_with_events() {
                 Ok(events) => {
                     Self::flush_agent_hooks(&mut self.agents, self.ecs.world_ref(), &events)?;
@@ -125,7 +124,6 @@ impl Model {
             }
         })();
 
-        self.ecs.world_ref().clear_borrows();
         let end_result = self.ecs.end_tick();
         match (tick_result, end_result) {
             (Ok(()), Ok(())) => {

@@ -29,6 +29,21 @@ pub struct Firm {
     /// Poledna A.26 form, where work effort scales a base wage instead of
     /// compounding onto the previous one.
     pub base_wage: f64,
+    /// `w_i(t) / w_i(t-1)`: the multiplier A.69 actually applied to the wage this
+    /// quarter. Broadcast to every employed individual so each worker's own wage
+    /// compounds by the same factor (A.69 is per-individual, on `w_i(t-1)`).
+    pub wage_growth_factor: f64,
+    /// `w_f(t) = Σ_{i∈I_f(t)} w_i(t)`: the firm's **total** wage bill (A.50, A.77,
+    /// A.89), summed from the `WagePayment` messages the labour market emits.
+    pub wage_bill: f64,
+    /// `Σ_{i∈I_f(t−1)} w_{i'}(t−1) / Σ_{i'∈I_f(t−1)} H_{i'}(t−1)`: last quarter's
+    /// workforce wage per unit of labour, the base A.71 scales a prospective
+    /// hire's offer from. Set at the close of `realised_accounting`.
+    pub previous_wage_per_labour: f64,
+    /// `Σ_{i∈I_f} H_i`: the summed individual labour inputs of the current
+    /// workforce (A.65, A.66, A.71). Maintained by the labour market; distinct
+    /// from `employees` once any `H_i ≠ 1`.
+    pub labour_input_sum: f64,
     pub reservation_wage_anchor: f64,
     pub production: f64,
     pub previous_production: f64,
@@ -41,6 +56,9 @@ pub struct Firm {
     pub previous_price: f64,
     pub inventory: f64,
     pub previous_inventory: f64,
+    /// `S_f(t-1)` snapshotted at the start of `realised_accounting`, before the
+    /// quarter's inventory is closed. A.3/A.5 weight on `Y_f(t) + S_f(t-1)`.
+    pub opening_inventory: f64,
     pub inventory_two_periods_ago: f64,
     pub initial_inventory: f64,
     pub target_short_loan: f64,
@@ -48,6 +66,11 @@ pub struct Firm {
     pub granted_short_loan: f64,
     pub granted_long_loan: f64,
     pub deposits: f64,
+    /// `D_f(t−1)`: the deposit balance snapshotted at the start of the quarter
+    /// (priority 30), before the credit market and loan settlement touch it.
+    /// A.80's prediction and A.89's realised deposit/overdraft interest both
+    /// read this.
+    pub opening_deposits: f64,
     pub short_debt: f64,
     pub long_debt: f64,
     pub overdraft: f64,
@@ -61,6 +84,13 @@ pub struct Firm {
     pub target_labour_gap_history: [f64; 8],
     pub sales_quantity: f64,
     pub sales_revenue: f64,
+    /// Sales revenue from `BUYER_ROW` this quarter.
+    ///
+    /// A.98 levies `tau^EXP EXP(t)` and A.15 books exports as
+    /// `(1 + tau^EXP) EXP(t)`, so the tax is remitted by the exporting firm out
+    /// of the sale. Charging it needs the export share of each firm's turnover,
+    /// which only the goods market sees.
+    pub export_sales_revenue: f64,
     pub excess_demand: f64,
     pub bankrupt: bool,
 }
@@ -227,6 +257,10 @@ impl Default for Firm {
             target_labour: 0.0,
             wage: 0.0,
             base_wage: 0.0,
+            wage_growth_factor: 1.0,
+            wage_bill: 0.0,
+            previous_wage_per_labour: 0.0,
+            labour_input_sum: 0.0,
             reservation_wage_anchor: 0.0,
             production: 0.0,
             previous_production: 0.0,
@@ -239,6 +273,7 @@ impl Default for Firm {
             previous_price: 1.0,
             inventory: 0.0,
             previous_inventory: 0.0,
+            opening_inventory: 0.0,
             inventory_two_periods_ago: 0.0,
             initial_inventory: 0.0,
             target_short_loan: 0.0,
@@ -246,6 +281,7 @@ impl Default for Firm {
             granted_short_loan: 0.0,
             granted_long_loan: 0.0,
             deposits: 0.0,
+            opening_deposits: 0.0,
             short_debt: 0.0,
             long_debt: 0.0,
             overdraft: 0.0,
@@ -259,6 +295,7 @@ impl Default for Firm {
             target_labour_gap_history: [0.0; 8],
             sales_quantity: 0.0,
             sales_revenue: 0.0,
+            export_sales_revenue: 0.0,
             excess_demand: 0.0,
             bankrupt: false,
         }
@@ -302,7 +339,6 @@ pub struct Household {
     pub country: u16,
     pub bank_id: u32,
     pub residence_property_id: u32,
-    pub desired_property_id: u32,
     pub income: f64,
     pub previous_income: f64,
     pub predicted_income: f64,
@@ -341,7 +377,6 @@ impl Default for Household {
             country: 0,
             bank_id: NOT_LINKED,
             residence_property_id: NOT_LINKED,
-            desired_property_id: NOT_LINKED,
             income: 0.0,
             previous_income: 0.0,
             predicted_income: 0.0,
@@ -383,9 +418,18 @@ pub struct Bank {
     pub firm_loan_volume_by_sector: [f64; SECTORS],
     pub consumption_loan_volume: f64,
     pub mortgage_volume: f64,
+    /// `V^F_bs(0)`, `V^C_b(0)`, `V^M_b(0)`: the bank's loan volumes at
+    /// initialisation. A.33-A.35 allocate the credit envelope in proportion to
+    /// these *initial* volumes (decayed by the lagged NPL ratio), not the
+    /// current outstanding book.
+    pub initial_firm_loan_volume_by_sector: [f64; SECTORS],
+    pub initial_consumption_loan_volume: f64,
+    pub initial_mortgage_volume: f64,
     pub credit_supply_max: f64,
-    pub short_firm_rate: f64,
-    pub long_firm_rate: f64,
+    /// A.24 firm loan rates, one per sector: `ν^F_s` enters the rate for loans
+    /// to sector `s`.
+    pub short_firm_rate: [f64; SECTORS],
+    pub long_firm_rate: [f64; SECTORS],
     pub household_rate: f64,
     pub mortgage_rate: f64,
     pub deposit_rate: f64,
@@ -410,19 +454,34 @@ impl Default for Bank {
             firm_loan_volume_by_sector: [0.0; SECTORS],
             consumption_loan_volume: 0.0,
             mortgage_volume: 0.0,
+            initial_firm_loan_volume_by_sector: [0.0; SECTORS],
+            initial_consumption_loan_volume: 0.0,
+            initial_mortgage_volume: 0.0,
             // No cap beyond the regulatory one. `bank_credit_supply` already
             // binds lending to `equity / CAR` less outstanding loans; this
             // field is an *additional* institution-specific ceiling. Defaulting
             // it to 0.0 meant any bank not explicitly given a value lent
             // nothing at all, silently.
             credit_supply_max: f64::INFINITY,
-            short_firm_rate: 0.02,
-            long_firm_rate: 0.03,
-            household_rate: 0.04,
-            mortgage_rate: 0.035,
-            deposit_rate: 0.01,
-            household_overdraft_rate: 0.04,
-            firm_overdraft_rate: 0.02,
+            // Opening lending rates, **per quarter**.
+            //
+            // A.24 estimates these from ECB/BIS series at initialisation; with
+            // no real data they are stated here. They used to carry 2%, 3%, 4%,
+            // 3.5% and 1% -- plausible *annual* euro-area rates for firms,
+            // households and deposits -- charged once per quarter, i.e. 8% to
+            // 17% a year. Against a capital structure carrying any realistic
+            // leverage that makes debt service unpayable: interest plus the
+            // A.3.2 one-quarter short-loan maturity ate the whole operating
+            // surplus, A.61 turned predicted profits negative, and the A.27
+            // screen then refused every application, which is what kept the
+            // credit block switched off. Divided by four.
+            short_firm_rate: [0.005; SECTORS],
+            long_firm_rate: [0.0075; SECTORS],
+            household_rate: 0.01,
+            mortgage_rate: 0.00875,
+            deposit_rate: 0.0025,
+            household_overdraft_rate: 0.01,
+            firm_overdraft_rate: 0.005,
             npl_firm_by_sector: [0.0; SECTORS],
             npl_consumption: 0.0,
             npl_mortgage: 0.0,
@@ -436,8 +495,20 @@ pub struct GovernmentEntity {
     pub id: u32,
     pub country: u16,
     pub sector: u8,
+    /// A.95 **nominal** sectoral consumption budget for the quarter.
     pub target_consumption: f64,
+    /// The same budget expressed as a real quantity -- the entity's fiscal
+    /// *plan*, which is what A.95's AR(1) extrapolates.
+    ///
+    /// Fitting on realised purchases instead makes the plan shrink whenever the
+    /// goods market rations the government, and the loop is self-reinforcing.
+    pub target_consumption_real: f64,
+    /// Realised government consumption this quarter: the nominal payments made
+    /// (for the A.15 identity) and the real quantities bought (for the A.95
+    /// AR(1), which must be fitted on a real series or it compounds the price
+    /// level every quarter).
     pub realised_consumption: f64,
+    pub realised_consumption_real: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -513,10 +584,19 @@ impl Default for CentralBank {
             id: 0,
             country: 0,
             equity: 0.0,
-            policy_rate: 0.01,
-            predicted_policy_rate: 0.01,
+            // Opening policy and natural rates, **per quarter**. A.24 takes the
+            // policy rate from the BIS series at initialisation, so there is no
+            // paper value to reproduce; what the model does fix is that every
+            // rate is charged once per tick, and a tick is a quarter (A.3.2's
+            // maturities are in quarters and years).
+            policy_rate: 0.0025,
+            predicted_policy_rate: 0.0025,
+            natural_rate: 0.0025,
+            // A.4.1 verbatim: "We assume target CPI inflation to be pi* = 0.02."
+            // Kept at the paper's number and converted where it is used, rather
+            // than storing a converted value that no longer matches the text --
+            // see `quarterly_inflation_target` in `systems.rs`.
             inflation_target: 0.02,
-            natural_rate: 0.01,
             rho: 0.8,
             xi_pi: 1.5,
             xi_gamma: 0.5,
@@ -583,8 +663,16 @@ pub struct RestOfWorld {
     /// initial levels, not to the previous quarter's realised flow.
     pub initial_exports: f64,
     pub initial_imports: f64,
+    /// **Realised** imports this quarter, per sector: the nominal payments and
+    /// real quantities the rest of the world actually sold on the goods market
+    /// (A.10: "the rest of the world sells goods"). Feed next quarter's A.3/A.5
+    /// price indices and the A.15 import term.
     pub import_nominal_by_sector: [f64; SECTORS],
     pub import_real_by_sector: [f64; SECTORS],
+    /// The real import supply the rest of the world *offers* to the goods market
+    /// this quarter, `Ĉ^ROW_s(t) / P_s(t)` from the A.138 target. The goods
+    /// market depletes a copy of this as ROW sells, ranked after domestic firms.
+    pub import_supply_real_by_sector: [f64; SECTORS],
     pub export_weights: [f64; SECTORS],
     pub import_weights: [f64; SECTORS],
     pub sector_prices: [f64; SECTORS],
@@ -605,6 +693,7 @@ impl Default for RestOfWorld {
             initial_imports: 0.0,
             import_nominal_by_sector: [0.0; SECTORS],
             import_real_by_sector: [0.0; SECTORS],
+            import_supply_real_by_sector: [0.0; SECTORS],
             export_weights: [1.0 / SECTORS as f64; SECTORS],
             import_weights: [1.0 / SECTORS as f64; SECTORS],
             sector_prices: [1.0; SECTORS],

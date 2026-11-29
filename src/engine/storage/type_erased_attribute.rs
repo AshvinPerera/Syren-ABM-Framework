@@ -1,61 +1,9 @@
-﻿//! Type-erased interface for chunked attribute storage.
+//! Type-erased interface for chunked attribute storage.
 //!
 //! This module defines the [`TypeErasedAttribute`] trait and its blanket
 //! implementation for [`Attribute<T>`], allowing attribute containers to be
 //! managed in heterogeneous collections without knowing `T` at compile time.
 
-/// A type-erased interface for chunked attribute storage.
-///
-/// `TypeErasedAttribute` provides a dynamically-typed, reflection-based API for
-/// interacting with attribute containers without knowing their underlying element
-/// type `T`.
-///
-/// Attributes implementing this trait must internally store elements in fixed-size
-/// chunks (`CHUNK_CAP` rows per chunk), and must maintain the following invariants:
-///
-/// - `length()` returns the total number of initialised elements.
-/// - `chunk_count()` returns the number of allocated chunks.
-/// - `last_chunk_length()` returns the number of initialised elements in the final
-///   chunk and must satisfy:
-///   `0 < last_chunk_length <= CHUNK_CAP`, unless `length() == 0`.
-/// - All indices below `length()` correspond to initialised, valid elements.
-/// - Types exposed through `chunk_slice_ref`, `chunk_slice_mut`, and `push_dyn` must
-///   correspond to the attribute's concrete element type.
-///
-/// This interface allows:
-/// - querying storage structure,
-/// - retrieving typed or untyped chunk slices,
-/// - downcasting back to concrete attribute types,
-/// - inserting, removing, and transferring elements using dynamically-typed APIs.
-///
-/// # Safety
-/// Although the trait uses no explicit `unsafe` methods, implementing it requires
-/// ensuring memory correctness around uninitialized regions and type alignment.
-/// Callers must only request typed slices (`chunk_slice_ref`, `chunk_slice_mut`) that
-/// match the implementing attribute's element type. Mismatches must return `None`.
-///
-/// # Downcasting
-/// Implementers must return `self` cast to `&dyn Any` / `&mut dyn Any` so callers can
-/// attempt a `downcast::<Attribute<T>>()` when necessary.
-///
-/// ## Example
-/// ```text
-/// if let Some(attr) = erased.as_any().downcast_ref::<Attribute<f32>>() {
-///     println!("attribute stores {} f32 values", attr.length());
-/// }
-/// ```
-///
-/// # Element transfer and mutation
-///
-/// - `swap_remove_dyn` removes an element using swap-remove.
-/// - `push_dyn` inserts a dynamically-typed element.
-/// - `push_from_dyn` moves an element between attributes.
-///
-/// # Intended usage
-/// This trait is suitable when:
-/// - components or attributes must be managed in a type-erased container,
-/// - serializers/deserializers need read/write access to raw storage,
-/// - low-level systems operate on contiguous chunks of memory for performance.
 use std::any::{type_name, Any, TypeId};
 use std::mem::size_of;
 
@@ -64,10 +12,43 @@ use crate::engine::storage::attribute::Attribute;
 use crate::engine::storage::{PushFromOutcome, TakeSwapRemoveOutcome};
 use crate::engine::types::{ChunkID, RowID, CHUNK_CAP};
 
-/// Type-erased interface for a component column, enabling archetype storage
-/// to hold heterogeneous component types without monomorphisation at the
-/// archetype level.
-pub trait TypeErasedAttribute: Any + Send + Sync {
+mod sealed {
+    /// Restricts [`TypeErasedAttribute`](super::TypeErasedAttribute) to the
+    /// crate's own [`Attribute`](super::Attribute) columns.
+    pub trait Sealed {}
+}
+
+impl<T> sealed::Sealed for Attribute<T> {}
+
+/// Type-erased interface for a component column, so an archetype can hold
+/// columns of different element types.
+///
+/// The trait is implemented only by [`Attribute<T>`] and is sealed: the
+/// executor trusts every implementation to report its element type and size
+/// truthfully, because it sizes raw slices from them.
+///
+/// ```compile_fail
+/// struct Column;
+/// impl syren::advanced::TypeErasedAttribute for Column {}
+/// ```
+///
+/// # Invariants
+///
+/// - [`length`](Self::length) is the number of initialised elements.
+/// - Every chunk but the last holds `CHUNK_CAP` elements;
+///   [`last_chunk_length`](Self::last_chunk_length) is the initialised prefix
+///   of the last chunk.
+/// - [`element_type_id`](Self::element_type_id) and
+///   [`element_size`](Self::element_size) describe the stored type exactly.
+///
+/// # Access
+///
+/// Raw chunk access goes through [`chunk_bytes`](Self::chunk_bytes) and
+/// [`chunk_bytes_mut`](Self::chunk_bytes_mut). The typed
+/// [`chunk_slice`](Self::chunk_slice) / [`chunk_slice_mut`](Self::chunk_slice_mut)
+/// helpers check the requested type and need a concrete receiver. Values are
+/// added, removed and moved between columns with the `*_dyn` methods.
+pub trait TypeErasedAttribute: sealed::Sealed + Any + Send + Sync {
     /// Returns the number of allocated chunks in this attribute.
     fn chunk_count(&self) -> usize;
 
@@ -92,6 +73,12 @@ pub trait TypeErasedAttribute: Any + Send + Sync {
     /// Returns the human-readable name of the element type stored.
     fn element_type_name(&self) -> &'static str;
 
+    /// Returns `size_of` of the element type stored, in bytes.
+    fn element_size(&self) -> usize;
+
+    /// Returns a new, empty column of the same element type.
+    fn empty_like(&self) -> Box<dyn TypeErasedAttribute>;
+
     /// Returns a raw byte pointer and size for a chunk slice.
     fn chunk_bytes(&self, chunk_id: ChunkID, length: usize) -> Option<(*const u8, usize)>;
 
@@ -100,18 +87,16 @@ pub trait TypeErasedAttribute: Any + Send + Sync {
 
     /// Returns a typed immutable slice into a chunk if the requested type matches.
     ///
-    /// Note: These methods have `where Self: Sized` bounds, making them
-    /// uncallable through trait objects. For trait-object usage, use the
-    /// `_dyn` variants (`chunk_bytes`, `chunk_bytes_mut`).
+    /// Requires a concrete receiver; through a trait object use
+    /// [`chunk_bytes`](Self::chunk_bytes).
     fn chunk_slice<T: 'static>(&self, chunk_id: ChunkID, length: usize) -> Option<&[T]>
     where
         Self: Sized;
 
     /// Returns a typed mutable slice into a chunk if the requested type matches.
     ///
-    /// Note: These methods have `where Self: Sized` bounds, making them
-    /// uncallable through trait objects. For trait-object usage, use the
-    /// `_dyn` variants (`chunk_bytes`, `chunk_bytes_mut`).
+    /// Requires a concrete receiver; through a trait object use
+    /// [`chunk_bytes_mut`](Self::chunk_bytes_mut).
     fn chunk_slice_mut<T: 'static>(&mut self, chunk_id: ChunkID, length: usize) -> Option<&mut [T]>
     where
         Self: Sized;
@@ -122,6 +107,21 @@ pub trait TypeErasedAttribute: Any + Send + Sync {
         chunk: ChunkID,
         row: RowID,
     ) -> Result<Option<(ChunkID, RowID)>, AttributeError>;
+
+    /// Swap-removes a row and keeps its value until
+    /// [`drop_held_dyn`](Self::drop_held_dyn).
+    ///
+    /// # Errors
+    /// [`AttributeError::Position`] if `(chunk, row)` is not initialised.
+    fn swap_remove_held_dyn(
+        &mut self,
+        chunk: ChunkID,
+        row: RowID,
+    ) -> Result<Option<(ChunkID, RowID)>, AttributeError>;
+
+    /// Drops the values kept by
+    /// [`swap_remove_held_dyn`](Self::swap_remove_held_dyn).
+    fn drop_held_dyn(&mut self);
 
     /// Inserts a dynamically-typed value into the attribute.
     fn push_dyn(&mut self, value: Box<dyn Any>) -> Result<(ChunkID, RowID), AttributeError>;
@@ -160,24 +160,29 @@ pub trait TypeErasedAttribute: Any + Send + Sync {
     /// source row (commit) or `truncate_forgotten` back to the returned start
     /// (rollback). See the typed `Attribute::extend_from_rows` contract.
     ///
+    /// # Safety
+    /// `rows` must be unique.
+    ///
     /// # Errors
     /// - [`AttributeError::TypeMismatch`] if `source` stores a different type.
     /// - [`AttributeError::Position`] / [`AttributeError::IndexOverflow`],
     ///   validated before any mutation.
-    fn extend_from_rows_dyn(
+    unsafe fn extend_from_rows_dyn(
         &mut self,
         source: &dyn TypeErasedAttribute,
         rows: &[(ChunkID, RowID)],
     ) -> Result<(usize, usize), AttributeError>;
 
-    /// Appends `values[order[k]]` for each `k`, consuming a type-erased
-    /// `Vec<T>` (batched add-component's new-column path).
+    /// Moves `values[order[k]]` to the end of the column for each `k`, out of
+    /// a type-erased `Vec<T>` of `supplied` elements (batched add-component's
+    /// new-column path).
     ///
-    /// `order` must be a permutation of `0..len`; see
-    /// `Attribute::extend_permuted_from_vec`.
+    /// `order` must hold distinct indices; elements it does not name stay in
+    /// `values` for the caller to drop.
     fn extend_permuted_from_vec_any(
         &mut self,
-        values: Box<dyn Any + Send>,
+        values: &mut (dyn Any + Send),
+        supplied: usize,
         order: &[usize],
     ) -> Result<(usize, usize), AttributeError>;
 
@@ -185,9 +190,12 @@ pub trait TypeErasedAttribute: Any + Send + Sync {
     /// bitwise copy phase whose values are still owned by their source).
     fn truncate_forgotten(&mut self, new_length: usize) -> Result<(), AttributeError>;
 
-    /// Swap-removes a row **without** dropping the removed value (its bytes
-    /// were moved to another column, which now owns them).
-    fn swap_remove_forgotten_dyn(
+    /// Swap-removes a row **without** dropping the removed value.
+    ///
+    /// # Safety
+    /// The removed value's bytes must already be owned by another column
+    /// (copied by [`extend_from_rows_dyn`](Self::extend_from_rows_dyn)).
+    unsafe fn swap_remove_forgotten_dyn(
         &mut self,
         chunk: ChunkID,
         row: RowID,
@@ -278,6 +286,12 @@ impl<T: 'static + Send + Sync> TypeErasedAttribute for Attribute<T> {
     }
     fn element_type_name(&self) -> &'static str {
         type_name::<T>()
+    }
+    fn element_size(&self) -> usize {
+        size_of::<T>()
+    }
+    fn empty_like(&self) -> Box<dyn TypeErasedAttribute> {
+        Box::new(Attribute::<T>::default())
     }
 
     fn chunk_bytes(&self, chunk_id: ChunkID, valid_length: usize) -> Option<(*const u8, usize)> {
@@ -400,6 +414,18 @@ impl<T: 'static + Send + Sync> TypeErasedAttribute for Attribute<T> {
         self.swap_remove(chunk, row)
     }
 
+    fn swap_remove_held_dyn(
+        &mut self,
+        chunk: ChunkID,
+        row: RowID,
+    ) -> Result<Option<(ChunkID, RowID)>, AttributeError> {
+        self.swap_remove_held(chunk, row)
+    }
+
+    fn drop_held_dyn(&mut self) {
+        self.drop_held();
+    }
+
     /// Attempts to push a dynamically-typed value into the attribute.
     ///
     /// If the provided `Box<dyn Any>` contains a value of type `T`, it is extracted
@@ -417,7 +443,7 @@ impl<T: 'static + Send + Sync> TypeErasedAttribute for Attribute<T> {
             return Ok((chunk, row));
         }
 
-        Err(AttributeError::TypeMismatch(TypeMismatchError {
+        Err(AttributeError::from(TypeMismatchError {
             expected: TypeId::of::<T>(),
             actual,
             expected_name: type_name::<T>(),
@@ -432,7 +458,7 @@ impl<T: 'static + Send + Sync> TypeErasedAttribute for Attribute<T> {
         let actual = values.as_ref().type_id();
         match values.downcast::<Vec<T>>() {
             Ok(vec) => self.extend_from_vec(*vec),
-            Err(_) => Err(AttributeError::TypeMismatch(TypeMismatchError {
+            Err(_) => Err(AttributeError::from(TypeMismatchError {
                 expected: TypeId::of::<Vec<T>>(),
                 actual,
                 expected_name: type_name::<Vec<T>>(),
@@ -445,7 +471,7 @@ impl<T: 'static + Send + Sync> TypeErasedAttribute for Attribute<T> {
         Attribute::truncate_to(self, new_length)
     }
 
-    fn extend_from_rows_dyn(
+    unsafe fn extend_from_rows_dyn(
         &mut self,
         source: &dyn TypeErasedAttribute,
         rows: &[(ChunkID, RowID)],
@@ -453,25 +479,27 @@ impl<T: 'static + Send + Sync> TypeErasedAttribute for Attribute<T> {
         let actual = source.element_type_id();
         let actual_name = source.element_type_name();
         let Some(source) = source.as_any().downcast_ref::<Attribute<T>>() else {
-            return Err(AttributeError::TypeMismatch(TypeMismatchError {
+            return Err(AttributeError::from(TypeMismatchError {
                 expected: TypeId::of::<T>(),
                 actual,
                 expected_name: type_name::<T>(),
                 actual_name,
             }));
         };
-        self.extend_from_rows(source, rows)
+        // SAFETY: the row-order contract is forwarded from the caller.
+        unsafe { self.extend_from_rows(source, rows) }
     }
 
     fn extend_permuted_from_vec_any(
         &mut self,
-        values: Box<dyn Any + Send>,
+        values: &mut (dyn Any + Send),
+        supplied: usize,
         order: &[usize],
     ) -> Result<(usize, usize), AttributeError> {
-        let actual = values.as_ref().type_id();
-        match values.downcast::<Vec<T>>() {
-            Ok(vec) => self.extend_permuted_from_vec(*vec, order),
-            Err(_) => Err(AttributeError::TypeMismatch(TypeMismatchError {
+        let actual = (*values).type_id();
+        match values.downcast_mut::<Vec<T>>() {
+            Some(vec) => self.extend_permuted_from_vec(vec, supplied, order),
+            None => Err(AttributeError::from(TypeMismatchError {
                 expected: TypeId::of::<Vec<T>>(),
                 actual,
                 expected_name: type_name::<Vec<T>>(),
@@ -484,12 +512,13 @@ impl<T: 'static + Send + Sync> TypeErasedAttribute for Attribute<T> {
         Attribute::truncate_forgotten(self, new_length)
     }
 
-    fn swap_remove_forgotten_dyn(
+    unsafe fn swap_remove_forgotten_dyn(
         &mut self,
         chunk: ChunkID,
         row: RowID,
     ) -> Result<Option<(ChunkID, RowID)>, AttributeError> {
-        self.swap_remove_forgotten(chunk, row)
+        // SAFETY: the ownership contract is forwarded from the caller.
+        unsafe { self.swap_remove_forgotten(chunk, row) }
     }
 
     /// Moves an element from a source attribute into this attribute through a
@@ -517,7 +546,7 @@ impl<T: 'static + Send + Sync> TypeErasedAttribute for Attribute<T> {
         let source_attribute = match source.as_any_mut().downcast_mut::<Attribute<T>>() {
             Some(attr) => attr,
             None => {
-                return Err(AttributeError::TypeMismatch(TypeMismatchError {
+                return Err(AttributeError::from(TypeMismatchError {
                     expected: TypeId::of::<T>(),
                     actual: actual_type,
                     expected_name: type_name::<T>(),
@@ -547,7 +576,7 @@ impl<T: 'static + Send + Sync> TypeErasedAttribute for Attribute<T> {
     ) -> Result<(), AttributeError> {
         let actual_type = value.as_ref().type_id();
         let value = value.downcast::<T>().map_err(|_| {
-            AttributeError::TypeMismatch(TypeMismatchError {
+            AttributeError::from(TypeMismatchError {
                 expected: TypeId::of::<T>(),
                 actual: actual_type,
                 expected_name: type_name::<T>(),
@@ -578,7 +607,7 @@ impl<T: 'static + Send + Sync> TypeErasedAttribute for Attribute<T> {
         // Type-check first; on mismatch the slot is untouched.
         let actual_type = value.as_ref().type_id();
         if actual_type != TypeId::of::<T>() {
-            return Err(AttributeError::TypeMismatch(TypeMismatchError {
+            return Err(AttributeError::from(TypeMismatchError {
                 expected: TypeId::of::<T>(),
                 actual: actual_type,
                 expected_name: type_name::<T>(),
@@ -588,7 +617,7 @@ impl<T: 'static + Send + Sync> TypeErasedAttribute for Attribute<T> {
 
         // Bounds check - the caller promises the slot is live, but verify.
         if !self.valid_position(chunk, row) {
-            return Err(AttributeError::Position(
+            return Err(AttributeError::from(
                 crate::engine::error::PositionOutOfBoundsError {
                     chunk,
                     row,
@@ -605,7 +634,7 @@ impl<T: 'static + Send + Sync> TypeErasedAttribute for Attribute<T> {
             Ok(b) => b,
             Err(_) => {
                 // Unreachable given the TypeId check above; defensive path.
-                return Err(AttributeError::TypeMismatch(TypeMismatchError {
+                return Err(AttributeError::from(TypeMismatchError {
                     expected: TypeId::of::<T>(),
                     actual: actual_type,
                     expected_name: type_name::<T>(),
@@ -615,20 +644,11 @@ impl<T: 'static + Send + Sync> TypeErasedAttribute for Attribute<T> {
         };
         let new_value: T = *typed_box;
 
-        // SAFETY:
-        // - `valid_position` confirmed `(chunk, row)` refers to an
-        //   initialised slot, so `assume_init_drop` will correctly drop
-        //   the previously-stored `T` using its real drop glue.
-        // - After dropping, we write the new `T` into the now-uninit slot
-        //   via `MaybeUninit::write`, which does not drop the destination
-        //   a second time (the slot is uninit at that point).
-        // - No aliasing: we hold `&mut self`, so nothing else can see
-        //   the slot during this swap.
-        unsafe {
-            let slot = self.get_slot_unchecked(chunk as usize, row as usize);
-            slot.assume_init_drop();
-            slot.write(new_value);
-        }
+        // The old value is moved out before it is dropped, so the slot holds
+        // the new value even if the old value's `Drop` panics.
+        let slot = self.get_mut(chunk, row).expect("position validated above");
+        let old = std::mem::replace(slot, new_value);
+        drop(old);
 
         Ok(())
     }

@@ -1,4 +1,4 @@
-﻿//! Scoped borrow guard for coordinating component access across systems.
+//! Scoped borrow guard for coordinating component access across systems.
 //!
 //! This module provides [`BorrowGuard`], a RAII type that acquires and releases
 //! read/write borrows on [`ComponentID`]s through a shared [`BorrowTracker`].
@@ -28,9 +28,11 @@
 //!
 //! Attempting to include the same [`ComponentID`] in both the read and write
 //! sets, or acquiring a borrow that conflicts with one held by another system,
-//! will return an [`ExecutionError`] without leaving the tracker in a dirty state.
+//! will return an [`ExecutionError`] and leave the tracker unchanged.
 
 use std::fmt;
+
+use smallvec::SmallVec;
 
 use super::tracker::BorrowTracker;
 use crate::engine::error::{ExecutionError, InvalidAccessReason};
@@ -50,8 +52,8 @@ use crate::engine::types::ComponentID;
 /// Writes are always acquired before reads.
 pub struct BorrowGuard<'a> {
     tracker: &'a BorrowTracker,
-    reads: Vec<ComponentID>,
-    writes: Vec<ComponentID>,
+    reads: SmallVec<[ComponentID; 8]>,
+    writes: SmallVec<[ComponentID; 8]>,
 }
 
 impl fmt::Debug for BorrowGuard<'_> {
@@ -88,8 +90,8 @@ impl<'a> BorrowGuard<'a> {
         reads: &[ComponentID],
         writes: &[ComponentID],
     ) -> Result<Self, ExecutionError> {
-        let mut r = reads.to_vec();
-        let mut w = writes.to_vec();
+        let mut r: SmallVec<[ComponentID; 8]> = reads.iter().copied().collect();
+        let mut w: SmallVec<[ComponentID; 8]> = writes.iter().copied().collect();
 
         r.sort_unstable();
         w.sort_unstable();
@@ -108,12 +110,12 @@ impl<'a> BorrowGuard<'a> {
 
         // Acquire writes first, then reads.
         // On failure, release everything acquired so far.
-        let mut acquired_writes: Vec<ComponentID> = Vec::with_capacity(w.len());
-        let mut acquired_reads: Vec<ComponentID> = Vec::with_capacity(r.len());
+        let mut acquired_writes: SmallVec<[ComponentID; 8]> = SmallVec::new();
+        let mut acquired_reads: SmallVec<[ComponentID; 8]> = SmallVec::new();
 
         let rollback = |aw: &[ComponentID], ar: &[ComponentID]| {
             for &id in ar.iter().rev() {
-                tracker.release_read(id);
+                let _ = tracker.release_read(id);
             }
             for &id in aw.iter().rev() {
                 tracker.release_write(id);
@@ -148,7 +150,11 @@ impl Drop for BorrowGuard<'_> {
     /// Releases all acquired borrows in reverse order.
     fn drop(&mut self) {
         for &component_id in self.reads.iter().rev() {
-            self.tracker.release_read(component_id);
+            let released = self.tracker.release_read(component_id);
+            debug_assert!(
+                released.is_ok(),
+                "read borrow of {component_id} was not held"
+            );
         }
         for &component_id in self.writes.iter().rev() {
             self.tracker.release_write(component_id);

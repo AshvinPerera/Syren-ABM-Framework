@@ -14,6 +14,8 @@ For each reported run, record:
 - **Build profile** — debug or release. Performance numbers are only meaningful
   in release.
 - **Seed** — the model seed.
+- **Shard count** — the entity shard count, if the model sets one (entity ids
+  depend on it).
 - **Configuration** — every parameter and option, including the config file or
   scenario name if one was used.
 - **Input data** — the identity (a content hash or a versioned path) of any

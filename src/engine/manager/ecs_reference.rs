@@ -2,6 +2,10 @@
 //!
 //! [`ECSReference`] is a lightweight, copyable handle into a live [`ECSManager`].
 //! It is the primary interface through which systems read and mutate ECS data.
+//! The handle a scheduled system receives also carries that system's context
+//! (run context, activation order, declared access), so queries issued from
+//! threads the system spawns behave exactly like queries issued from the
+//! system body.
 //!
 //! # Boundary Resource Access
 //!
@@ -22,19 +26,32 @@
 //! | `defer`                   | None    | None           | Queued              |
 //! | `with_exclusive`          | Write   | Bypassed       | Immediate           |
 //! | `boundary`                | None    | None           | None (interior mut) |
+//!
+//! # Declared access
+//!
+//! Inside a scheduled system, every query and every
+//! [`read_entity_component`](ECSReference::read_entity_component) is checked
+//! against the system's declared [`AccessSets`](crate::AccessSets): a write
+//! must be declared as a write, a read as a read or a write. An undeclared
+//! access returns [`ExecutionError::UndeclaredAccess`] before anything is
+//! locked.
 
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 use parking_lot::ArcRwLockReadGuard;
 use parking_lot::RawRwLock;
 
-use crate::engine::activation::RunContext;
+use crate::engine::activation::{
+    current_activation_context, current_position, current_run_context, set_order_key,
+    ActivationOrder, OrderKey, Owner, RunContext, Scope, SystemContext, ThreadPosition,
+};
 use crate::engine::borrow::BorrowGuard;
 use crate::engine::boundary::BoundaryResource;
 use crate::engine::commands::{Command, CommandEvents};
-use crate::engine::error::{ECSError, ECSResult, ExecutionError, InternalViolation};
+use crate::engine::error::{AccessKind, ECSError, ECSResult, ExecutionError, InternalViolation};
 use crate::engine::query::{BuiltQuery, QueryBuilder};
-use crate::engine::storage::{cast_slice, cast_slice_mut};
+use crate::engine::storage::cast_slice;
 use crate::engine::types::{BoundaryID, ChannelID};
 
 #[cfg(feature = "gpu")]
@@ -43,9 +60,11 @@ use crate::engine::types::GPUResourceID;
 use crate::gpu::GPUResource;
 use crate::{ComponentID, Entity};
 
+use super::command_stage::{CommandKey, StageRun};
 use super::data::ECSData;
 use super::ecs_manager::{CommandDrainError, ECSManager};
 use super::iteration::IterationScope;
+use super::query_executor::{BlockRows, QueryContext};
 use super::query_param::{EntityQueryParam, QueryParam, Read, Write};
 
 /// A non-owning handle granting access to ECS data.
@@ -55,13 +74,20 @@ use super::query_param::{EntityQueryParam, QueryParam, Read, Write};
 #[derive(Copy, Clone)]
 pub struct ECSReference<'a> {
     pub(super) manager: &'a ECSManager,
+    pub(super) context: Option<&'a SystemContext>,
 }
 
 impl<'a> ECSReference<'a> {
-    /// Clears all component borrows. Must only be called when no systems are running.
+    /// Returns a handle that carries `context` for the queries it issues.
     #[inline]
-    pub(crate) fn clear_borrows(&self) {
-        self.manager.borrows.clear();
+    pub(crate) fn with_context<'b>(self, context: &'b SystemContext) -> ECSReference<'b>
+    where
+        'a: 'b,
+    {
+        ECSReference {
+            manager: self.manager,
+            context: Some(context),
+        }
     }
 
     #[inline]
@@ -72,9 +98,23 @@ impl<'a> ECSReference<'a> {
         self.manager.apply_deferred_commands_with_events()
     }
 
+    /// Starts a run of a scheduler stage of `systems` systems.
+    pub(crate) fn begin_stage_run(&self, systems: usize) -> Arc<StageRun> {
+        self.manager.begin_stage_run(systems)
+    }
+
+    /// Ends a stage run whose systems have all returned, discarding the
+    /// commands they deferred if `discard` is set.
+    pub(crate) fn end_stage_run(&self, run: &Arc<StageRun>, discard: bool) {
+        self.manager.end_stage_run(run, discard);
+    }
+
     /// Executes a closure with **exclusive access** to the ECS world.
     ///
-    /// Must not be called during parallel iteration.
+    /// # Errors
+    /// [`ExecutionError::StructuralMutationDuringIteration`] if any query or
+    /// read phase is active, including one held by the calling thread; the
+    /// call never blocks waiting for readers.
     #[inline]
     pub fn with_exclusive<R>(&self, f: impl FnOnce(&mut ECSData) -> ECSResult<R>) -> ECSResult<R> {
         if self.manager.active_iters.load(Ordering::Acquire) != 0 {
@@ -82,21 +122,84 @@ impl<'a> ECSReference<'a> {
                 ExecutionError::StructuralMutationDuringIteration,
             ));
         }
-        let _phase = self.manager.phase_write()?;
+        let _phase = self.manager.try_phase_write()?;
         // SAFETY: We hold the exclusive phase lock.
         let data = unsafe { self.manager.data_mut_unchecked(&_phase) };
         f(data)
     }
 
-    /// Enqueues a structural command for deferred execution at the next boundary.
+    /// Position of the calling code, for ordering what it issues.
+    ///
+    /// The thread's own position counts only in the system that received
+    /// this handle: a task the system spawned can run on a thread that is in
+    /// no system or inside another one. Outside query blocks, code comes after
+    /// every query the system has issued so far, on whichever thread.
+    #[inline]
+    fn position(&self) -> ThreadPosition {
+        let current = current_position();
+        match self.context {
+            Some(ctx) if current.owner != ctx.owner() => ctx.body_position(),
+            Some(ctx) if !current.key.in_block() => ThreadPosition {
+                key: current.key.max(ctx.body_position().key),
+                ..current
+            },
+            _ => current,
+        }
+    }
+
+    /// Enqueues a structural command for deferred execution at the next
+    /// boundary.
+    ///
+    /// Commands are applied in the order of where they were issued: by
+    /// system id, then by query within the system's run, then by the data
+    /// block that issued them, and within a block in program order. Later
+    /// commands win on conflict. The order does not depend on the thread
+    /// count.
+    ///
+    /// Two kinds of code have no position the data defines, so the relative
+    /// order of the commands they defer is unspecified; use
+    /// [`defer_keyed`](Self::defer_keyed) there:
+    /// - tasks and threads the caller spawns (for example a `par_iter` in a
+    ///   system body or a query closure);
+    /// - queries one system issues concurrently (for example in both arms of
+    ///   a `rayon::join`). Queries issued one after another are ordered.
+    ///
+    /// A command deferred through the handle a system received always
+    /// belongs to that system, whichever thread runs the call.
     #[inline]
     pub fn defer(&self, command: Command) -> ECSResult<()> {
-        let mut queue = self.manager.deferred.lock().map_err(|_| {
-            ECSError::from(ExecutionError::LockPoisoned {
-                what: "deferred command queue",
-            })
-        })?;
-        queue.push(command);
+        let position = self.position();
+        let key = CommandKey::unkeyed(position.key);
+        self.manager.stage_command(position.owner, key, command);
+        Ok(())
+    }
+
+    /// Enqueues a command with a caller-chosen ordering key.
+    ///
+    /// The keyed commands of one system are applied after all its unkeyed
+    /// ones, in ascending `key` order. The order does not depend on the
+    /// query, block or thread that issued them, so distinct keys order
+    /// commands from spawned tasks and from concurrent queries identically at
+    /// any thread count.
+    ///
+    /// The system is the one that received this handle. Keyed commands
+    /// deferred through a handle no system received (such as
+    /// [`ECSManager::world_ref`]) belong to the code outside systems and are
+    /// applied before every system's commands.
+    ///
+    /// Commands of one system that share a key are ordered by position as in
+    /// [`defer`](Self::defer): in program order when one task or one query
+    /// block issued them, by query and block for queries issued one after
+    /// another, and in an unspecified order between spawned tasks or
+    /// concurrent queries.
+    #[inline]
+    pub fn defer_keyed(&self, key: u64, command: Command) -> ECSResult<()> {
+        let (scope, owner) = match self.context {
+            Some(ctx) => (Scope::system(ctx.run.system_id), ctx.owner()),
+            None => (Scope::OUTSIDE, Owner::default()),
+        };
+        let key = CommandKey::keyed(scope, key, self.position().key);
+        self.manager.stage_command(owner, key, command);
         Ok(())
     }
 
@@ -106,13 +209,15 @@ impl<'a> ECSReference<'a> {
         Ok(QueryBuilder::with_registry(self.manager.registry()))
     }
 
-    /// Returns deterministic context for the system currently running on this
-    /// thread.
+    /// Returns deterministic context for the running system.
     ///
     /// Code running outside the scheduler receives the zero-valued default.
     #[inline]
     pub fn run_context(&self) -> RunContext {
-        crate::engine::activation::current_run_context()
+        match self.context {
+            Some(ctx) => ctx.run,
+            None => current_run_context(),
+        }
     }
 
     /// Returns a typed handle to a registered boundary resource.
@@ -176,7 +281,103 @@ impl<'a> ECSReference<'a> {
         })
     }
 
+    /// Checks one component access against the running system's declaration.
+    fn check_component(&self, component_id: ComponentID, kind: AccessKind) -> ECSResult<()> {
+        let Some(ctx) = self.context else {
+            return Ok(());
+        };
+        let Some((read, write)) = &ctx.declared else {
+            return Ok(());
+        };
+        let allowed = match kind {
+            AccessKind::Write => write.try_has(component_id)?,
+            AccessKind::Read => write.try_has(component_id)? || read.try_has(component_id)?,
+        };
+        if allowed {
+            Ok(())
+        } else {
+            Err(ECSError::from(ExecutionError::UndeclaredAccess {
+                system_id: ctx.run.system_id,
+                component_id,
+                kind,
+            }))
+        }
+    }
+
+    /// Checks a query's access against the running system's declaration.
+    fn check_access(&self, query: &BuiltQuery) -> ECSResult<()> {
+        for &cid in query.write_ids() {
+            self.check_component(cid, AccessKind::Write)?;
+        }
+        for &cid in query.read_ids() {
+            self.check_component(cid, AccessKind::Read)?;
+        }
+        Ok(())
+    }
+
+    /// Runs one query: access check, iteration scope, phase, borrows, plan,
+    /// then `body` over the plan. After the query the calling thread's order
+    /// key moves past it, so later commands sort after the query's.
+    ///
+    /// `shuffled` applies the system's activation order; reductions always
+    /// visit storage order. A query issued inside a block of another query is
+    /// nested: its commands and messages are ordered inside that block.
+    fn run_query<R>(
+        &self,
+        query: &BuiltQuery,
+        with_entities: bool,
+        shuffled: bool,
+        body: impl FnOnce(&super::query_executor::Plan<'_>) -> ECSResult<R>,
+    ) -> ECSResult<R> {
+        self.check_access(query)?;
+        let issued_at = self.position();
+        let mut activation = match self.context {
+            Some(c) => c.activation,
+            None => current_activation_context(),
+        };
+        if !shuffled {
+            activation.order = ActivationOrder::Sequential;
+        }
+        let position = match self.context {
+            // Queries of a system take the next index of the system's run,
+            // also on threads the system spawned.
+            Some(c) if !issued_at.key.in_block() => ThreadPosition {
+                key: OrderKey::system_body(c.run.system_id, c.next_query()),
+                owner: issued_at.owner,
+            },
+            _ => issued_at,
+        };
+        let ctx = QueryContext {
+            activation,
+            position,
+            world: self.manager as *const ECSManager as usize,
+        };
+        // The iteration counter is raised before the phase lock is taken, so
+        // a structural mutation can never start between the two.
+        let _iter_scope = IterationScope::new(&self.manager.active_iters);
+        let _phase = self.manager.phase_read()?;
+        let _borrows = BorrowGuard::new(&self.manager.borrows, query.read_ids(), query.write_ids())
+            .map_err(ECSError::from)?;
+        // SAFETY: shared phase lock held; iteration scope active.
+        let data = unsafe { self.manager.data_ref_unchecked(&_phase) };
+        let plan = data.plan_query(query, ctx, with_entities)?;
+        let result = body(&plan);
+        // Later code of the issuing task comes after the query. A thread that
+        // is inside other code and only executes the task keeps its position.
+        let on_own_thread = current_position().owner == issued_at.owner;
+        if on_own_thread && !issued_at.key.in_nested_block() {
+            set_order_key(position.key.after_query());
+        }
+        result
+    }
+
     /// Generic parallel chunk-oriented ECS query.
+    ///
+    /// `f` receives byte slices of the read and write columns, in
+    /// declaration order, for one run of rows. Runs never overlap, so
+    /// parallel invocations never alias. Under
+    /// [`ActivationOrder::ShuffleFull`](crate::ActivationOrder::ShuffleFull)
+    /// each invocation covers one row.
     ///
     /// # Safety
     ///
@@ -187,25 +388,22 @@ impl<'a> ECSReference<'a> {
         query: BuiltQuery,
         f: impl Fn(&[&[u8]], &mut [&mut [u8]]) + Send + Sync,
     ) -> ECSResult<()> {
-        let _phase = self.manager.phase_read()?;
-        let _iter_scope = IterationScope::new(&self.manager.active_iters);
-        let _borrows = BorrowGuard::new(&self.manager.borrows, query.read_ids(), query.write_ids())
-            .map_err(ECSError::from)?;
-        // SAFETY: shared phase lock held; iteration scope active.
-        let data = unsafe { self.manager.data_ref_unchecked(&_phase) };
-        data.for_each_abstraction_unchecked(query, f)
-            .map_err(ECSError::from)?;
-        Ok(())
+        self.run_query(&query, false, true, |plan| {
+            plan.drive(|_, rows| {
+                rows.for_each_row(|_, r, w| {
+                    f(r, w);
+                    Ok(())
+                })
+            })
+        })
     }
 
     /// Parallel chunk iteration whose closure may return an error.
     ///
-    /// Same semantics as [`Self::for_each_abstraction`] for borrow checking, phase
-    /// discipline, and chunk-disjoint parallel execution. The closure
-    /// returns [`ECSResult<()>`]; on the first error the iteration short-
-    /// circuits and that error is returned. When two chunks fail
-    /// concurrently the lower-indexed chunk's error wins, so the surfaced
-    /// error is deterministic across thread counts.
+    /// On failure the error of the lowest failing block (in the plan's
+    /// data-defined order) is returned, so the reported error does not depend
+    /// on the thread count. Other blocks may already have been processed and
+    /// keep their writes.
     ///
     /// # Safety
     ///
@@ -216,19 +414,15 @@ impl<'a> ECSReference<'a> {
         query: BuiltQuery,
         f: impl Fn(&[&[u8]], &mut [&mut [u8]]) -> ECSResult<()> + Send + Sync,
     ) -> ECSResult<()> {
-        let _phase = self.manager.phase_read()?;
-        let _iter_scope = IterationScope::new(&self.manager.active_iters);
-        let _borrows = BorrowGuard::new(&self.manager.borrows, query.read_ids(), query.write_ids())
-            .map_err(ECSError::from)?;
-        // SAFETY: shared phase lock held; iteration scope active.
-        let data = unsafe { self.manager.data_ref_unchecked(&_phase) };
-        data.for_each_abstraction_fallible_unchecked(query, f)
+        self.run_query(&query, false, true, |plan| {
+            plan.drive(|_, rows| rows.for_each_row(|_, r, w| f(r, w)))
+        })
     }
 
     /// Entity-aware parallel chunk iteration.
     ///
-    /// Same safety contract as [`Self::for_each_abstraction`], but the closure
-    /// also receives a row-aligned entity slice for each chunk.
+    /// Same contract as [`Self::for_each_abstraction`], but the closure also
+    /// receives the row-aligned entity slice, borrowed from the archetype.
     ///
     /// # Safety
     ///
@@ -239,21 +433,19 @@ impl<'a> ECSReference<'a> {
         query: BuiltQuery,
         f: impl Fn(&[Entity], &[&[u8]], &mut [&mut [u8]]) + Send + Sync,
     ) -> ECSResult<()> {
-        let _phase = self.manager.phase_read()?;
-        let _iter_scope = IterationScope::new(&self.manager.active_iters);
-        let _borrows = BorrowGuard::new(&self.manager.borrows, query.read_ids(), query.write_ids())
-            .map_err(ECSError::from)?;
-        // SAFETY: shared phase lock held; iteration scope active.
-        let data = unsafe { self.manager.data_ref_unchecked(&_phase) };
-        data.for_each_entity_abstraction_unchecked(query, f)
-            .map_err(ECSError::from)?;
-        Ok(())
+        self.run_query(&query, true, true, |plan| {
+            plan.drive(|_, rows| {
+                rows.for_each_row(|e, r, w| {
+                    f(e, r, w);
+                    Ok(())
+                })
+            })
+        })
     }
 
     /// Entity-aware parallel chunk iteration whose closure may return an error.
     ///
-    /// Same semantics as [`Self::for_each_entity_abstraction`] for borrow
-    /// checking, phase discipline, and chunk-disjoint parallel execution.
+    /// Error semantics as [`Self::for_each_abstraction_fallible`].
     ///
     /// # Safety
     ///
@@ -264,16 +456,17 @@ impl<'a> ECSReference<'a> {
         query: BuiltQuery,
         f: impl Fn(&[Entity], &[&[u8]], &mut [&mut [u8]]) -> ECSResult<()> + Send + Sync,
     ) -> ECSResult<()> {
-        let _phase = self.manager.phase_read()?;
-        let _iter_scope = IterationScope::new(&self.manager.active_iters);
-        let _borrows = BorrowGuard::new(&self.manager.borrows, query.read_ids(), query.write_ids())
-            .map_err(ECSError::from)?;
-        // SAFETY: shared phase lock held; iteration scope active.
-        let data = unsafe { self.manager.data_ref_unchecked(&_phase) };
-        data.for_each_entity_abstraction_fallible_unchecked(query, f)
+        self.run_query(&query, true, true, |plan| {
+            plan.drive(|_, rows| rows.for_each_row(|e, r, w| f(e, r, w)))
+        })
     }
 
     /// Generic parallel read-only reduction over ECS data.
+    ///
+    /// Rows are folded in fixed-size blocks that depend only on the data;
+    /// each block starts from `init()` and the block partials are combined
+    /// in block order. The result is therefore bit-identical at any thread
+    /// count (see the reproducibility guarantees).
     ///
     /// # Safety
     ///
@@ -292,14 +485,9 @@ impl<'a> ECSReference<'a> {
         if !query.write_ids().is_empty() {
             return Err(InternalViolation::ReduceWritesNotAllowed.into());
         }
-        let _phase = self.manager.phase_read()?;
-        let _iter = IterationScope::new(&self.manager.active_iters);
-        let _borrows = BorrowGuard::new(&self.manager.borrows, query.read_ids(), query.write_ids())
-            .map_err(ECSError::from)?;
-        // SAFETY: shared phase lock held.
-        let data = unsafe { self.manager.data_ref_unchecked(&_phase) };
-        data.reduce_abstraction_unchecked(query, init, fold_chunk, combine)
-            .map_err(ECSError::from)
+        self.run_query(&query, false, false, |plan| {
+            Ok(plan.reduce(init, fold_chunk, combine))
+        })
     }
 
     /// Registers a world-owned GPU resource.
@@ -315,7 +503,7 @@ impl<'a> ECSReference<'a> {
 // Generic tuple for_each
 impl ECSReference<'_> {
     /// Generic tuple-based parallel iteration. `P` is `Read<T>`/`Write<T>` or
-    /// a tuple thereof (up to four reads and four writes).
+    /// a tuple thereof (up to nine columns).
     ///
     /// The closure receives [`QueryParam::Item`] per row and is statically
     /// dispatched - the compiler inlines it into the per-row loop. Because
@@ -333,12 +521,51 @@ impl ECSReference<'_> {
         F: for<'i> Fn(P::Item<'i>) + Send + Sync,
     {
         P::validate(&query)?;
-        // SAFETY: the typed query was validated against its stored TypeIds.
-        unsafe {
-            self.for_each_abstraction(query, move |reads, writes| {
-                P::for_each_chunk(reads, writes, &f)
+        self.run_query(&query, false, true, |plan| {
+            plan.drive(|_, rows| {
+                // SAFETY: the typed query was validated against its stored
+                // TypeIds, and the plan validated those against the columns.
+                unsafe {
+                    match rows {
+                        BlockRows::Contiguous { reads, writes, .. } => {
+                            P::for_each_chunk(reads, writes, &f)
+                        }
+                        BlockRows::Permuted {
+                            rows,
+                            reads,
+                            writes,
+                            read_sizes,
+                            write_sizes,
+                            ..
+                        } => P::for_each_indexed(rows, reads, writes, read_sizes, write_sizes, &f),
+                    }
+                }
+                Ok(())
             })
-        }
+        })
+    }
+
+    /// Generic tuple-based parallel iteration whose closure may fail.
+    ///
+    /// Error semantics as [`Self::for_each_abstraction_fallible`].
+    pub fn for_each_fallible<P, F>(&self, query: BuiltQuery, f: F) -> ECSResult<()>
+    where
+        P: QueryParam,
+        F: for<'i> Fn(P::Item<'i>) -> ECSResult<()> + Send + Sync,
+    {
+        P::validate(&query)?;
+        self.run_query(&query, false, true, |plan| {
+            plan.drive(|_, rows| match rows {
+                // SAFETY: as in `for_each`.
+                BlockRows::Contiguous { reads, writes, .. } => unsafe {
+                    P::for_each_chunk_fallible(reads, writes, &f)
+                },
+                permuted => permuted.for_each_row(|_, r, w| {
+                    // SAFETY: as in `for_each`; one-row slices.
+                    unsafe { P::for_each_chunk_fallible(r, w, &f) }
+                }),
+            })
+        })
     }
 
     /// Generic tuple-based parallel iteration that also passes the owning
@@ -349,12 +576,15 @@ impl ECSReference<'_> {
         F: for<'i> Fn(P::EntityItem<'i>) + Send + Sync,
     {
         P::validate(&query)?;
-        // SAFETY: the typed query was validated against its stored TypeIds.
-        unsafe {
-            self.for_each_entity_abstraction(query, move |entities, reads, writes| {
-                P::for_each_entity_chunk(entities, reads, writes, &f)
+        self.run_query(&query, true, true, |plan| {
+            plan.drive(|_, rows| {
+                rows.for_each_row(|e, r, w| {
+                    // SAFETY: as in `for_each`; `e` is row-aligned.
+                    unsafe { P::for_each_entity_chunk(e, r, w, &f) };
+                    Ok(())
+                })
             })
-        }
+        })
     }
 
     /// Generic tuple-based entity-aware iteration whose closure may fail.
@@ -364,18 +594,23 @@ impl ECSReference<'_> {
         F: for<'i> Fn(P::EntityItem<'i>) -> ECSResult<()> + Send + Sync,
     {
         P::validate(&query)?;
-        // SAFETY: the typed query was validated against its stored TypeIds.
-        unsafe {
-            self.for_each_entity_abstraction_fallible(query, move |entities, reads, writes| {
-                P::for_each_entity_chunk_fallible(entities, reads, writes, &f)
+        self.run_query(&query, true, true, |plan| {
+            plan.drive(|_, rows| {
+                rows.for_each_row(|e, r, w| {
+                    // SAFETY: as in `for_each`; `e` is row-aligned.
+                    unsafe { P::for_each_entity_chunk_fallible(e, r, w, &f) }
+                })
             })
-        }
+        })
     }
 }
 
 // Typed reductions
 impl ECSReference<'_> {
     /// Typed parallel reduction over one read component.
+    ///
+    /// Bit-identical at any thread count; see
+    /// [`reduce_abstraction`](Self::reduce_abstraction).
     pub fn reduce_read<A, R>(
         &self,
         query: BuiltQuery,
@@ -396,13 +631,13 @@ impl ECSReference<'_> {
             .into());
         }
         query.validate_read_type::<A>(0, "reduce_read")?;
+        // SAFETY: the read type was validated above.
         unsafe {
             self.reduce_abstraction(
                 query,
                 init,
                 move |acc, cols, _| {
-                    let slice = cast_slice::<A>(cols[0].as_ptr(), cols[0].len());
-                    for v in slice {
+                    for v in cast_slice::<A>(cols[0].as_ptr(), cols[0].len()) {
                         fold(acc, v);
                     }
                 },
@@ -434,6 +669,7 @@ impl ECSReference<'_> {
         }
         query.validate_read_type::<A>(0, "reduce_read2")?;
         query.validate_read_type::<B>(1, "reduce_read2")?;
+        // SAFETY: both read types were validated above.
         unsafe {
             self.reduce_abstraction(
                 query,
@@ -441,9 +677,8 @@ impl ECSReference<'_> {
                 move |acc, cols, _| {
                     let a = cast_slice::<A>(cols[0].as_ptr(), cols[0].len());
                     let b = cast_slice::<B>(cols[1].as_ptr(), cols[1].len());
-                    debug_assert_eq!(a.len(), b.len());
-                    for i in 0..a.len() {
-                        fold(acc, &a[i], &b[i]);
+                    for (a, b) in a.iter().zip(b) {
+                        fold(acc, a, b);
                     }
                 },
                 combine,
@@ -452,22 +687,14 @@ impl ECSReference<'_> {
     }
 }
 
-// Named rNwM helpers
+// Named rNwM helpers: thin forms of `for_each` / `for_each_entity`.
 impl ECSReference<'_> {
     /// Single read.
     pub fn for_each_r1<A>(&self, query: BuiltQuery, f: impl Fn(&A) + Send + Sync) -> ECSResult<()>
     where
         A: 'static + Send + Sync,
     {
-        <(Read<A>,) as QueryParam>::validate(&query)?;
-        unsafe {
-            self.for_each_abstraction(query, move |reads, _| {
-                let a = cast_slice::<A>(reads[0].as_ptr(), reads[0].len());
-                for v in a {
-                    f(v);
-                }
-            })
-        }
+        self.for_each::<(Read<A>,), _>(query, move |(a,)| f(a))
     }
 
     /// Single read with owning entity.
@@ -479,16 +706,7 @@ impl ECSReference<'_> {
     where
         A: 'static + Send + Sync,
     {
-        <(Read<A>,) as QueryParam>::validate(&query)?;
-        unsafe {
-            self.for_each_entity_abstraction(query, move |entities, reads, _| {
-                let a = cast_slice::<A>(reads[0].as_ptr(), reads[0].len());
-                debug_assert_eq!(entities.len(), a.len());
-                for i in 0..a.len() {
-                    f(entities[i], &a[i]);
-                }
-            })
-        }
+        self.for_each_entity::<(Read<A>,), _>(query, move |(e, a)| f(e, a))
     }
 
     /// Single write.
@@ -500,15 +718,7 @@ impl ECSReference<'_> {
     where
         A: 'static + Send + Sync,
     {
-        <(Write<A>,) as QueryParam>::validate(&query)?;
-        unsafe {
-            self.for_each_abstraction(query, move |_, writes| {
-                let slice = cast_slice_mut::<A>(writes[0].as_mut_ptr(), writes[0].len());
-                for item in slice {
-                    f(item);
-                }
-            })
-        }
+        self.for_each::<(Write<A>,), _>(query, move |(a,)| f(a))
     }
 
     /// Single write with owning entity.
@@ -520,16 +730,7 @@ impl ECSReference<'_> {
     where
         A: 'static + Send + Sync,
     {
-        <(Write<A>,) as QueryParam>::validate(&query)?;
-        unsafe {
-            self.for_each_entity_abstraction(query, move |entities, _, writes| {
-                let slice = cast_slice_mut::<A>(writes[0].as_mut_ptr(), writes[0].len());
-                debug_assert_eq!(entities.len(), slice.len());
-                for i in 0..slice.len() {
-                    f(entities[i], &mut slice[i]);
-                }
-            })
-        }
+        self.for_each_entity::<(Write<A>,), _>(query, move |(e, a)| f(e, a))
     }
 
     /// Two reads.
@@ -542,17 +743,7 @@ impl ECSReference<'_> {
         A: 'static + Send + Sync,
         B: 'static + Send + Sync,
     {
-        <(Read<A>, Read<B>) as QueryParam>::validate(&query)?;
-        unsafe {
-            self.for_each_abstraction(query, move |reads, _| {
-                let a = cast_slice::<A>(reads[0].as_ptr(), reads[0].len());
-                let b = cast_slice::<B>(reads[1].as_ptr(), reads[1].len());
-                debug_assert_eq!(a.len(), b.len());
-                for i in 0..a.len() {
-                    f(&a[i], &b[i]);
-                }
-            })
-        }
+        self.for_each::<(Read<A>, Read<B>), _>(query, move |(a, b)| f(a, b))
     }
 
     /// Three reads.
@@ -566,19 +757,7 @@ impl ECSReference<'_> {
         B: 'static + Send + Sync,
         C: 'static + Send + Sync,
     {
-        <(Read<A>, Read<B>, Read<C>) as QueryParam>::validate(&query)?;
-        unsafe {
-            self.for_each_abstraction(query, move |reads, _| {
-                let a = cast_slice::<A>(reads[0].as_ptr(), reads[0].len());
-                let b = cast_slice::<B>(reads[1].as_ptr(), reads[1].len());
-                let c = cast_slice::<C>(reads[2].as_ptr(), reads[2].len());
-                debug_assert_eq!(a.len(), b.len());
-                debug_assert_eq!(a.len(), c.len());
-                for i in 0..a.len() {
-                    f(&a[i], &b[i], &c[i]);
-                }
-            })
-        }
+        self.for_each::<(Read<A>, Read<B>, Read<C>), _>(query, move |(a, b, c)| f(a, b, c))
     }
 
     /// One read, one write.
@@ -591,17 +770,7 @@ impl ECSReference<'_> {
         A: 'static + Send + Sync,
         B: 'static + Send + Sync,
     {
-        <(Read<A>, Write<B>) as QueryParam>::validate(&query)?;
-        unsafe {
-            self.for_each_abstraction(query, move |reads, writes| {
-                let a = cast_slice::<A>(reads[0].as_ptr(), reads[0].len());
-                let b = cast_slice_mut::<B>(writes[0].as_mut_ptr(), writes[0].len());
-                debug_assert_eq!(a.len(), b.len());
-                for i in 0..a.len() {
-                    f(&a[i], &mut b[i]);
-                }
-            })
-        }
+        self.for_each::<(Read<A>, Write<B>), _>(query, move |(a, b)| f(a, b))
     }
 
     /// One read, one write, with owning entity.
@@ -614,18 +783,7 @@ impl ECSReference<'_> {
         A: 'static + Send + Sync,
         B: 'static + Send + Sync,
     {
-        <(Read<A>, Write<B>) as QueryParam>::validate(&query)?;
-        unsafe {
-            self.for_each_entity_abstraction(query, move |entities, reads, writes| {
-                let a = cast_slice::<A>(reads[0].as_ptr(), reads[0].len());
-                let b = cast_slice_mut::<B>(writes[0].as_mut_ptr(), writes[0].len());
-                debug_assert_eq!(entities.len(), a.len());
-                debug_assert_eq!(a.len(), b.len());
-                for i in 0..a.len() {
-                    f(entities[i], &a[i], &mut b[i]);
-                }
-            })
-        }
+        self.for_each_entity::<(Read<A>, Write<B>), _>(query, move |(e, a, b)| f(e, a, b))
     }
 
     /// Two reads, one write.
@@ -639,19 +797,7 @@ impl ECSReference<'_> {
         B: 'static + Send + Sync,
         C: 'static + Send + Sync,
     {
-        <(Read<A>, Read<B>, Write<C>) as QueryParam>::validate(&query)?;
-        unsafe {
-            self.for_each_abstraction(query, move |reads, writes| {
-                let a = cast_slice::<A>(reads[0].as_ptr(), reads[0].len());
-                let b = cast_slice::<B>(reads[1].as_ptr(), reads[1].len());
-                let c = cast_slice_mut::<C>(writes[0].as_mut_ptr(), writes[0].len());
-                debug_assert_eq!(a.len(), b.len());
-                debug_assert_eq!(a.len(), c.len());
-                for i in 0..a.len() {
-                    f(&a[i], &b[i], &mut c[i]);
-                }
-            })
-        }
+        self.for_each::<(Read<A>, Read<B>, Write<C>), _>(query, move |(a, b, c)| f(a, b, c))
     }
 
     /// Two reads, two writes.
@@ -666,21 +812,9 @@ impl ECSReference<'_> {
         C: 'static + Send + Sync,
         D: 'static + Send + Sync,
     {
-        <(Read<A>, Read<B>, Write<C>, Write<D>) as QueryParam>::validate(&query)?;
-        unsafe {
-            self.for_each_abstraction(query, move |reads, writes| {
-                let a = cast_slice::<A>(reads[0].as_ptr(), reads[0].len());
-                let b = cast_slice::<B>(reads[1].as_ptr(), reads[1].len());
-                let c = cast_slice_mut::<C>(writes[0].as_mut_ptr(), writes[0].len());
-                let d = cast_slice_mut::<D>(writes[1].as_mut_ptr(), writes[1].len());
-                debug_assert_eq!(a.len(), b.len());
-                debug_assert_eq!(a.len(), c.len());
-                debug_assert_eq!(a.len(), d.len());
-                for i in 0..a.len() {
-                    f(&a[i], &b[i], &mut c[i], &mut d[i]);
-                }
-            })
-        }
+        self.for_each::<(Read<A>, Read<B>, Write<C>, Write<D>), _>(query, move |(a, b, c, d)| {
+            f(a, b, c, d)
+        })
     }
 }
 
@@ -695,16 +829,7 @@ impl ECSReference<'_> {
     where
         A: 'static + Send + Sync,
     {
-        <(Read<A>,) as QueryParam>::validate(&query)?;
-        unsafe {
-            self.for_each_abstraction_fallible(query, move |reads, _| {
-                let a = cast_slice::<A>(reads[0].as_ptr(), reads[0].len());
-                for v in a {
-                    f(v)?;
-                }
-                Ok(())
-            })
-        }
+        self.for_each_fallible::<(Read<A>,), _>(query, move |(a,)| f(a))
     }
 
     /// Single read with owning entity and fallible closure.
@@ -716,17 +841,7 @@ impl ECSReference<'_> {
     where
         A: 'static + Send + Sync,
     {
-        <(Read<A>,) as QueryParam>::validate(&query)?;
-        unsafe {
-            self.for_each_entity_abstraction_fallible(query, move |entities, reads, _| {
-                let a = cast_slice::<A>(reads[0].as_ptr(), reads[0].len());
-                debug_assert_eq!(entities.len(), a.len());
-                for i in 0..a.len() {
-                    f(entities[i], &a[i])?;
-                }
-                Ok(())
-            })
-        }
+        self.for_each_entity_fallible::<(Read<A>,), _>(query, move |(e, a)| f(e, a))
     }
 
     /// Single write, fallible closure.
@@ -738,16 +853,7 @@ impl ECSReference<'_> {
     where
         A: 'static + Send + Sync,
     {
-        <(Write<A>,) as QueryParam>::validate(&query)?;
-        unsafe {
-            self.for_each_abstraction_fallible(query, move |_, writes| {
-                let slice = cast_slice_mut::<A>(writes[0].as_mut_ptr(), writes[0].len());
-                for item in slice {
-                    f(item)?;
-                }
-                Ok(())
-            })
-        }
+        self.for_each_fallible::<(Write<A>,), _>(query, move |(a,)| f(a))
     }
 
     /// Single write with owning entity and fallible closure.
@@ -759,17 +865,7 @@ impl ECSReference<'_> {
     where
         A: 'static + Send + Sync,
     {
-        <(Write<A>,) as QueryParam>::validate(&query)?;
-        unsafe {
-            self.for_each_entity_abstraction_fallible(query, move |entities, _, writes| {
-                let slice = cast_slice_mut::<A>(writes[0].as_mut_ptr(), writes[0].len());
-                debug_assert_eq!(entities.len(), slice.len());
-                for i in 0..slice.len() {
-                    f(entities[i], &mut slice[i])?;
-                }
-                Ok(())
-            })
-        }
+        self.for_each_entity_fallible::<(Write<A>,), _>(query, move |(e, a)| f(e, a))
     }
 
     /// Two reads, fallible closure.
@@ -782,18 +878,7 @@ impl ECSReference<'_> {
         A: 'static + Send + Sync,
         B: 'static + Send + Sync,
     {
-        <(Read<A>, Read<B>) as QueryParam>::validate(&query)?;
-        unsafe {
-            self.for_each_abstraction_fallible(query, move |reads, _| {
-                let a = cast_slice::<A>(reads[0].as_ptr(), reads[0].len());
-                let b = cast_slice::<B>(reads[1].as_ptr(), reads[1].len());
-                debug_assert_eq!(a.len(), b.len());
-                for i in 0..a.len() {
-                    f(&a[i], &b[i])?;
-                }
-                Ok(())
-            })
-        }
+        self.for_each_fallible::<(Read<A>, Read<B>), _>(query, move |(a, b)| f(a, b))
     }
 
     /// One read, one write, fallible closure.
@@ -806,18 +891,7 @@ impl ECSReference<'_> {
         A: 'static + Send + Sync,
         B: 'static + Send + Sync,
     {
-        <(Read<A>, Write<B>) as QueryParam>::validate(&query)?;
-        unsafe {
-            self.for_each_abstraction_fallible(query, move |reads, writes| {
-                let a = cast_slice::<A>(reads[0].as_ptr(), reads[0].len());
-                let b = cast_slice_mut::<B>(writes[0].as_mut_ptr(), writes[0].len());
-                debug_assert_eq!(a.len(), b.len());
-                for i in 0..a.len() {
-                    f(&a[i], &mut b[i])?;
-                }
-                Ok(())
-            })
-        }
+        self.for_each_fallible::<(Read<A>, Write<B>), _>(query, move |(a, b)| f(a, b))
     }
 
     /// One read, one write, with owning entity and fallible closure.
@@ -830,19 +904,7 @@ impl ECSReference<'_> {
         A: 'static + Send + Sync,
         B: 'static + Send + Sync,
     {
-        <(Read<A>, Write<B>) as QueryParam>::validate(&query)?;
-        unsafe {
-            self.for_each_entity_abstraction_fallible(query, move |entities, reads, writes| {
-                let a = cast_slice::<A>(reads[0].as_ptr(), reads[0].len());
-                let b = cast_slice_mut::<B>(writes[0].as_mut_ptr(), writes[0].len());
-                debug_assert_eq!(entities.len(), a.len());
-                debug_assert_eq!(a.len(), b.len());
-                for i in 0..a.len() {
-                    f(entities[i], &a[i], &mut b[i])?;
-                }
-                Ok(())
-            })
-        }
+        self.for_each_entity_fallible::<(Read<A>, Write<B>), _>(query, move |(e, a, b)| f(e, a, b))
     }
 
     /// Two reads, one write, fallible closure.
@@ -856,29 +918,28 @@ impl ECSReference<'_> {
         B: 'static + Send + Sync,
         C: 'static + Send + Sync,
     {
-        <(Read<A>, Read<B>, Write<C>) as QueryParam>::validate(&query)?;
-        unsafe {
-            self.for_each_abstraction_fallible(query, move |reads, writes| {
-                let a = cast_slice::<A>(reads[0].as_ptr(), reads[0].len());
-                let b = cast_slice::<B>(reads[1].as_ptr(), reads[1].len());
-                let c = cast_slice_mut::<C>(writes[0].as_mut_ptr(), writes[0].len());
-                debug_assert_eq!(a.len(), b.len());
-                debug_assert_eq!(a.len(), c.len());
-                for i in 0..a.len() {
-                    f(&a[i], &b[i], &mut c[i])?;
-                }
-                Ok(())
-            })
-        }
+        self.for_each_fallible::<(Read<A>, Read<B>, Write<C>), _>(query, move |(a, b, c)| {
+            f(a, b, c)
+        })
     }
 
     /// Random-access single-entity component read.
+    ///
+    /// # Errors
+    /// - [`ExecutionError::UndeclaredAccess`] if the running system did not
+    ///   declare `component_id`.
+    /// - [`ExecutionError::QueryTypeMismatch`] if `T` is not the column's type.
+    /// - [`ExecutionError::BorrowConflict`] if the column is being written.
+    /// - [`SpawnError::StaleEntity`](crate::SpawnError::StaleEntity) for a
+    ///   dead entity.
     pub fn read_entity_component<T: 'static + Clone>(
         &self,
         entity: Entity,
         component_id: ComponentID,
     ) -> ECSResult<T> {
+        self.check_component(component_id, AccessKind::Read)?;
         let _phase = self.manager.phase_read()?;
+        // SAFETY: shared phase lock held.
         let data = unsafe { self.manager.data_ref_unchecked(&_phase) };
         data.read_component::<T>(entity, component_id)
     }

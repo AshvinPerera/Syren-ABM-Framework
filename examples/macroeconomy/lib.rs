@@ -30,7 +30,7 @@ pub use components::*;
 pub use config::{apply_config_file, apply_config_str, ConfigError};
 pub use data::{
     thesis_initialisation_recipe, DataError, DataProvider, FixtureDataProvider, InitialData,
-    InitialisationRecipeStep, RealDataProvider,
+    InitialisationRecipeStep, RealDataProvider, SyntheticSam,
 };
 pub use equations::*;
 pub use forecasting::{
@@ -45,7 +45,7 @@ pub use output::{
 };
 pub use state::{
     rng_salt, FirmProbe, GoodsClearingPolicy, MacroEnvironment, MacroRng, MacroeconomyConfig,
-    MarketAudit, ModelPolicy, RunMode, MACRO_ENV_KEY,
+    MarketAudit, ModelPolicy, NplRatios, RunMode, MACRO_ENV_KEY,
 };
 pub use systems::{MacroComponentIds, MacroMessageHandles, PhaseKeys};
 

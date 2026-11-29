@@ -1,14 +1,17 @@
 //! [`SpatialBuffer`] - a counting-sort index over 2-D grid cells.
 //!
-//! Messages are sorted by their world-space `position()` into a flat grid
-//! of cells, enabling O(cells_in_radius x occupancy) radius queries with no
-//! per-query allocations.
+//! Each message's `position()` is evaluated exactly once and mapped to a grid
+//! cell; a stable counting sort then places each cell's messages in one
+//! contiguous slice, enabling radius queries in
+//! O(cells_in_bounding_box x occupancy) with no per-query allocation.
 //!
-//! # Query algorithm
+//! # Query semantics
 //!
-//! [`SpatialQueryIter`] iterates over the bounding box of cells that
-//! intersect the query circle, yielding each message in those cells.  The
-//! caller is responsible for filtering by exact radius if needed.
+//! [`SpatialQueryIter`] yields every message in the cells that intersect the
+//! query circle's bounding box, cell by cell (row-major), and within a cell
+//! in delivery order. It does not filter by exact distance. Positions outside
+//! the grid are clamped into the nearest edge cell, so edge cells also hold
+//! off-grid messages; a NaN position lands in cell `(0, 0)`.
 
 use crate::messaging::aligned_buffer::AlignedBuffer;
 use crate::messaging::error::MessagingError;
@@ -16,20 +19,19 @@ use crate::messaging::message::Message;
 use crate::messaging::registry::{ErasedFns, SpatialConfig};
 use crate::ECSResult;
 
-// -----------------------------------------------------------------------------
-// Buffer
-// -----------------------------------------------------------------------------
+use super::sort::{counting_scatter, fill_keys};
 
 /// Stores all messages for a `Spatial`-specialised type, sorted by grid cell.
 pub(crate) struct SpatialBuffer {
-    /// Sorted message storage (valid after [`finalise`](SpatialBuffer::finalise)).
+    /// Sorted message storage.
     pub(crate) data: AlignedBuffer,
-    /// `cell_starts[c]` = index of the first message in cell `c`.
-    /// Length is `total_cells + 1`.
+    /// `cell_starts[c]` = index of the first message in cell `c`; length
+    /// `total_cells + 1`.
     pub(crate) cell_starts: Vec<u32>,
     /// Grid configuration.
     pub(crate) config: SpatialConfig,
-    item_size: usize,
+    /// One cell id per raw message, reused across ticks.
+    scratch_cells: Vec<u32>,
 }
 
 impl SpatialBuffer {
@@ -39,12 +41,11 @@ impl SpatialBuffer {
         config: SpatialConfig,
         capacity: usize,
     ) -> Self {
-        let total_cells = config.total_cells();
         SpatialBuffer {
             data: AlignedBuffer::with_capacity(item_size, item_align, capacity),
-            cell_starts: vec![0u32; total_cells + 1],
+            cell_starts: vec![0u32; config.total_cells() + 1],
             config,
-            item_size,
+            scratch_cells: Vec::new(),
         }
     }
 
@@ -54,220 +55,159 @@ impl SpatialBuffer {
         self.cell_starts.fill(0);
     }
 
-    /// Drains `raw` into sorted `self.data`, building `cell_starts`.
+    /// Sorts `raw` (messages in delivery order) into `self.data` by cell.
     ///
     /// # Safety
-    ///
-    /// `fns.position` must be `Some` and must read items of the registered type.
+    /// `fns.position` must read items of the registered type.
     pub(crate) unsafe fn finalise(
         &mut self,
         raw: &AlignedBuffer,
         fns: &ErasedFns,
     ) -> ECSResult<()> {
-        let n = raw.len();
-        if n == 0 {
-            return Ok(());
-        }
-
         let position_fn = fns.position.ok_or(MessagingError::MissingErasedFunction {
             specialisation: "Spatial",
             function: "position",
         })?;
-        let total_cells = self.config.total_cells();
-
-        // -- 1. Count ---------------------------------------------------------
-        let mut counts: Vec<u32> = vec![0u32; total_cells];
-        for i in 0..n {
-            let ptr = unsafe { raw.as_ptr_at(i) };
-            let (x, y) = unsafe { position_fn(ptr) };
-            let cell = self.config.cell_id_of(x, y) as usize;
-            counts[cell] += 1;
-        }
-
-        // -- 2. Prefix-sum -----------------------------------------------------
-        self.cell_starts[0] = 0;
-        for (c, count) in counts.iter().enumerate().take(total_cells) {
-            self.cell_starts[c + 1] = self.cell_starts[c] + *count;
-        }
-
-        // -- 3. Scatter --------------------------------------------------------
-        self.data.reserve(n);
-        unsafe { self.data.set_len(n) };
-
-        let mut scatter_cursor = self.cell_starts[..total_cells].to_vec();
-
-        for i in 0..n {
-            let src = unsafe { raw.as_ptr_at(i) };
-            let (x, y) = unsafe { position_fn(src) };
-            let cell = self.config.cell_id_of(x, y) as usize;
-            let dst_idx = scatter_cursor[cell] as usize;
-            let dst = unsafe { self.data.as_mut_ptr_at(dst_idx) };
-            unsafe { std::ptr::copy_nonoverlapping(src, dst, self.item_size) };
-            scatter_cursor[cell] += 1;
-        }
+        let config = self.config;
+        fill_keys(raw.len(), &mut self.scratch_cells, |i| {
+            // SAFETY: `i < raw.len()`, so the pointer addresses a valid item.
+            let (x, y) = unsafe { position_fn(raw.as_ptr_at(i)) };
+            config.cell_id_of(x, y)
+        });
+        counting_scatter(
+            raw,
+            &self.scratch_cells,
+            self.config.total_cells(),
+            &mut self.cell_starts,
+            &mut self.data,
+        );
         Ok(())
     }
 }
 
-// -----------------------------------------------------------------------------
-// Iterator
-// -----------------------------------------------------------------------------
-
-/// An iterator over all messages whose grid cell intersects a query circle.
-///
-/// Messages are returned in cell-major order.  The iterator does **not**
-/// apply exact distance filtering - that is left to the caller.
+/// An iterator over the messages whose grid cell intersects a query circle's
+/// bounding box. See the module documentation for the exact semantics.
 ///
 /// Produced by [`MessageBufferSet::spatial`](crate::messaging::MessageBufferSet::spatial).
 pub struct SpatialQueryIter<'a, M> {
-    /// The full sorted data slice.
     data: &'a [M],
-    /// Cell starts array (length = total_cells + 1).
     cell_starts: &'a [u32],
-    /// Grid configuration (needed to enumerate cells from bounding box).
-    config: SpatialConfig,
-    /// Bounding box of query (inclusive column/row ranges).
-    col_lo: u32,
-    col_hi: u32,
-    row_hi: u32,
-    /// Current position within the iterator.
-    cur_col: u32,
-    cur_row: u32,
-    /// Slice within the current cell we are reading from.
-    cell_slice: &'a [M],
-    cell_index: usize,
-    /// Set to true once we've exhausted the bounding box.
+    cols: usize,
+    col_lo: usize,
+    col_hi: usize,
+    row_hi: usize,
+    cur_col: usize,
+    cur_row: usize,
+    cell: std::slice::Iter<'a, M>,
     done: bool,
 }
 
 impl<'a, M: Message> SpatialQueryIter<'a, M> {
     pub(crate) fn new(buf: &'a SpatialBuffer, cx: f32, cy: f32, r: f32) -> Self {
-        if buf.data.is_empty() {
-            return Self::empty_with_config(buf.config);
-        }
-
-        // SAFETY: M matches the buffer's type.
-        let data: &'a [M] = unsafe { buf.data.as_slice() };
         let (col_lo, col_hi, row_lo, row_hi) = buf.config.cell_range_for_radius(cx, cy, r);
-
-        // An inverted range means the query circle does not intersect the
-        // grid; iterating it would alias into unrelated rows via the flat
-        // `row * cols + col` cell index.
-        if col_lo > col_hi || row_lo > row_hi {
-            return Self::empty_with_config(buf.config);
+        if buf.data.is_empty() || col_lo > col_hi || row_lo > row_hi {
+            return Self::empty();
         }
-
+        // SAFETY: `M` matches the buffer's type (checked by the buffer set).
+        let data: &'a [M] = unsafe { buf.data.as_slice() };
         let mut iter = SpatialQueryIter {
             data,
             cell_starts: &buf.cell_starts,
-            config: buf.config,
-            col_lo,
-            col_hi,
-            row_hi,
-            cur_col: col_lo,
-            cur_row: row_lo,
-            cell_slice: &[],
-            cell_index: 0,
+            cols: buf.config.cols() as usize,
+            col_lo: col_lo as usize,
+            col_hi: col_hi as usize,
+            row_hi: row_hi as usize,
+            cur_col: col_lo as usize,
+            cur_row: row_lo as usize,
+            cell: [].iter(),
             done: false,
         };
-        iter.load_cell(col_lo, row_lo);
+        iter.load_cell();
         iter
-    }
-
-    fn empty_with_config(config: SpatialConfig) -> Self {
-        // We can't borrow a temporary slice from nothing; use a static empty
-        // slice for the data and cell_starts.
-        SpatialQueryIter {
-            data: &[],
-            cell_starts: &[],
-            config,
-            col_lo: 0,
-            col_hi: 0,
-            row_hi: 0,
-            cur_col: 0,
-            cur_row: 0,
-            cell_slice: &[],
-            cell_index: 0,
-            done: true,
-        }
     }
 
     pub(crate) fn empty() -> Self {
         SpatialQueryIter {
             data: &[],
             cell_starts: &[],
-            config: SpatialConfig {
-                width: 1.0,
-                height: 1.0,
-                cell_size: 1.0,
-            },
+            cols: 0,
             col_lo: 0,
             col_hi: 0,
             row_hi: 0,
             cur_col: 0,
             cur_row: 0,
-            cell_slice: &[],
-            cell_index: 0,
+            cell: [].iter(),
             done: true,
         }
     }
 
-    /// Advances to the next non-empty cell, or sets `done`.
-    fn advance_cell(&mut self) {
-        loop {
-            // Advance column
-            if self.cur_col < self.col_hi {
-                self.cur_col += 1;
-            } else if self.cur_row < self.row_hi {
-                self.cur_col = self.col_lo;
-                self.cur_row += 1;
-            } else {
-                self.done = true;
-                return;
-            }
-            self.load_cell(self.cur_col, self.cur_row);
-            if !self.cell_slice.is_empty() {
-                return;
-            }
-        }
+    fn load_cell(&mut self) {
+        let cell = self.cur_row * self.cols + self.cur_col;
+        let (start, end) = (
+            self.cell_starts[cell] as usize,
+            self.cell_starts[cell + 1] as usize,
+        );
+        self.cell = self.data[start..end].iter();
     }
 
-    fn load_cell(&mut self, col: u32, row: u32) {
-        let cell = (row * self.config.cols() + col) as usize;
-        if cell + 1 >= self.cell_starts.len() {
-            self.cell_slice = &[];
-            self.cell_index = 0;
+    /// Moves to the next cell of the bounding box, or sets `done`.
+    fn advance_cell(&mut self) {
+        if self.cur_col < self.col_hi {
+            self.cur_col += 1;
+        } else if self.cur_row < self.row_hi {
+            self.cur_col = self.col_lo;
+            self.cur_row += 1;
+        } else {
+            self.done = true;
             return;
         }
-        let start = self.cell_starts[cell] as usize;
-        let end = self.cell_starts[cell + 1] as usize;
-        self.cell_slice = if start < end {
-            &self.data[start..end]
-        } else {
-            &[]
-        };
-        self.cell_index = 0;
+        self.load_cell();
+    }
+
+    /// Number of messages not yet yielded.
+    fn remaining(&self) -> usize {
+        if self.done {
+            return 0;
+        }
+        let mut total = self.cell.len();
+        let mut row = self.cur_row;
+        let mut first_col = self.cur_col + 1;
+        while row <= self.row_hi {
+            if first_col <= self.col_hi {
+                let a = row * self.cols + first_col;
+                let b = row * self.cols + self.col_hi + 1;
+                total += (self.cell_starts[b] - self.cell_starts[a]) as usize;
+            }
+            row += 1;
+            first_col = self.col_lo;
+        }
+        total
     }
 }
 
-impl<'a, M: Message> Iterator for SpatialQueryIter<'a, M> {
+impl<M: Message> Iterator for SpatialQueryIter<'_, M> {
     type Item = M;
 
     #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
+    fn next(&mut self) -> Option<M> {
         loop {
             if self.done {
                 return None;
             }
-            if self.cell_index < self.cell_slice.len() {
-                let item = self.cell_slice[self.cell_index];
-                self.cell_index += 1;
-                return Some(item);
+            if let Some(item) = self.cell.next() {
+                return Some(*item);
             }
             self.advance_cell();
         }
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = self.remaining();
+        (n, Some(n))
+    }
 }
+
+impl<M: Message> ExactSizeIterator for SpatialQueryIter<'_, M> {}
 
 #[cfg(test)]
 mod tests {
@@ -307,7 +247,7 @@ mod tests {
         let err = unsafe { buf.finalise(&raw, &fns) }.unwrap_err();
         assert!(matches!(
             err,
-            ECSError::Messaging(MessagingError::MissingErasedFunction {
+            ECSError::Messaging(ref inner) if matches!(**inner, MessagingError::MissingErasedFunction {
                 specialisation: "Spatial",
                 function: "position"
             })
@@ -397,7 +337,9 @@ mod tests {
         assert!(hits.is_empty());
 
         // Circle covering the whole grid sees all ten messages.
-        let hits: Vec<PosMsg> = SpatialQueryIter::<PosMsg>::new(&buf, 5.0, 5.0, 20.0).collect();
+        let iter = SpatialQueryIter::<PosMsg>::new(&buf, 5.0, 5.0, 20.0);
+        assert_eq!(iter.len(), 10);
+        let hits: Vec<PosMsg> = iter.collect();
         assert_eq!(hits.len(), 10);
     }
 }

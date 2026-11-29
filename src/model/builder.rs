@@ -13,7 +13,6 @@ use crate::engine::scheduler::Scheduler;
 use crate::engine::systems::System;
 use crate::engine::types::BoundaryID;
 use crate::engine::types::ChannelID;
-use crate::engine::workers::max_workers;
 use crate::environment::{EnvKey, EnvironmentBoundary, EnvironmentBuilder};
 
 #[cfg(feature = "messaging_gpu")]
@@ -495,7 +494,7 @@ impl ModelBuilder {
 
         let shards = match self.shards {
             Some(shards) => shards,
-            None => EntityShards::new(max_workers() as usize)?,
+            None => EntityShards::new(crate::engine::entity::DEFAULT_SHARDS)?,
         };
 
         let environment = self
@@ -518,10 +517,10 @@ impl ModelBuilder {
         Self::validate_unique_sub_scheduler_names(&self.sub_schedulers)?;
 
         self.scheduler.try_rebuild()?;
-        self.scheduler.seed(self.seed);
+        self.scheduler.set_seed(self.seed);
         for sub in &mut self.sub_schedulers {
             sub.scheduler_mut().try_rebuild()?;
-            sub.scheduler_mut().seed(self.seed);
+            sub.scheduler_mut().set_seed(self.seed);
         }
 
         Self::validate_channel_scope(
@@ -1202,7 +1201,7 @@ mod tests {
 
     #[cfg(feature = "messaging")]
     #[derive(Clone, Copy)]
-    struct TestMsg;
+    struct TestMsg(#[allow(dead_code)] u8);
     #[cfg(feature = "messaging")]
     impl Message for TestMsg {}
     #[cfg(feature = "messaging")]

@@ -13,10 +13,11 @@
 //! clones all refer to the same data, guarded by the same lock.
 //!
 //! Read access is obtained via [`LockedAttribute::read`] and write access via
-//! [`LockedAttribute::write`]. Both return the standard library's
-//! `RwLockReadGuard` / `RwLockWriteGuard` wrapped in a `Result`, converting
-//! a poisoned lock into an [`AttributeError::InternalInvariant`] rather than
-//! propagating a panic.
+//! [`LockedAttribute::write`]. The lock is a `parking_lot` lock, which does
+//! not poison: a closure that panics while a query holds a column does not
+//! make the column unusable afterwards. Storage operations never leave a
+//! column inconsistent when a value's `Drop` panics, so continuing after such
+//! a panic is sound.
 //!
 //! # Ownership and unwrapping
 //!
@@ -28,13 +29,9 @@
 //! [`LockedAttribute::arc`] exposes the raw `Arc` for callers that need to
 //! store or pass the lock handle directly.
 //!
-//! # Errors
-//!
-//! Lock-poisoning caused by a thread panicking while holding the write lock is
-//! treated as an unrecoverable internal invariant violation and surfaces as
-//! [`AttributeError::InternalInvariant`].
+use std::sync::Arc;
 
-use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::engine::error::AttributeError;
 use crate::engine::error::AttributeInvariantViolation;
@@ -42,7 +39,6 @@ use crate::engine::storage::type_erased_attribute::TypeErasedAttribute;
 
 type AttributeReadGuard<'a> = RwLockReadGuard<'a, Box<dyn TypeErasedAttribute>>;
 type AttributeWriteGuard<'a> = RwLockWriteGuard<'a, Box<dyn TypeErasedAttribute>>;
-type TryAttributeReadError<'a> = std::sync::TryLockError<AttributeReadGuard<'a>>;
 
 /// A thread-safe wrapper around a type-erased attribute.
 #[derive(Clone)]
@@ -59,19 +55,19 @@ impl LockedAttribute {
     }
 
     /// Returns a read guard to the inner attribute.
+    ///
+    /// Never fails; the `Result` is kept for API stability.
     #[inline]
     pub fn read(&self) -> Result<AttributeReadGuard<'_>, AttributeError> {
-        self.inner.read().map_err(|_| {
-            AttributeError::InternalInvariant(AttributeInvariantViolation::LockPoisoned)
-        })
+        Ok(self.inner.read())
     }
 
     /// Returns a write guard to the inner attribute.
+    ///
+    /// Never fails; the `Result` is kept for API stability.
     #[inline]
     pub fn write(&self) -> Result<AttributeWriteGuard<'_>, AttributeError> {
-        self.inner.write().map_err(|_| {
-            AttributeError::InternalInvariant(AttributeInvariantViolation::LockPoisoned)
-        })
+        Ok(self.inner.write())
     }
 
     /// Returns a clone of the internal `Arc<RwLock<Box<dyn TypeErasedAttribute>>>`.
@@ -83,9 +79,7 @@ impl LockedAttribute {
     /// Consumes the `LockedAttribute`, returning the inner attribute.
     pub fn into_inner(self) -> Result<Box<dyn TypeErasedAttribute>, AttributeError> {
         match Arc::try_unwrap(self.inner) {
-            Ok(lock) => lock.into_inner().map_err(|_| {
-                AttributeError::InternalInvariant(AttributeInvariantViolation::LockPoisoned)
-            }),
+            Ok(lock) => Ok(lock.into_inner()),
             Err(_) => Err(AttributeError::InternalInvariant(
                 AttributeInvariantViolation::StillShared,
             )),
@@ -95,11 +89,10 @@ impl LockedAttribute {
     /// Returns a read guard if the lock is not currently write-held.
     ///
     /// Unlike [`read`](Self::read), this method does not block. It returns
-    /// `Err(TryLockError::WouldBlock)` immediately if a writer holds the
-    /// lock, preventing same-thread deadlocks when called from inside a
-    /// `for_each` callback.
+    /// `None` immediately if a writer holds the lock, preventing same-thread
+    /// deadlocks when called from inside a `for_each` callback.
     #[inline]
-    pub fn try_read(&self) -> Result<AttributeReadGuard<'_>, TryAttributeReadError<'_>> {
+    pub fn try_read(&self) -> Option<AttributeReadGuard<'_>> {
         self.inner.try_read()
     }
 }

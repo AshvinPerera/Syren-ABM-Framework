@@ -31,6 +31,14 @@ three hold jointly at initialisation.
    `cpi_weights`, government consumption weights, investment weights, trade
    weights — is a normalised column of this matrix, never a uniform `1/18`.
 
+   Intermediate and capital demand are column sums over the technology matrices
+   and are not proportional to gross output, so the identity is closed *per
+   sector* by taking imports as the sectoral residual; gross exports stay at the
+   calibrated share of output, and where domestic supply still exceeds every use
+   the surplus is booked as extra exports rather than negative imports. The
+   aggregate net trade position is the same either way. `max_identity_gap()` is
+   asserted `< 1e-9` by the stock-flow-consistency test at five seeds.
+
 2. **Saving and investment rates.** `ψ` and `ψ^H` are solved from A.101/A.102 so
    that initial consumption and investment match the SAM's final-demand columns.
 
@@ -41,9 +49,27 @@ three hold jointly at initialisation.
    assumed.
 
 4. **Individuals and households.** Employed, unemployed at 7%, and inactive at
-   46.6% (Poledna Table 5). Households group four individuals. The inactive
-   supply no labour and earn no individual income; the household's `sb^O`
-   supports them.
+   46.6% (Poledna Table 5). The inactive supply no labour and earn no individual
+   income; the household's `sb^O` supports them.
+
+   The population carries cross-sectional dispersion so the distributional
+   equations (A.105 saving rate, A.30 LTI cap, tenure) have structure to bite
+   on. Every draw is rescaled to hold the aggregate it feeds, so the SAM and the
+   A.23 reserve solve are untouched:
+
+   | Draw | Shape | Rescaled to |
+   |---|---|---|
+   | Household size (1–5) | discrete, HFCS-like Austrian shares `[.37 .30 .15 .12 .06]` | population total (last household absorbs remainder) |
+   | Labour status per household | shuffled E/U/N pool walked household by household | the aggregate E/U/N counts, exactly |
+   | Worker wage | lognormal(σ=0.4) around the firm's per-worker wage | `Σ_{i∈I_f} w_i = w_f(0)`, per firm |
+   | Deposits, other financial assets, consumption debt, mortgage LTV | lognormal(σ=0.4–0.5) multipliers | the homogeneous aggregate for each |
+   | Tenure | ownership ranked by an income+wealth score with noise | exactly `OWNER_OCCUPIER_SHARE` own |
+   | Property value | lognormal(σ=0.5) around the 4.5×-income anchor | the aggregate property value |
+   | `sb^O` | base + inactive-member + size weight | `0.415 × wage bill` |
+
+   The generator RNG (`GenRng`, a `data.rs`-local splitmix64) is kept separate
+   from `MacroRng` so the population draws never perturb the simulation's own
+   determinism keying.
 
 5. **Banks.** Reserves from A.23; equity proportional to loans granted.
    Household deposits are topped up so that A.23 reserves are non-negative,
@@ -76,11 +102,15 @@ production AR(1) is seeded for exactly the same reason.
 
 ## What remains synthetic
 
-- Sector count is 18 rather than the paper's 64 NACE-2 industries.
 - The input-output, capital-compensation and net-fixed-asset matrices are banded
   synthetic matrices, not OECD ICIO tables.
-- Household heterogeneity is limited to size and the Pareto firm draw; there is
-  no HFCS income/wealth distribution, and consumption weights are not
-  differentiated by income quintile as in Wiese A.7.5.1.
+- Household heterogeneity is generated parametrically (the table above), not
+  drawn from HFCS microdata. The marginal shapes are HFCS/ESA-like but the
+  joint distribution — the correlation between income, wealth, debt and tenure —
+  is only what the ranking and the shared income scale induce, not an empirical
+  copula.
+- The A.105 saving-rate and A.106 investment-rate coefficients are synthetic
+  priors with the intercept solved to the SAM, not a linear model estimated on
+  HFCS — see `deviations.md`.
 - Bank-firm and bank-household matching is by simple assignment rather than the
   linear sum assignment problem the paper solves.

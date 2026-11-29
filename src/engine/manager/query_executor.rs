@@ -1,1105 +1,724 @@
-//! Internal query execution helpers for chunk-parallel ECS iteration.
+//! Query execution: column locking, block planning, and the parallel driver.
 //!
-//! `ECSData` owns storage and structural mutation. This module owns the
-//! mechanics of turning a built query into locked column guards, chunk pointer
-//! views, Rayon work items, and deterministic fallible/reduction dispatch.
+//! # Plan
+//!
+//! A query's rows are cut into **blocks** that depend only on the data: the
+//! matched archetypes are taken in ascending id order, each archetype's chunks
+//! in storage order (or the activation order), and each chunk is split into
+//! runs of [`REDUCTION_BLOCK_ROWS`] rows. Every block has a global ordinal in
+//! that order. The thread count only decides how consecutive blocks are
+//! grouped into tasks, so:
+//!
+//! - reductions keep one partial per block and combine them in ordinal order,
+//!   making results bit-identical at any thread count;
+//! - fallible iteration reports the error of the lowest failing ordinal;
+//! - deferred commands and messages are ordered by the ordinal of the block
+//!   that produced them.
+//!
+//! All matched archetypes are locked up front, in `(archetype id, component
+//! id)` order, and their blocks run in one parallel scope, so many small
+//! archetypes parallelise as well as one large one.
+//!
+//! # Column validation
+//!
+//! Before any slice is built, every locked column is checked against the
+//! query's recorded element type and size. A descriptor that does not
+//! describe the real column (forged, or from another world's registry) is
+//! rejected with [`ExecutionError::QueryTypeMismatch`]; slices are always
+//! sized from the column itself.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, RwLockReadGuard};
+
+use parking_lot::RwLockWriteGuard;
 
 use smallvec::SmallVec;
 
-use crate::engine::activation::{ActivationContext, ActivationOrder};
+use super::phase::BlockPhase;
+use crate::engine::activation::{
+    with_position, ActivationContext, ActivationOrder, ThreadPosition,
+};
 use crate::engine::archetype::Archetype;
 use crate::engine::entity::Entity;
-use crate::engine::error::{ECSError, ECSResult, ExecutionError};
-use crate::engine::query::BuiltQuery;
+use crate::engine::error::{AccessKind, ECSError, ExecutionError};
+use crate::engine::query::{BuiltQuery, QueryComponent};
 use crate::engine::random::splitmix64;
 use crate::engine::storage::TypeErasedAttribute;
-use crate::engine::types::{ArchetypeID, ChunkID, ComponentID};
+use crate::engine::types::{ArchetypeID, ChunkID, ComponentID, CHUNK_CAP};
 
 #[cfg(feature = "gpu")]
 use crate::engine::dirty::{DirtyChunks, Entry};
+#[cfg(feature = "gpu")]
+use std::sync::Arc;
 
-use super::iteration::ChunkView;
-
-type ReadGuard<'a> = (
-    ComponentID,
-    RwLockReadGuard<'a, Box<dyn TypeErasedAttribute>>,
-);
-type WriteGuard<'a> = (
-    ComponentID,
-    RwLockWriteGuard<'a, Box<dyn TypeErasedAttribute>>,
-);
-
-/// Minimum number of rows a work range may contain when a chunk is split
-/// across tasks. Even trivial per-row work amortises a Rayon spawn well
-/// before this many rows, and larger floors would re-create the coarse
-/// granularity this planner exists to avoid.
-const MIN_ROWS_PER_RANGE: usize = 2048;
-
-/// A contiguous run of rows within one chunk, executed by exactly one task.
+/// Rows per block of the execution plan.
 ///
-/// `ordinal` is the range's position in the deterministic flattened work
-/// order; fallible runs use it to latch the lowest-ordinal error so the
-/// surfaced error is independent of thread count.
+/// This constant is part of the numerical contract: a reduction combines one
+/// partial per block in block order, so changing it changes the low bits of
+/// floating-point reductions. It does not depend on the thread count.
+pub(crate) const REDUCTION_BLOCK_ROWS: usize = 2048;
+
+/// Smallest number of rows a parallel task is given. A tuning knob only:
+/// it changes how blocks are grouped into tasks, never results.
+pub(crate) const MIN_ROWS_PER_RANGE: usize = 2048;
+
+const _: () = assert!(CHUNK_CAP.is_multiple_of(REDUCTION_BLOCK_ROWS));
+
+/// Execution context of one query call.
 #[derive(Clone, Copy, Debug)]
-struct WorkRange {
-    chunk: usize,
-    row_lo: usize,
-    row_hi: usize,
-    ordinal: usize,
+pub(crate) struct QueryContext {
+    pub(crate) activation: ActivationContext,
+    /// Position the query was issued at.
+    pub(crate) position: ThreadPosition,
+    /// Address of the world, identifying whose read phase the blocks run in.
+    pub(crate) world: usize,
 }
 
-/// Splits an archetype's chunks into parallel tasks of contiguous row ranges.
-///
-/// Sizing policy:
-/// - aim for `threads * 2` tasks (oversubscription smooths load imbalance),
-/// - never below one whole chunk of work when chunks are plentiful,
-/// - when there are fewer chunks than target tasks, split chunks into row
-///   ranges no smaller than [`MIN_ROWS_PER_RANGE`], so small populations
-///   still spread across the machine.
-///
-/// Chunk visit order honours `ShuffleChunks`; empty chunks are dropped.
-/// Ranges are packed into tasks contiguously, preserving the deterministic
-/// flattened order that `ordinal` records.
-fn plan_work_tasks(
-    chunk_lens: &[usize],
-    threads: usize,
-    activation: ActivationContext,
-    archetype_id: ArchetypeID,
-) -> Vec<Vec<WorkRange>> {
-    let total_rows: usize = chunk_lens.iter().sum();
-    if total_rows == 0 {
-        return Vec::new();
+impl QueryContext {
+    /// Whether the query runs on the calling thread alone. A query nested two
+    /// levels deep shares its block's position, so its program order is the
+    /// only order its commands have.
+    fn is_inline(&self) -> bool {
+        self.position.key.in_nested_block()
     }
 
-    let order = chunk_order(chunk_lens.len(), activation, archetype_id);
-    let target_tasks = threads.saturating_mul(2).max(1);
-    let rows_per_range = (total_rows / target_tasks).max(MIN_ROWS_PER_RANGE);
+    /// Position of the block with `ordinal`.
+    #[inline]
+    fn block_position(&self, ordinal: usize) -> ThreadPosition {
+        if self.is_inline() {
+            return self.position;
+        }
+        ThreadPosition {
+            key: self.position.key.block(ordinal),
+            ..self.position
+        }
+    }
+}
 
-    let mut ranges: Vec<WorkRange> = Vec::new();
-    let mut ordinal = 0usize;
-    for &chunk in &order {
-        let len = chunk_lens[chunk];
-        if len == 0 {
+type ReadGuard<'a> = parking_lot::RwLockReadGuard<'a, Box<dyn TypeErasedAttribute>>;
+type WriteGuard<'a> = RwLockWriteGuard<'a, Box<dyn TypeErasedAttribute>>;
+type MetaGuard<'a> = RwLockReadGuard<'a, crate::engine::archetype::ArchetypeMeta>;
+
+/// Column guards of every matched archetype; dropped after the scope ends.
+#[derive(Default)]
+struct Guards<'a> {
+    _reads: Vec<ReadGuard<'a>>,
+    _writes: Vec<WriteGuard<'a>>,
+    _meta: Vec<MetaGuard<'a>>,
+}
+
+/// Raw pointers to one locked archetype's columns.
+struct View {
+    archetype_id: ArchetypeID,
+    chunk_lens: SmallVec<[usize; 8]>,
+    /// `reads[chunk * n_reads + i]` = base of read column `i` in `chunk`.
+    reads: Vec<*const u8>,
+    writes: Vec<*mut u8>,
+    /// Entity positions of each chunk (entity-aware queries only).
+    entities: Vec<*const Entity>,
+    /// Row visit order of each chunk under `ShuffleFull`.
+    permutations: Vec<Vec<u32>>,
+    #[cfg(feature = "gpu")]
+    dirty: Vec<Arc<Entry>>,
+}
+
+/// One block of the plan: rows `lo..hi` of `chunk` in `view` (positions in
+/// the chunk's permutation under `ShuffleFull`).
+#[derive(Clone, Copy)]
+struct Block {
+    view: u32,
+    chunk: u32,
+    lo: u32,
+    hi: u32,
+}
+
+/// A locked, planned query ready to run.
+pub(crate) struct Plan<'a> {
+    _guards: Guards<'a>,
+    views: Vec<View>,
+    blocks: Vec<Block>,
+    n_reads: usize,
+    n_writes: usize,
+    read_sizes: SmallVec<[usize; 8]>,
+    write_sizes: SmallVec<[usize; 8]>,
+    shuffled_rows: bool,
+    ctx: QueryContext,
+}
+
+// SAFETY: the raw pointers address column storage kept alive and locked by
+// `_guards` for the plan's lifetime. Parallel tasks receive disjoint blocks,
+// and within a chunk blocks cover disjoint rows, so no two tasks ever build
+// overlapping mutable views.
+unsafe impl Send for Plan<'_> {}
+unsafe impl Sync for Plan<'_> {}
+
+/// The rows of one block, as handed to a visitor.
+pub(crate) enum BlockRows<'s, 'd> {
+    /// A contiguous row range, as slices of exactly that range.
+    Contiguous {
+        reads: &'s [&'d [u8]],
+        writes: &'s mut [&'d mut [u8]],
+        entities: &'d [Entity],
+    },
+    /// Rows of one chunk visited in permutation order. Pointers are chunk
+    /// bases; `rows` are row indices into the chunk.
+    Permuted {
+        rows: &'s [u32],
+        reads: &'s [*const u8],
+        writes: &'s [*mut u8],
+        read_sizes: &'s [usize],
+        write_sizes: &'s [usize],
+        entities: &'d [Entity],
+    },
+}
+
+impl BlockRows<'_, '_> {
+    /// Calls `f` once per row with one-row slices.
+    pub(crate) fn for_each_row(
+        self,
+        mut f: impl FnMut(&[Entity], &[&[u8]], &mut [&mut [u8]]) -> Result<(), ECSError>,
+    ) -> Result<(), ECSError> {
+        match self {
+            BlockRows::Contiguous {
+                reads,
+                writes,
+                entities,
+            } => f(entities, reads, writes),
+            BlockRows::Permuted {
+                rows,
+                reads,
+                writes,
+                read_sizes,
+                write_sizes,
+                entities,
+            } => {
+                let mut r: SmallVec<[&[u8]; 8]> = SmallVec::new();
+                let mut w: SmallVec<[&mut [u8]; 8]> = SmallVec::new();
+                for &row in rows {
+                    let row = row as usize;
+                    r.clear();
+                    w.clear();
+                    // SAFETY: `row` is an initialised row of the locked chunk;
+                    // each row belongs to exactly one block of one task.
+                    unsafe {
+                        for (&p, &size) in reads.iter().zip(read_sizes) {
+                            r.push(std::slice::from_raw_parts(p.add(row * size), size));
+                        }
+                        for (&p, &size) in writes.iter().zip(write_sizes) {
+                            w.push(std::slice::from_raw_parts_mut(p.add(row * size), size));
+                        }
+                    }
+                    let entity = entities.get(row).map(std::slice::from_ref).unwrap_or(&[]);
+                    f(entity, &r, &mut w)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+fn mismatch(
+    component: &QueryComponent,
+    access: AccessKind,
+    index: usize,
+    column: &dyn TypeErasedAttribute,
+) -> ExecutionError {
+    ExecutionError::from(crate::engine::error::QueryTypeMismatchError {
+        method: "query column",
+        access,
+        index,
+        component_id: component.component_id(),
+        expected: component.type_name(),
+        actual: column.element_type_name(),
+    })
+}
+
+/// Locks and plans a query over `matches` (ascending archetype ids).
+pub(crate) fn plan<'a>(
+    archetypes: &'a [Archetype],
+    matches: &[ArchetypeID],
+    query: &BuiltQuery,
+    ctx: QueryContext,
+    with_entities: bool,
+    #[cfg(feature = "gpu")] dirty_chunks: Option<&DirtyChunks>,
+) -> Result<Plan<'a>, ExecutionError> {
+    let n_reads = query.reads().len();
+    let n_writes = query.writes().len();
+    let lock_order = query.access_order();
+
+    let mut guards = Guards::default();
+    let mut views = Vec::new();
+    // Every column is checked against these sizes below.
+    let read_sizes: SmallVec<[usize; 8]> = query.reads().iter().map(QueryComponent::size).collect();
+    let write_sizes: SmallVec<[usize; 8]> =
+        query.writes().iter().map(QueryComponent::size).collect();
+    let poisoned = |what| ExecutionError::LockPoisoned { what };
+
+    for &archetype_id in matches {
+        let archetype = &archetypes[archetype_id as usize];
+        let chunk_lens = archetype
+            .chunk_lens()
+            .map_err(|_| ExecutionError::InternalExecutionError)?;
+        if chunk_lens.is_empty() {
             continue;
         }
-        // Number of near-equal ranges for this chunk (floor division keeps
-        // every range at or above `rows_per_range` except when len is small,
-        // where the whole chunk becomes a single range).
-        let splits = (len / rows_per_range).max(1);
-        let base = len / splits;
-        let remainder = len % splits;
-        let mut row_lo = 0usize;
-        for i in 0..splits {
-            let size = base + usize::from(i < remainder);
-            ranges.push(WorkRange {
-                chunk,
-                row_lo,
-                row_hi: row_lo + size,
-                ordinal,
-            });
-            ordinal += 1;
-            row_lo += size;
-        }
-    }
 
-    let task_count = ranges.len().min(target_tasks).max(1);
-    let per_task = ranges.len().div_ceil(task_count);
-    ranges
-        .chunks(per_task)
-        .map(|group| group.to_vec())
-        .collect()
-}
-
-pub(super) fn for_each_unchecked(
-    archetypes: &[Archetype],
-    matches: &[ArchetypeID],
-    query: BuiltQuery,
-    #[cfg(feature = "gpu")] dirty_chunks: &DirtyChunks,
-    activation: ActivationContext,
-    f: impl Fn(&[&[u8]], &mut [&mut [u8]]) + Send + Sync,
-) -> Result<(), ExecutionError> {
-    let f = Arc::new(f);
-
-    for &archetype_id in matches {
-        let archetype = &archetypes[archetype_id as usize];
-        let (read_guards, mut write_guards) = lock_columns(archetype, &query)?;
-        let views = build_chunk_view(archetype, &query, &read_guards, &mut write_guards)?;
-        #[cfg(feature = "gpu")]
-        let dirty_entries =
-            resolve_dirty_entries(archetype, &query, views.chunk_lens.len(), dirty_chunks);
-
-        #[cfg(feature = "gpu")]
-        run_chunks(
-            &views,
-            &query,
-            archetype_id,
-            activation,
-            &*f,
-            &dirty_entries,
-        );
-
-        #[cfg(not(feature = "gpu"))]
-        run_chunks(&views, &query, archetype_id, activation, &*f);
-
-        drop(read_guards);
-        drop(write_guards);
-    }
-
-    Ok(())
-}
-
-pub(super) fn for_each_entity_unchecked(
-    archetypes: &[Archetype],
-    matches: &[ArchetypeID],
-    query: BuiltQuery,
-    #[cfg(feature = "gpu")] dirty_chunks: &DirtyChunks,
-    activation: ActivationContext,
-    f: impl Fn(&[Entity], &[&[u8]], &mut [&mut [u8]]) + Send + Sync,
-) -> Result<(), ExecutionError> {
-    let f = Arc::new(f);
-
-    for &archetype_id in matches {
-        let archetype = &archetypes[archetype_id as usize];
-        let (read_guards, mut write_guards) = lock_columns(archetype, &query)?;
-        let views = build_chunk_view(archetype, &query, &read_guards, &mut write_guards)?;
-        let entity_chunks = archetype
-            .entity_chunks(&views.chunk_lens)
-            .map_err(|_| ExecutionError::InternalExecutionError)?;
-        #[cfg(feature = "gpu")]
-        let dirty_entries =
-            resolve_dirty_entries(archetype, &query, views.chunk_lens.len(), dirty_chunks);
-
-        #[cfg(feature = "gpu")]
-        run_chunks_entity(
-            &views,
-            &entity_chunks,
-            &query,
-            archetype_id,
-            activation,
-            &*f,
-            &dirty_entries,
-        );
-
-        #[cfg(not(feature = "gpu"))]
-        run_chunks_entity(
-            &views,
-            &entity_chunks,
-            &query,
-            archetype_id,
-            activation,
-            &*f,
-        );
-
-        drop(read_guards);
-        drop(write_guards);
-    }
-
-    Ok(())
-}
-
-pub(super) fn for_each_fallible_unchecked(
-    archetypes: &[Archetype],
-    matches: &[ArchetypeID],
-    query: BuiltQuery,
-    #[cfg(feature = "gpu")] dirty_chunks: &DirtyChunks,
-    activation: ActivationContext,
-    f: impl Fn(&[&[u8]], &mut [&mut [u8]]) -> ECSResult<()> + Send + Sync,
-) -> ECSResult<()> {
-    let f = Arc::new(f);
-    let abort = Arc::new(AtomicBool::new(false));
-    let err: Arc<Mutex<Option<(usize, ECSError)>>> = Arc::new(Mutex::new(None));
-
-    for &archetype_id in matches {
-        let archetype = &archetypes[archetype_id as usize];
-        let (read_guards, mut write_guards) =
-            lock_columns(archetype, &query).map_err(ECSError::from)?;
-        let views = build_chunk_view(archetype, &query, &read_guards, &mut write_guards)
-            .map_err(ECSError::from)?;
-        #[cfg(feature = "gpu")]
-        let dirty_entries =
-            resolve_dirty_entries(archetype, &query, views.chunk_lens.len(), dirty_chunks);
-
-        #[cfg(feature = "gpu")]
-        run_chunks_fallible(
-            &views,
-            &query,
-            archetype_id,
-            activation,
-            &*f,
-            &abort,
-            &err,
-            &dirty_entries,
-        );
-
-        #[cfg(not(feature = "gpu"))]
-        run_chunks_fallible(&views, &query, archetype_id, activation, &*f, &abort, &err);
-
-        if abort.load(Ordering::Acquire) {
-            let guard = err.lock().map_err(|_| {
-                ECSError::from(ExecutionError::LockPoisoned {
-                    what: "job error latch",
-                })
-            })?;
-            return Err(guard
-                .as_ref()
-                .map(|(_, e)| e.clone())
-                .unwrap_or_else(|| ECSError::from(ExecutionError::InternalExecutionError)));
-        }
-
-        drop(read_guards);
-        drop(write_guards);
-    }
-
-    Ok(())
-}
-
-pub(super) fn for_each_entity_fallible_unchecked(
-    archetypes: &[Archetype],
-    matches: &[ArchetypeID],
-    query: BuiltQuery,
-    #[cfg(feature = "gpu")] dirty_chunks: &DirtyChunks,
-    activation: ActivationContext,
-    f: impl Fn(&[Entity], &[&[u8]], &mut [&mut [u8]]) -> ECSResult<()> + Send + Sync,
-) -> ECSResult<()> {
-    let f = Arc::new(f);
-    let abort = Arc::new(AtomicBool::new(false));
-    let err: Arc<Mutex<Option<(usize, ECSError)>>> = Arc::new(Mutex::new(None));
-
-    for &archetype_id in matches {
-        let archetype = &archetypes[archetype_id as usize];
-        let (read_guards, mut write_guards) =
-            lock_columns(archetype, &query).map_err(ECSError::from)?;
-        let views = build_chunk_view(archetype, &query, &read_guards, &mut write_guards)
-            .map_err(ECSError::from)?;
-        let entity_chunks = archetype.entity_chunks(&views.chunk_lens)?;
-        #[cfg(feature = "gpu")]
-        let dirty_entries =
-            resolve_dirty_entries(archetype, &query, views.chunk_lens.len(), dirty_chunks);
-
-        #[cfg(feature = "gpu")]
-        run_chunks_entity_fallible(
-            &views,
-            &entity_chunks,
-            &query,
-            archetype_id,
-            activation,
-            &*f,
-            &abort,
-            &err,
-            &dirty_entries,
-        );
-
-        #[cfg(not(feature = "gpu"))]
-        run_chunks_entity_fallible(
-            &views,
-            &entity_chunks,
-            &query,
-            archetype_id,
-            activation,
-            &*f,
-            &abort,
-            &err,
-        );
-
-        if abort.load(Ordering::Acquire) {
-            let guard = err.lock().map_err(|_| {
-                ECSError::from(ExecutionError::LockPoisoned {
-                    what: "job error latch",
-                })
-            })?;
-            return Err(guard
-                .as_ref()
-                .map(|(_, e)| e.clone())
-                .unwrap_or_else(|| ECSError::from(ExecutionError::InternalExecutionError)));
-        }
-
-        drop(read_guards);
-        drop(write_guards);
-    }
-
-    Ok(())
-}
-
-pub(super) fn reduce_unchecked<R>(
-    archetypes: &[Archetype],
-    matches: &[ArchetypeID],
-    query: BuiltQuery,
-    init: impl Fn() -> R + Send + Sync,
-    fold_chunk: impl Fn(&mut R, &[&[u8]], usize) + Send + Sync,
-    combine: impl Fn(&mut R, R) + Send + Sync,
-) -> Result<R, ExecutionError>
-where
-    R: Send + 'static,
-{
-    let init = Arc::new(init);
-    let fold_chunk = Arc::new(fold_chunk);
-    let combine = Arc::new(combine);
-    let partials: Arc<Mutex<Vec<(usize, usize, R)>>> = Arc::new(Mutex::new(Vec::new()));
-    // Set when a worker cannot record its partial because the mutex was
-    // poisoned by a panicking fold on another thread.
-    let partials_poisoned = Arc::new(AtomicBool::new(false));
-
-    for (archetype_order, &archetype_id) in matches.iter().enumerate() {
-        let archetype = &archetypes[archetype_id as usize];
-
-        let mut sorted_reads: Vec<ComponentID> = query.read_ids().to_vec();
-        sorted_reads.sort_unstable();
-
-        let mut read_guards: Vec<ReadGuard<'_>> = Vec::with_capacity(query.read_ids().len());
-
-        for &cid in &sorted_reads {
+        let mut read_locked: SmallVec<[(ComponentID, ReadGuard<'a>); 8]> = SmallVec::new();
+        let mut write_locked: SmallVec<[(ComponentID, WriteGuard<'a>); 8]> = SmallVec::new();
+        for &(cid, is_write) in lock_order {
             let locked = archetype
                 .component_locked(cid)
                 .ok_or(ExecutionError::MissingComponent { component_id: cid })?;
-            let guard = locked.read().map_err(|_| ExecutionError::LockPoisoned {
-                what: "component column (read)",
-            })?;
-            read_guards.push((cid, guard));
-        }
-
-        let chunk_count = archetype
-            .chunk_count()
-            .map_err(|_| ExecutionError::InternalExecutionError)?;
-        if chunk_count == 0 {
-            continue;
-        }
-
-        let chunk_lens = collect_chunk_lens(archetype, chunk_count)?;
-        let n_reads = query.read_ids().len();
-        let mut read_ptrs: Vec<(*const u8, usize)> = Vec::with_capacity(chunk_count * n_reads);
-
-        for (chunk, len) in chunk_lens.iter().copied().enumerate() {
-            if len == 0 {
-                for _ in 0..n_reads {
-                    read_ptrs.push((std::ptr::null(), 0));
-                }
-                continue;
+            if is_write {
+                let guard = locked
+                    .write()
+                    .map_err(|_| poisoned("component column (write)"))?;
+                write_locked.push((cid, guard));
+            } else {
+                let guard = locked
+                    .read()
+                    .map_err(|_| poisoned("component column (read)"))?;
+                read_locked.push((cid, guard));
             }
-            collect_read_ptrs_by_id(
-                &read_guards,
-                query.read_ids(),
-                chunk as ChunkID,
-                len,
-                &mut read_ptrs,
-            )?;
         }
 
-        let views = ChunkView {
-            chunk_lens,
-            n_reads,
-            n_writes: 0,
-            read_ptrs,
-            write_ptrs: Vec::new(),
-        };
+        // Resolve declaration order and validate every column against the
+        // query's recorded element type and size.
+        let mut read_cols: SmallVec<[usize; 8]> = SmallVec::new();
+        for (i, component) in query.reads().iter().enumerate() {
+            let k = read_locked
+                .iter()
+                .position(|(cid, _)| *cid == component.component_id())
+                .ok_or(ExecutionError::InternalExecutionError)?;
+            let column: &dyn TypeErasedAttribute = read_locked[k].1.as_ref();
+            if column.element_type_id() != component.type_id()
+                || column.element_size() != component.size()
+            {
+                return Err(mismatch(component, AccessKind::Read, i, column));
+            }
+            read_cols.push(k);
+        }
+        let mut write_cols: SmallVec<[usize; 8]> = SmallVec::new();
+        for (i, component) in query.writes().iter().enumerate() {
+            let k = write_locked
+                .iter()
+                .position(|(cid, _)| *cid == component.component_id())
+                .ok_or(ExecutionError::InternalExecutionError)?;
+            let column: &dyn TypeErasedAttribute = write_locked[k].1.as_ref();
+            if column.element_type_id() != component.type_id()
+                || column.element_size() != component.size()
+            {
+                return Err(mismatch(component, AccessKind::Write, i, column));
+            }
+            write_cols.push(k);
+        }
 
-        let threads = rayon::current_num_threads().max(1);
-        // Reductions always fold in sequential chunk order; the default
-        // activation context yields the identity chunk ordering.
-        let tasks = plan_work_tasks(
-            &views.chunk_lens,
-            threads,
-            ActivationContext::default(),
+        let chunks = chunk_lens.len();
+        let mut read_ptrs = Vec::with_capacity(chunks * n_reads);
+        let mut write_ptrs = Vec::with_capacity(chunks * n_writes);
+        for (chunk, &len) in chunk_lens.iter().enumerate() {
+            for &k in &read_cols {
+                let column = &read_locked[k].1;
+                let (ptr, bytes) = column
+                    .chunk_bytes(chunk as ChunkID, len)
+                    .ok_or(ExecutionError::InternalExecutionError)?;
+                if bytes != len * column.element_size() {
+                    return Err(ExecutionError::InternalExecutionError);
+                }
+                read_ptrs.push(ptr);
+            }
+            for &k in &write_cols {
+                let column = &mut write_locked[k].1;
+                let size = column.element_size();
+                let (ptr, bytes) = column
+                    .chunk_bytes_mut(chunk as ChunkID, len)
+                    .ok_or(ExecutionError::InternalExecutionError)?;
+                if bytes != len * size {
+                    return Err(ExecutionError::InternalExecutionError);
+                }
+                write_ptrs.push(ptr);
+            }
+        }
+
+        let mut entity_ptrs = Vec::new();
+        if with_entities {
+            let meta = archetype
+                .meta_view()
+                .map_err(|_| ExecutionError::InternalExecutionError)?;
+            for (chunk, &len) in chunk_lens.iter().enumerate() {
+                let positions = meta
+                    .entity_positions
+                    .get(chunk)
+                    .filter(|p| p.len() >= len)
+                    .ok_or(ExecutionError::InternalExecutionError)?;
+                debug_assert!(positions[..len].iter().all(|e| *e != Entity::PLACEHOLDER));
+                entity_ptrs.push(positions.as_ptr());
+            }
+            guards._meta.push(meta);
+        }
+
+        #[cfg(feature = "gpu")]
+        let dirty = dirty_chunks
+            .map(|dirty_chunks| {
+                query
+                    .write_ids()
+                    .iter()
+                    .map(|&cid| dirty_chunks.resolve_entry(archetype_id, cid, chunks))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        guards
+            ._reads
+            .extend(read_locked.into_iter().map(|(_, g)| g));
+        guards
+            ._writes
+            .extend(write_locked.into_iter().map(|(_, g)| g));
+        views.push(View {
             archetype_id,
-        );
+            chunk_lens,
+            reads: read_ptrs,
+            writes: write_ptrs,
+            entities: entity_ptrs,
+            permutations: Vec::new(),
+            #[cfg(feature = "gpu")]
+            dirty,
+        });
+    }
 
-        if tasks.len() <= 1 {
-            if let Some(task) = tasks.first() {
-                let mut local = init();
-                let mut read_views: SmallVec<[&[u8]; 8]> = SmallVec::with_capacity(views.n_reads);
-                fold_reduce_task(
-                    &views,
-                    &query,
-                    task,
-                    &mut local,
-                    &*fold_chunk,
-                    &mut read_views,
+    let shuffled_rows = ctx.activation.order == ActivationOrder::ShuffleFull;
+    if shuffled_rows {
+        build_permutations(&mut views, ctx.activation);
+    }
+    let blocks = plan_blocks(&views, ctx.activation);
+    Ok(Plan {
+        _guards: guards,
+        views,
+        blocks,
+        n_reads,
+        n_writes,
+        read_sizes,
+        write_sizes,
+        shuffled_rows,
+        ctx,
+    })
+}
+
+/// Builds each chunk's row permutation once, in parallel across chunks.
+fn build_permutations(views: &mut [View], activation: ActivationContext) {
+    use rayon::prelude::*;
+    for view in views.iter_mut() {
+        let archetype_id = view.archetype_id;
+        view.permutations = view
+            .chunk_lens
+            .par_iter()
+            .enumerate()
+            .map(|(chunk, &len)| {
+                let mut rows: Vec<u32> = (0..len as u32).collect();
+                shuffle(
+                    &mut rows,
+                    activation_seed(activation, archetype_id, chunk as u64),
                 );
-                partials
-                    .lock()
-                    .map_err(|_| ExecutionError::LockPoisoned {
-                        what: "reduce partials",
-                    })?
-                    .push((archetype_order, task[0].ordinal, local));
+                rows
+            })
+            .collect();
+    }
+}
+
+/// Cuts every chunk into blocks of [`REDUCTION_BLOCK_ROWS`] rows, in plan
+/// order. Depends only on the data and the activation context.
+fn plan_blocks(views: &[View], activation: ActivationContext) -> Vec<Block> {
+    let mut blocks = Vec::new();
+    for (v, view) in views.iter().enumerate() {
+        let mut chunks: SmallVec<[u32; 8]> = (0..view.chunk_lens.len() as u32).collect();
+        if activation.order == ActivationOrder::ShuffleChunks {
+            shuffle(
+                &mut chunks,
+                activation_seed(activation, view.archetype_id, u64::MAX),
+            );
+        }
+        for chunk in chunks {
+            let len = view.chunk_lens[chunk as usize];
+            let mut lo = 0;
+            while lo < len {
+                let hi = (lo + REDUCTION_BLOCK_ROWS).min(len);
+                blocks.push(Block {
+                    view: v as u32,
+                    chunk,
+                    lo: lo as u32,
+                    hi: hi as u32,
+                });
+                lo = hi;
+            }
+        }
+    }
+    blocks
+}
+
+/// Groups consecutive blocks into about `2 * threads` tasks of at least
+/// [`MIN_ROWS_PER_RANGE`] rows.
+fn pack(blocks: &[Block], threads: usize) -> SmallVec<[std::ops::Range<usize>; 64]> {
+    let total: usize = blocks.iter().map(|b| (b.hi - b.lo) as usize).sum();
+    let target = (total / threads.saturating_mul(2).max(1)).max(MIN_ROWS_PER_RANGE);
+    let mut tasks = SmallVec::new();
+    let mut start = 0;
+    let mut rows = 0;
+    for (i, block) in blocks.iter().enumerate() {
+        rows += (block.hi - block.lo) as usize;
+        if rows >= target {
+            tasks.push(start..i + 1);
+            start = i + 1;
+            rows = 0;
+        }
+    }
+    if start < blocks.len() {
+        tasks.push(start..blocks.len());
+    }
+    tasks
+}
+
+/// Shuffle seed for one (archetype, chunk) under `activation`, mixing every
+/// input through its own splitmix round so no two inputs share bits.
+fn activation_seed(activation: ActivationContext, archetype_id: ArchetypeID, salt: u64) -> u64 {
+    let mut s = splitmix64(activation.seed);
+    s = splitmix64(s ^ activation.tick);
+    s = splitmix64(s ^ activation.system_id as u64);
+    s = splitmix64(s ^ archetype_id as u64);
+    splitmix64(s ^ salt)
+}
+
+/// Fisher-Yates shuffle driven by a splitmix64 stream.
+fn shuffle<T>(values: &mut [T], seed: u64) {
+    let mut state = seed;
+    for i in (1..values.len()).rev() {
+        state = splitmix64(state);
+        let j = ((state as u128 * (i as u128 + 1)) >> 64) as usize;
+        values.swap(i, j);
+    }
+}
+
+impl Plan<'_> {
+    /// Groups the blocks into tasks for the current pool.
+    fn tasks(&self) -> SmallVec<[std::ops::Range<usize>; 64]> {
+        if self.ctx.is_inline() {
+            return std::iter::once(0..self.blocks.len()).collect();
+        }
+        pack(&self.blocks, rayon::current_num_threads().max(1))
+    }
+
+    /// Runs `visit` over block `index`, with that block's position installed.
+    #[inline]
+    fn run_block<R>(&self, index: usize, visit: impl FnOnce(usize, BlockRows<'_, '_>) -> R) -> R {
+        let block = self.blocks[index];
+        let view = &self.views[block.view as usize];
+        let chunk = block.chunk as usize;
+        let (lo, hi) = (block.lo as usize, block.hi as usize);
+        #[cfg(feature = "gpu")]
+        for entry in &view.dirty {
+            entry.mark_dirty(chunk);
+        }
+        let chunk_entities: &[Entity] = match view.entities.get(chunk) {
+            // SAFETY: the metadata read guard in `_guards` keeps the
+            // positions alive; the chunk holds `chunk_lens[chunk]` entities.
+            Some(&p) => unsafe { std::slice::from_raw_parts(p, view.chunk_lens[chunk]) },
+            None => &[],
+        };
+        let read_base = &view.reads[chunk * self.n_reads..(chunk + 1) * self.n_reads];
+        let write_base = &view.writes[chunk * self.n_writes..(chunk + 1) * self.n_writes];
+        let _phase = BlockPhase::enter(self.ctx.world);
+        with_position(self.ctx.block_position(index), || {
+            if self.shuffled_rows {
+                return visit(
+                    index,
+                    BlockRows::Permuted {
+                        rows: &view.permutations[chunk][lo..hi],
+                        reads: read_base,
+                        writes: write_base,
+                        read_sizes: &self.read_sizes,
+                        write_sizes: &self.write_sizes,
+                        entities: chunk_entities,
+                    },
+                );
+            }
+            let mut reads: SmallVec<[&[u8]; 8]> = SmallVec::new();
+            let mut writes: SmallVec<[&mut [u8]; 8]> = SmallVec::new();
+            // SAFETY: rows `lo..hi` are initialised rows of the locked chunk
+            // and belong to this block only.
+            unsafe {
+                for (&p, &size) in read_base.iter().zip(&self.read_sizes) {
+                    reads.push(std::slice::from_raw_parts(
+                        p.add(lo * size),
+                        (hi - lo) * size,
+                    ));
+                }
+                for (&p, &size) in write_base.iter().zip(&self.write_sizes) {
+                    writes.push(std::slice::from_raw_parts_mut(
+                        p.add(lo * size),
+                        (hi - lo) * size,
+                    ));
+                }
+            }
+            let entities = chunk_entities.get(lo..hi).unwrap_or(&[]);
+            visit(
+                index,
+                BlockRows::Contiguous {
+                    reads: &reads,
+                    writes: &mut writes,
+                    entities,
+                },
+            )
+        })
+    }
+
+    /// Runs `visit` over every block. On failure returns the error of the
+    /// lowest failing ordinal; blocks after it may or may not have run, and
+    /// blocks that ran keep their writes.
+    pub(crate) fn drive(
+        &self,
+        visit: impl Fn(usize, BlockRows<'_, '_>) -> Result<(), ECSError> + Sync,
+    ) -> Result<(), ECSError> {
+        let tasks = self.tasks();
+        let lowest_failure = AtomicUsize::new(usize::MAX);
+        let latched: Mutex<Option<(usize, ECSError)>> = Mutex::new(None);
+        let run_task = |range: std::ops::Range<usize>| {
+            for index in range {
+                if lowest_failure.load(Ordering::Acquire) < index {
+                    return;
+                }
+                if let Err(error) = self.run_block(index, &visit) {
+                    lowest_failure.fetch_min(index, Ordering::AcqRel);
+                    let mut slot = latched.lock().unwrap_or_else(|p| p.into_inner());
+                    if slot.as_ref().is_none_or(|(at, _)| index < *at) {
+                        *slot = Some((index, error));
+                    }
+                    return;
+                }
+            }
+        };
+        if tasks.len() <= 1 {
+            if let Some(range) = tasks.into_iter().next() {
+                run_task(range);
             }
         } else {
-            let views_ref = &views;
-            let query_ref = &query;
+            rayon::scope(|scope| {
+                for range in tasks {
+                    let run_task = &run_task;
+                    scope.spawn(move |_| run_task(range));
+                }
+            });
+        }
+        match latched.into_inner().unwrap_or_else(|p| p.into_inner()) {
+            Some((_, error)) => Err(error),
+            None => Ok(()),
+        }
+    }
 
-            rayon::scope(|s| {
-                for task in &tasks {
-                    let init = init.clone();
-                    let fold_chunk = fold_chunk.clone();
-                    let partials = partials.clone();
-                    let partials_poisoned = partials_poisoned.clone();
-                    let views = views_ref;
-
-                    s.spawn(move |_| {
-                        let mut local = init();
-                        let mut read_views: SmallVec<[&[u8]; 8]> =
-                            SmallVec::with_capacity(views.n_reads);
-                        fold_reduce_task(
-                            views,
-                            query_ref,
-                            task,
-                            &mut local,
-                            &*fold_chunk,
-                            &mut read_views,
-                        );
-
-                        match partials.lock() {
-                            Ok(mut guard) => guard.push((archetype_order, task[0].ordinal, local)),
-                            Err(_) => partials_poisoned.store(true, Ordering::Release),
+    /// Folds every block into its own partial, in parallel, and combines the
+    /// partials in block order.
+    pub(crate) fn reduce<R: Send>(
+        &self,
+        init: impl Fn() -> R + Sync,
+        fold: impl Fn(&mut R, &[&[u8]], usize) + Sync,
+        combine: impl Fn(&mut R, R),
+    ) -> R {
+        let tasks = self.tasks();
+        let mut partials: Vec<Option<R>> = (0..self.blocks.len()).map(|_| None).collect();
+        let fold_block = |index: usize, slot: &mut Option<R>| {
+            let mut acc = init();
+            self.run_block(index, |_, rows| {
+                if let BlockRows::Contiguous { reads, .. } = rows {
+                    let len = self.blocks[index].hi - self.blocks[index].lo;
+                    fold(&mut acc, reads, len as usize);
+                }
+            });
+            *slot = Some(acc);
+        };
+        if tasks.len() <= 1 {
+            for (index, slot) in partials.iter_mut().enumerate() {
+                fold_block(index, slot);
+            }
+        } else {
+            let mut rest: &mut [Option<R>] = &mut partials;
+            let mut pieces = Vec::with_capacity(tasks.len());
+            for range in tasks {
+                let (head, tail) = std::mem::take(&mut rest).split_at_mut(range.len());
+                pieces.push((range.start, head));
+                rest = tail;
+            }
+            rayon::scope(|scope| {
+                for (start, piece) in pieces {
+                    let fold_block = &fold_block;
+                    scope.spawn(move |_| {
+                        for (offset, slot) in piece.iter_mut().enumerate() {
+                            fold_block(start + offset, slot);
                         }
                     });
                 }
             });
         }
-
-        drop(read_guards);
-    }
-
-    if partials_poisoned.load(Ordering::Acquire) {
-        return Err(ExecutionError::LockPoisoned {
-            what: "reduce partials",
-        });
-    }
-
-    let mut parts = partials.lock().map_err(|_| ExecutionError::LockPoisoned {
-        what: "reduce partials",
-    })?;
-    parts.sort_by_key(|(archetype_order, start, _)| (*archetype_order, *start));
-    let mut out = init();
-    for (_, _, p) in parts.drain(..) {
-        combine(&mut out, p);
-    }
-    Ok(out)
-}
-
-/// Folds every range in `task` into `local`, passing the range's row count
-/// as the fold's valid length.
-fn fold_reduce_task<R>(
-    views: &ChunkView,
-    query: &BuiltQuery,
-    task: &[WorkRange],
-    local: &mut R,
-    fold_chunk: &(impl Fn(&mut R, &[&[u8]], usize) + Send + Sync),
-    read_views: &mut SmallVec<[&[u8]; 8]>,
-) {
-    for range in task {
-        let rows = range.row_hi - range.row_lo;
-        read_views.clear();
-        let base = range.chunk * views.n_reads;
-        for i in 0..views.n_reads {
-            let (ptr, bytes) = views.read_ptrs[base + i];
-            let size = query.reads()[i].size();
-            debug_assert!(size > 0);
-            debug_assert_eq!(bytes, views.chunk_lens[range.chunk] * size);
-            unsafe {
-                read_views.push(std::slice::from_raw_parts(
-                    ptr.add(range.row_lo * size),
-                    rows * size,
-                ));
-            }
+        let mut out = init();
+        for partial in partials.into_iter().flatten() {
+            combine(&mut out, partial);
         }
-        fold_chunk(local, read_views, rows);
+        out
     }
 }
 
-fn lock_columns<'a>(
-    archetype: &'a Archetype,
-    query: &BuiltQuery,
-) -> Result<(Vec<ReadGuard<'a>>, Vec<WriteGuard<'a>>), ExecutionError> {
-    let mut lock_order: Vec<(ComponentID, bool)> =
-        Vec::with_capacity(query.read_ids().len() + query.write_ids().len());
-    for &cid in query.read_ids() {
-        lock_order.push((cid, false));
-    }
-    for &cid in query.write_ids() {
-        lock_order.push((cid, true));
-    }
-    lock_order.sort_unstable_by_key(|(cid, _)| *cid);
-    lock_order.dedup_by_key(|(cid, _)| *cid);
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    let mut read_guards: Vec<ReadGuard<'a>> = Vec::new();
-    let mut write_guards: Vec<WriteGuard<'a>> = Vec::new();
-
-    for (cid, is_write) in &lock_order {
-        let locked = archetype
-            .component_locked(*cid)
-            .ok_or(ExecutionError::MissingComponent { component_id: *cid })?;
-        if *is_write {
-            let g = locked.write().map_err(|_| ExecutionError::LockPoisoned {
-                what: "component column (write)",
-            })?;
-            write_guards.push((*cid, g));
-        } else {
-            let g = locked.read().map_err(|_| ExecutionError::LockPoisoned {
-                what: "component column (read)",
-            })?;
-            read_guards.push((*cid, g));
+    fn view(lens: &[usize]) -> View {
+        View {
+            archetype_id: 0,
+            chunk_lens: lens.iter().copied().collect(),
+            reads: Vec::new(),
+            writes: Vec::new(),
+            entities: Vec::new(),
+            permutations: Vec::new(),
+            #[cfg(feature = "gpu")]
+            dirty: Vec::new(),
         }
     }
 
-    Ok((read_guards, write_guards))
-}
-
-fn build_chunk_view(
-    archetype: &Archetype,
-    query: &BuiltQuery,
-    read_guards: &[ReadGuard<'_>],
-    write_guards: &mut [WriteGuard<'_>],
-) -> Result<ChunkView, ExecutionError> {
-    let chunk_count = archetype
-        .chunk_count()
-        .map_err(|_| ExecutionError::InternalExecutionError)?;
-    let chunk_lens = collect_chunk_lens(archetype, chunk_count)?;
-
-    let n_reads = query.read_ids().len();
-    let n_writes = query.write_ids().len();
-
-    let mut read_ptrs: Vec<(*const u8, usize)> = Vec::with_capacity(chunk_count * n_reads);
-    let mut write_ptrs: Vec<(*mut u8, usize)> = Vec::with_capacity(chunk_count * n_writes);
-
-    for (chunk, len) in chunk_lens.iter().copied().enumerate() {
-        let chunk_id = chunk as ChunkID;
-
-        if len == 0 {
-            for _ in 0..n_reads {
-                read_ptrs.push((std::ptr::null(), 0));
-            }
-            for _ in 0..n_writes {
-                write_ptrs.push((std::ptr::null_mut(), 0));
-            }
-            continue;
-        }
-
-        collect_read_ptrs_by_id(read_guards, query.read_ids(), chunk_id, len, &mut read_ptrs)?;
-
-        for &cid in query.write_ids() {
-            let (_, g) = write_guards
-                .iter_mut()
-                .find(|(id, _)| *id == cid)
-                .ok_or(ExecutionError::InternalExecutionError)?;
-            let (ptr, bytes) = g
-                .chunk_bytes_mut(chunk_id, len)
-                .ok_or(ExecutionError::InternalExecutionError)?;
-            write_ptrs.push((ptr, bytes));
+    #[test]
+    fn blocks_depend_only_on_the_data() {
+        let views = [view(&[CHUNK_CAP, 5000]), view(&[10])];
+        let blocks = plan_blocks(&views, ActivationContext::default());
+        assert_eq!(blocks.len(), CHUNK_CAP / REDUCTION_BLOCK_ROWS + 3 + 1);
+        let rows: usize = blocks.iter().map(|b| (b.hi - b.lo) as usize).sum();
+        assert_eq!(rows, CHUNK_CAP + 5010);
+        for threads in [1, 2, 3, 8, 64] {
+            let tasks = pack(&blocks, threads);
+            let covered: Vec<usize> = tasks.iter().flat_map(|r| r.clone()).collect();
+            assert_eq!(covered, (0..blocks.len()).collect::<Vec<_>>());
         }
     }
 
-    Ok(ChunkView {
-        chunk_lens,
-        n_reads,
-        n_writes,
-        read_ptrs,
-        write_ptrs,
-    })
-}
-
-fn collect_chunk_lens(
-    archetype: &Archetype,
-    chunk_count: usize,
-) -> Result<Vec<usize>, ExecutionError> {
-    let mut chunk_lens = Vec::with_capacity(chunk_count);
-    for c in 0..chunk_count {
-        let len = archetype
-            .chunk_valid_length(c)
-            .map_err(|_| ExecutionError::InternalExecutionError)?;
-        chunk_lens.push(len);
-    }
-    Ok(chunk_lens)
-}
-
-fn collect_read_ptrs_by_id(
-    guards: &[ReadGuard<'_>],
-    declaration_order: &[ComponentID],
-    chunk_id: ChunkID,
-    len: usize,
-    out: &mut Vec<(*const u8, usize)>,
-) -> Result<(), ExecutionError> {
-    for &cid in declaration_order {
-        let (_, g) = guards
-            .iter()
-            .find(|(id, _)| *id == cid)
-            .ok_or(ExecutionError::InternalExecutionError)?;
-        let (ptr, bytes) = g
-            .chunk_bytes(chunk_id, len)
-            .ok_or(ExecutionError::InternalExecutionError)?;
-        out.push((ptr, bytes));
-    }
-    Ok(())
-}
-
-fn run_chunks(
-    views: &ChunkView,
-    query: &BuiltQuery,
-    archetype_id: crate::engine::types::ArchetypeID,
-    activation: ActivationContext,
-    f: &(impl Fn(&[&[u8]], &mut [&mut [u8]]) + Send + Sync),
-    #[cfg(feature = "gpu")] dirty_entries: &[Arc<Entry>],
-) {
-    let threads = rayon::current_num_threads().max(1);
-    let tasks = plan_work_tasks(&views.chunk_lens, threads, activation, archetype_id);
-
-    rayon::scope(|s| {
-        for task in &tasks {
-            s.spawn(move |_| {
-                let mut read_views: SmallVec<[&[u8]; 8]> = SmallVec::new();
-                let mut write_views: SmallVec<[&mut [u8]; 8]> = SmallVec::new();
-
-                for range in task {
-                    #[cfg(feature = "gpu")]
-                    mark_dirty_entries(dirty_entries, range.chunk);
-
-                    read_views.clear();
-                    write_views.clear();
-                    match activation.order {
-                        ActivationOrder::ShuffleFull => {
-                            // The shuffle covers the whole chunk so results
-                            // are independent of how the chunk was ranged;
-                            // this task visits its slice of that order.
-                            let len = views.chunk_lens[range.chunk];
-                            let rows = row_order(len, activation, archetype_id, range.chunk);
-                            for &row in &rows[range.row_lo..range.row_hi] {
-                                read_views.clear();
-                                write_views.clear();
-                                fill_row_slices(
-                                    views,
-                                    query,
-                                    range.chunk,
-                                    row,
-                                    &mut read_views,
-                                    &mut write_views,
-                                );
-                                f(&read_views, &mut write_views);
-                            }
-                        }
-                        ActivationOrder::Sequential | ActivationOrder::ShuffleChunks => {
-                            fill_range_slices(
-                                views,
-                                query,
-                                range,
-                                &mut read_views,
-                                &mut write_views,
-                            );
-                            f(&read_views, &mut write_views);
-                        }
-                    }
-                }
-            });
-        }
-    });
-}
-
-fn run_chunks_entity(
-    views: &ChunkView,
-    entity_chunks: &[Vec<Entity>],
-    query: &BuiltQuery,
-    archetype_id: crate::engine::types::ArchetypeID,
-    activation: ActivationContext,
-    f: &(impl Fn(&[Entity], &[&[u8]], &mut [&mut [u8]]) + Send + Sync),
-    #[cfg(feature = "gpu")] dirty_entries: &[Arc<Entry>],
-) {
-    let threads = rayon::current_num_threads().max(1);
-    let tasks = plan_work_tasks(&views.chunk_lens, threads, activation, archetype_id);
-
-    rayon::scope(|s| {
-        for task in &tasks {
-            s.spawn(move |_| {
-                let mut row_entities: SmallVec<[Entity; 1]> = SmallVec::new();
-                let mut read_views: SmallVec<[&[u8]; 8]> = SmallVec::new();
-                let mut write_views: SmallVec<[&mut [u8]; 8]> = SmallVec::new();
-
-                for range in task {
-                    #[cfg(feature = "gpu")]
-                    mark_dirty_entries(dirty_entries, range.chunk);
-
-                    read_views.clear();
-                    write_views.clear();
-                    match activation.order {
-                        ActivationOrder::ShuffleFull => {
-                            let len = views.chunk_lens[range.chunk];
-                            let rows = row_order(len, activation, archetype_id, range.chunk);
-                            for &row in &rows[range.row_lo..range.row_hi] {
-                                row_entities.clear();
-                                row_entities.push(entity_chunks[range.chunk][row]);
-                                read_views.clear();
-                                write_views.clear();
-                                fill_row_slices(
-                                    views,
-                                    query,
-                                    range.chunk,
-                                    row,
-                                    &mut read_views,
-                                    &mut write_views,
-                                );
-                                f(&row_entities, &read_views, &mut write_views);
-                            }
-                        }
-                        ActivationOrder::Sequential | ActivationOrder::ShuffleChunks => {
-                            fill_range_slices(
-                                views,
-                                query,
-                                range,
-                                &mut read_views,
-                                &mut write_views,
-                            );
-                            f(
-                                &entity_chunks[range.chunk][range.row_lo..range.row_hi],
-                                &read_views,
-                                &mut write_views,
-                            );
-                        }
-                    }
-                }
-            });
-        }
-    });
-}
-
-// Keep the hot-path helper flat: grouping these parameters obscures the two
-// closure shapes and the GPU-only dirty-tracking slice.
-#[allow(clippy::too_many_arguments)]
-fn run_chunks_fallible(
-    views: &ChunkView,
-    query: &BuiltQuery,
-    archetype_id: crate::engine::types::ArchetypeID,
-    activation: ActivationContext,
-    f: &(impl Fn(&[&[u8]], &mut [&mut [u8]]) -> ECSResult<()> + Send + Sync),
-    abort: &Arc<AtomicBool>,
-    err: &Arc<Mutex<Option<(usize, ECSError)>>>,
-    #[cfg(feature = "gpu")] dirty_entries: &[Arc<Entry>],
-) {
-    let threads = rayon::current_num_threads().max(1);
-    let tasks = plan_work_tasks(&views.chunk_lens, threads, activation, archetype_id);
-
-    rayon::scope(|s| {
-        for task in &tasks {
-            let abort = Arc::clone(abort);
-            let err = Arc::clone(err);
-
-            s.spawn(move |_| {
-                let mut read_views: SmallVec<[&[u8]; 8]> = SmallVec::new();
-                let mut write_views: SmallVec<[&mut [u8]; 8]> = SmallVec::new();
-
-                for range in task {
-                    let ordinal = range.ordinal;
-                    if abort.load(Ordering::Acquire) {
-                        let latched = err
-                            .lock()
-                            .map(|g| g.as_ref().map(|(c, _)| *c))
-                            .unwrap_or(None);
-                        if latched.is_some_and(|c| c <= ordinal) {
-                            return;
-                        }
-                    }
-
-                    #[cfg(feature = "gpu")]
-                    mark_dirty_entries(dirty_entries, range.chunk);
-
-                    read_views.clear();
-                    write_views.clear();
-                    match activation.order {
-                        ActivationOrder::ShuffleFull => {
-                            let len = views.chunk_lens[range.chunk];
-                            let rows = row_order(len, activation, archetype_id, range.chunk);
-                            for &row in &rows[range.row_lo..range.row_hi] {
-                                read_views.clear();
-                                write_views.clear();
-                                fill_row_slices(
-                                    views,
-                                    query,
-                                    range.chunk,
-                                    row,
-                                    &mut read_views,
-                                    &mut write_views,
-                                );
-                                if let Err(e) = f(&read_views, &mut write_views) {
-                                    latch_iteration_error(&err, ordinal, e);
-                                    abort.store(true, Ordering::Release);
-                                    return;
-                                }
-                            }
-                        }
-                        ActivationOrder::Sequential | ActivationOrder::ShuffleChunks => {
-                            fill_range_slices(
-                                views,
-                                query,
-                                range,
-                                &mut read_views,
-                                &mut write_views,
-                            );
-
-                            if let Err(e) = f(&read_views, &mut write_views) {
-                                latch_iteration_error(&err, ordinal, e);
-                                abort.store(true, Ordering::Release);
-                                return;
-                            }
-                        }
-                    }
-                }
-            });
-        }
-    });
-}
-
-// Keep the hot-path helper flat: grouping these parameters obscures the two
-// closure shapes and the GPU-only dirty-tracking slice.
-#[allow(clippy::too_many_arguments)]
-fn run_chunks_entity_fallible(
-    views: &ChunkView,
-    entity_chunks: &[Vec<Entity>],
-    query: &BuiltQuery,
-    archetype_id: crate::engine::types::ArchetypeID,
-    activation: ActivationContext,
-    f: &(impl Fn(&[Entity], &[&[u8]], &mut [&mut [u8]]) -> ECSResult<()> + Send + Sync),
-    abort: &Arc<AtomicBool>,
-    err: &Arc<Mutex<Option<(usize, ECSError)>>>,
-    #[cfg(feature = "gpu")] dirty_entries: &[Arc<Entry>],
-) {
-    let threads = rayon::current_num_threads().max(1);
-    let tasks = plan_work_tasks(&views.chunk_lens, threads, activation, archetype_id);
-
-    rayon::scope(|s| {
-        for task in &tasks {
-            let abort = Arc::clone(abort);
-            let err = Arc::clone(err);
-
-            s.spawn(move |_| {
-                let mut row_entities: SmallVec<[Entity; 1]> = SmallVec::new();
-                let mut read_views: SmallVec<[&[u8]; 8]> = SmallVec::new();
-                let mut write_views: SmallVec<[&mut [u8]; 8]> = SmallVec::new();
-
-                for range in task {
-                    let ordinal = range.ordinal;
-                    if abort.load(Ordering::Acquire) {
-                        let latched = err
-                            .lock()
-                            .map(|g| g.as_ref().map(|(c, _)| *c))
-                            .unwrap_or(None);
-                        if latched.is_some_and(|c| c <= ordinal) {
-                            return;
-                        }
-                    }
-
-                    #[cfg(feature = "gpu")]
-                    mark_dirty_entries(dirty_entries, range.chunk);
-
-                    read_views.clear();
-                    write_views.clear();
-                    match activation.order {
-                        ActivationOrder::ShuffleFull => {
-                            let len = views.chunk_lens[range.chunk];
-                            let rows = row_order(len, activation, archetype_id, range.chunk);
-                            for &row in &rows[range.row_lo..range.row_hi] {
-                                row_entities.clear();
-                                row_entities.push(entity_chunks[range.chunk][row]);
-                                read_views.clear();
-                                write_views.clear();
-                                fill_row_slices(
-                                    views,
-                                    query,
-                                    range.chunk,
-                                    row,
-                                    &mut read_views,
-                                    &mut write_views,
-                                );
-                                if let Err(e) = f(&row_entities, &read_views, &mut write_views) {
-                                    latch_iteration_error(&err, ordinal, e);
-                                    abort.store(true, Ordering::Release);
-                                    return;
-                                }
-                            }
-                        }
-                        ActivationOrder::Sequential | ActivationOrder::ShuffleChunks => {
-                            fill_range_slices(
-                                views,
-                                query,
-                                range,
-                                &mut read_views,
-                                &mut write_views,
-                            );
-
-                            if let Err(e) = f(
-                                &entity_chunks[range.chunk][range.row_lo..range.row_hi],
-                                &read_views,
-                                &mut write_views,
-                            ) {
-                                latch_iteration_error(&err, ordinal, e);
-                                abort.store(true, Ordering::Release);
-                                return;
-                            }
-                        }
-                    }
-                }
-            });
-        }
-    });
-}
-
-#[cfg(feature = "gpu")]
-fn resolve_dirty_entries(
-    archetype: &Archetype,
-    query: &BuiltQuery,
-    chunk_count: usize,
-    dirty_chunks: &DirtyChunks,
-) -> Vec<Arc<Entry>> {
-    query
-        .write_ids()
-        .iter()
-        .map(|&component_id| {
-            dirty_chunks.resolve_entry(archetype.archetype_id(), component_id, chunk_count)
-        })
-        .collect()
-}
-
-#[cfg(feature = "gpu")]
-fn mark_dirty_entries(entries: &[Arc<Entry>], chunk: usize) {
-    for entry in entries {
-        entry.mark_dirty(chunk);
-    }
-}
-
-fn chunk_order(
-    chunk_count: usize,
-    activation: ActivationContext,
-    archetype_id: crate::engine::types::ArchetypeID,
-) -> Vec<usize> {
-    let mut chunks: Vec<usize> = (0..chunk_count).collect();
-    if activation.order == ActivationOrder::ShuffleChunks {
-        let seed = activation_seed(activation, archetype_id, 0);
-        shuffle_with_seed(&mut chunks, seed);
-    }
-    chunks
-}
-
-fn row_order(
-    len: usize,
-    activation: ActivationContext,
-    archetype_id: crate::engine::types::ArchetypeID,
-    chunk: usize,
-) -> Vec<usize> {
-    let mut rows: Vec<usize> = (0..len).collect();
-    let seed = activation_seed(activation, archetype_id, chunk as u64);
-    shuffle_with_seed(&mut rows, seed);
-    rows
-}
-
-fn activation_seed(
-    activation: ActivationContext,
-    archetype_id: crate::engine::types::ArchetypeID,
-    salt: u64,
-) -> u64 {
-    splitmix64(
-        activation.seed
-            ^ ((activation.system_id as u64) << 32)
-            ^ ((archetype_id as u64) << 16)
-            ^ salt,
-    )
-}
-
-fn shuffle_with_seed(values: &mut [usize], seed: u64) {
-    if values.len() <= 1 {
-        return;
-    }
-    for i in (1..values.len()).rev() {
-        let r = splitmix64(seed ^ i as u64);
-        let j = (r as usize) % (i + 1);
-        values.swap(i, j);
-    }
-}
-
-fn latch_iteration_error(
-    err: &Arc<Mutex<Option<(usize, ECSError)>>>,
-    ordinal: usize,
-    error: ECSError,
-) {
-    if let Ok(mut guard) = err.lock() {
-        let take = match guard.as_ref() {
-            Some((existing_ordinal, _)) => ordinal < *existing_ordinal,
-            None => true,
+    #[test]
+    fn seeds_do_not_collide_across_archetype_and_chunk() {
+        let activation = ActivationContext::default();
+        assert_ne!(
+            activation_seed(activation, 1, 0),
+            activation_seed(activation, 0, 65_536)
+        );
+        let later = ActivationContext {
+            tick: 1,
+            ..activation
         };
-        if take {
-            *guard = Some((ordinal, error));
-        }
-    }
-}
-
-/// Pushes byte views covering `range`'s rows of each queried column.
-///
-/// A whole chunk is simply the range `0..chunk_len`. Sub-chunk ranges from
-/// [`plan_work_tasks`] produce disjoint sub-slices of the same chunk, so two
-/// tasks may safely hold mutable views into one chunk concurrently.
-fn fill_range_slices<'a>(
-    views: &ChunkView,
-    query: &BuiltQuery,
-    range: &WorkRange,
-    read_views: &mut SmallVec<[&'a [u8]; 8]>,
-    write_views: &mut SmallVec<[&'a mut [u8]; 8]>,
-) {
-    let rows = range.row_hi - range.row_lo;
-
-    let rbase = range.chunk * views.n_reads;
-    for i in 0..views.n_reads {
-        let (ptr, bytes) = views.read_ptrs[rbase + i];
-        let size = query.reads()[i].size();
-        debug_assert!(size > 0);
-        debug_assert_eq!(bytes, views.chunk_lens[range.chunk] * size);
-        debug_assert!(range.row_hi * size <= bytes);
-        unsafe {
-            read_views.push(std::slice::from_raw_parts(
-                ptr.add(range.row_lo * size),
-                rows * size,
-            ));
-        }
+        assert_ne!(
+            activation_seed(activation, 0, 0),
+            activation_seed(later, 0, 0)
+        );
     }
 
-    let wbase = range.chunk * views.n_writes;
-    for i in 0..views.n_writes {
-        let (ptr, bytes) = views.write_ptrs[wbase + i];
-        let size = query.writes()[i].size();
-        debug_assert!(size > 0);
-        debug_assert_eq!(bytes, views.chunk_lens[range.chunk] * size);
-        debug_assert!(range.row_hi * size <= bytes);
-        unsafe {
-            write_views.push(std::slice::from_raw_parts_mut(
-                ptr.add(range.row_lo * size),
-                rows * size,
-            ));
-        }
-    }
-}
-
-fn fill_row_slices<'a>(
-    views: &ChunkView,
-    query: &BuiltQuery,
-    chunk: usize,
-    row: usize,
-    read_views: &mut SmallVec<[&'a [u8]; 8]>,
-    write_views: &mut SmallVec<[&'a mut [u8]; 8]>,
-) {
-    let rbase = chunk * views.n_reads;
-    for i in 0..views.n_reads {
-        let (ptr, bytes) = views.read_ptrs[rbase + i];
-        let size = query.reads()[i].size();
-        debug_assert!(size > 0);
-        debug_assert_eq!(bytes, views.chunk_lens[chunk] * size);
-        unsafe {
-            read_views.push(std::slice::from_raw_parts(ptr.add(row * size), size));
-        }
-    }
-
-    let wbase = chunk * views.n_writes;
-    for i in 0..views.n_writes {
-        let (ptr, bytes) = views.write_ptrs[wbase + i];
-        let size = query.writes()[i].size();
-        debug_assert!(size > 0);
-        debug_assert_eq!(bytes, views.chunk_lens[chunk] * size);
-        unsafe {
-            write_views.push(std::slice::from_raw_parts_mut(ptr.add(row * size), size));
-        }
+    #[test]
+    fn shuffle_is_a_permutation() {
+        let mut values: Vec<u32> = (0..1000).collect();
+        shuffle(&mut values, 42);
+        let mut sorted = values.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..1000).collect::<Vec<_>>());
+        assert_ne!(values, sorted);
     }
 }

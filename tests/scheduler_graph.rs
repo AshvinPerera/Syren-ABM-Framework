@@ -332,7 +332,7 @@ fn first_visit_error(order: ActivationOrder, seed: u64, n: usize) -> u32 {
     access.read.set(visit_id);
     let mut scheduler = Scheduler::new();
     scheduler.add_system(FirstVisitErrorSystem { access });
-    scheduler.seed(seed);
+    scheduler.set_seed(seed);
     scheduler.set_activation_order(77, order);
 
     let err = world.run(&mut scheduler).unwrap_err();
@@ -356,11 +356,13 @@ fn activation_order_is_deterministic_for_fixed_seed_and_changes_with_seed() {
 #[test]
 fn sequential_and_shuffled_activation_visit_different_first_work() {
     let sequential = first_visit_error(ActivationOrder::Sequential, 0, CHUNK_CAP + 1);
-    let shuffled_chunks = first_visit_error(ActivationOrder::ShuffleChunks, 2, CHUNK_CAP + 1);
     let shuffled_rows = first_visit_error(ActivationOrder::ShuffleFull, 7, 64);
 
     assert_eq!(sequential, 0);
-    assert_ne!(shuffled_chunks, sequential);
+    // With two chunks, a given seed keeps the identity order half the time.
+    assert!((1..32).any(|seed| {
+        first_visit_error(ActivationOrder::ShuffleChunks, seed, CHUNK_CAP + 1) != sequential
+    }));
     assert_ne!(shuffled_rows, sequential);
 }
 
@@ -657,4 +659,218 @@ fn from_queries_channels_order_producer_before_consumer() {
 
     world.run(&mut scheduler).unwrap();
     assert_eq!(*log.lock().unwrap(), vec![5, 4]);
+}
+
+/// Runs one system declared to read `DerivedA` that writes `DerivedB`.
+fn run_undeclared_writer(allow: bool) -> ECSResult<()> {
+    let (world, registry, a_id) = derived_fixture();
+    let mut bundle = Bundle::new();
+    bundle.insert(a_id, DerivedA(1));
+    bundle.insert(
+        registry.read().unwrap().id_of::<DerivedB>().unwrap(),
+        DerivedB(2),
+    );
+    world.world_ref().defer(Command::Spawn { bundle }).unwrap();
+    world.apply_deferred_commands().unwrap();
+
+    let write_b = QueryBuilder::with_registry(registry)
+        .write::<DerivedB>()
+        .unwrap()
+        .build()
+        .unwrap();
+    let mut access = AccessSets::default();
+    access.read.set(a_id);
+    let mut scheduler = Scheduler::new();
+    scheduler.add_system(FnSystem::new(4, "sneaky", access, move |ecs| {
+        ecs.for_each_w1(write_b.clone(), |b: &mut DerivedB| b.0 += 1)
+    }));
+    scheduler.allow_undeclared_access(allow);
+    world.run(&mut scheduler)
+}
+
+#[test]
+fn undeclared_component_access_is_rejected_unless_allowed() {
+    match run_undeclared_writer(false) {
+        Err(ECSError::Execute(ExecutionError::UndeclaredAccess {
+            system_id: 4,
+            kind: syren::AccessKind::Write,
+            ..
+        })) => {}
+        other => panic!("expected UndeclaredAccess, got {other:?}"),
+    }
+    run_undeclared_writer(true).unwrap();
+}
+
+#[test]
+fn structural_mutation_inside_a_query_fails_fast_and_nested_reads_work() {
+    let (world, registry, a_id) = derived_fixture();
+    let mut bundle = Bundle::new();
+    bundle.insert(a_id, DerivedA(5));
+    world.world_ref().defer(Command::Spawn { bundle }).unwrap();
+    let entity = world.apply_deferred_commands().unwrap().spawned[0].entity;
+    let read_a = QueryBuilder::with_registry(registry)
+        .read::<DerivedA>()
+        .unwrap()
+        .build()
+        .unwrap();
+    let ecs = world.world_ref();
+    ecs.for_each_r1(read_a, |a: &DerivedA| {
+        // A nested read on the query's thread reuses the held phase.
+        let again: DerivedA = ecs.read_entity_component(entity, a_id).unwrap();
+        assert_eq!(again.0, a.0);
+        // A structural change cannot start while the query runs.
+        assert!(matches!(
+            ecs.with_exclusive(|_| Ok(())),
+            Err(ECSError::Execute(
+                ExecutionError::StructuralMutationDuringIteration
+            ))
+        ));
+        assert!(world.apply_deferred_commands().is_err());
+    })
+    .unwrap();
+}
+
+/// Random graphs: packing invariants hold for every plan the scheduler
+/// accepts.
+#[test]
+fn packed_plans_respect_conflicts_channels_and_finalisation() {
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = move |n: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % n
+    };
+    let mut accepted = 0;
+    for _ in 0..300 {
+        let n = 3 + next(10) as usize;
+        let mut accesses: Vec<AccessSets> = Vec::new();
+        let mut scheduler = Scheduler::new();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        for id in 0..n {
+            let mut access = AccessSets::default();
+            for c in 0..4u16 {
+                match next(4) {
+                    0 => access.read.set(c),
+                    1 => access.write.set(c),
+                    _ => {}
+                }
+            }
+            for ch in 0..3u32 {
+                match next(5) {
+                    0 => access.produces.insert(ch),
+                    1 => access.consumes.insert(ch),
+                    _ => {}
+                }
+            }
+            scheduler.add_system(LogSystem::new(
+                id as SystemID,
+                access.clone(),
+                Arc::clone(&log),
+            ));
+            accesses.push(access);
+        }
+        let mut explicit: Vec<(usize, usize)> = Vec::new();
+        if next(3) == 0 {
+            let (a, b) = (next(n as u64) as usize, next(n as u64) as usize);
+            if a != b {
+                scheduler.add_ordering(a as SystemID, b as SystemID);
+                explicit.push((b, a));
+            }
+        }
+        if scheduler.try_rebuild().is_err() {
+            continue;
+        }
+        accepted += 1;
+        let plan = scheduler.plan();
+        let mut stage_of = vec![usize::MAX; n];
+        for (i, stage) in plan.iter().enumerate() {
+            for &s in stage.system_indices() {
+                stage_of[s] = i;
+            }
+        }
+        assert!(stage_of.iter().all(|&s| s != usize::MAX));
+        let boundary_between = |a: usize, b: usize| (a + 1..b).any(|i| plan[i].is_boundary());
+        // The documented order graph: channel and explicit edges, then
+        // conflicting pairs in id order unless already ordered the other way.
+        let mut forced = vec![vec![false; n]; n];
+        for a in 0..n {
+            for b in 0..n {
+                forced[a][b] = a != b
+                    && (accesses[a].produces.intersects(&accesses[b].consumes)
+                        || explicit.contains(&(a, b)));
+            }
+        }
+        let close = |m: &mut Vec<Vec<bool>>| {
+            for k in 0..n {
+                for a in 0..n {
+                    for b in 0..n {
+                        if m[a][k] && m[k][b] {
+                            m[a][b] = true;
+                        }
+                    }
+                }
+            }
+        };
+        close(&mut forced);
+        for a in 0..n {
+            for b in (a + 1)..n {
+                if accesses[a].component_conflict(&accesses[b]) && !forced[b][a] {
+                    forced[a][b] = true;
+                    close(&mut forced);
+                }
+            }
+        }
+        for a in 0..n {
+            for b in 0..n {
+                if forced[a][b] {
+                    assert!(stage_of[a] < stage_of[b], "plan violates the order graph");
+                }
+            }
+        }
+        for a in 0..n {
+            for b in 0..n {
+                if a == b {
+                    continue;
+                }
+                let conflict = accesses[a].component_conflict(&accesses[b]);
+                if conflict {
+                    assert_ne!(
+                        stage_of[a], stage_of[b],
+                        "conflicting systems share a stage"
+                    );
+                }
+                if accesses[a].produces.intersects(&accesses[b].consumes) {
+                    assert!(
+                        stage_of[a] < stage_of[b] && boundary_between(stage_of[a], stage_of[b])
+                    );
+                }
+            }
+            for &(dep, dependent) in &explicit {
+                assert!(boundary_between(stage_of[dep], stage_of[dependent]));
+            }
+        }
+        for ch in 0..3u32 {
+            let producers: Vec<usize> = (0..n)
+                .filter(|&i| accesses[i].produces.contains(ch))
+                .collect();
+            let consumers: Vec<usize> = (0..n)
+                .filter(|&i| accesses[i].consumes.contains(ch))
+                .collect();
+            let finalised: Vec<usize> = (0..plan.len())
+                .filter(|&i| plan[i].finalised_channels().contains(&ch))
+                .collect();
+            if producers.is_empty() {
+                assert!(finalised.is_empty());
+                continue;
+            }
+            assert_eq!(finalised.len(), 1, "channel finalised once");
+            let last_producer = producers.iter().map(|&p| stage_of[p]).max().unwrap();
+            assert!(finalised[0] > last_producer);
+            if let Some(first_consumer) = consumers.iter().map(|&c| stage_of[c]).min() {
+                assert!(finalised[0] < first_consumer);
+            }
+        }
+    }
+    assert!(accepted > 100);
 }

@@ -1,6 +1,6 @@
 ﻿//! Reduction primitives for global ECS observations.
 //!
-//! This module defines **pure, thread-local accumulator types** intended for
+//! This module defines **pure accumulator types** intended for
 //! use with the ECS reduction APIs (e.g. [`crate::ECSReference::reduce_abstraction`]
 //! and [`crate::ECSReference::reduce_read`]).
 //!
@@ -18,17 +18,17 @@
 //! ## Execution model
 //! A reduction proceeds in two phases:
 //!
-//! 1. **Parallel accumulation**
-//!    * Each worker thread processes a disjoint subset of archetype chunks.
-//!    * Each thread maintains its own accumulator value.
+//! 1. **Block accumulation**
+//!    * The matched rows are divided into fixed blocks whose boundaries depend
+//!      only on the data.
+//!    * Every block starts from a fresh accumulator and folds its rows in
+//!      storage order, whatever the system's activation order is.
 //!
-//! 2. **Deterministic combination**
-//!    * Thread-local accumulators are merged using an associative `combine`
-//!      operation.
-//!    * Combination order is deterministic and independent of thread count.
+//! 2. **Ordered combination**
+//!    * Block accumulators are combined one after the other in block order.
 //!
-//! This model scales efficiently on multicore CPUs and maps directly to
-//! GPU-style block reductions.
+//! Threads only decide where a block is folded, so the result - including the
+//! bits of a floating-point sum - is the same at any thread count.
 //!
 //! ## Design principles
 //! The accumulator types in this module are intentionally:

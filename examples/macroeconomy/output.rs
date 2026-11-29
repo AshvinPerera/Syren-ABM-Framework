@@ -113,6 +113,16 @@ pub const AGGREGATE_COLUMNS: &[&str] = &[
     "d_hcap",
     "d_gov",
     "d_exp",
+    "nfa_firms",
+    "nfa_households",
+    "nfa_banks",
+    "nfa_gov",
+    "nfa_cb",
+    "nfa_row",
+    "nfa_sum",
+    "nfa_residual",
+    "gov_cons_real",
+    "mort_discharged",
 ];
 
 /// Columns of the per-firm trace written to `trace_firms.csv`.
@@ -189,7 +199,7 @@ pub fn headline_row(state: &MacroEnvironment) -> String {
 pub fn aggregate_row(state: &MacroEnvironment) -> String {
     let a = &state.audit;
     format!(
-        "{},{:.4},{:.6},{:.6},{:.6},{:.6},{},{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{},{:.4},{:.4},{:.4},{:.4},{:.4},{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.6},{:.4},{:.4},{:.4},{:.4},{},{},{:.5},{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.6},{:.6},{:.6},{},{},{},{:.3},{:.3},{:.3},{:.3},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2}",
+        "{},{:.4},{:.6},{:.6},{:.6},{:.6},{},{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{},{:.4},{:.4},{:.4},{:.4},{:.4},{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.6},{:.4},{:.4},{:.4},{:.4},{},{},{:.5},{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.6},{:.6},{:.6},{},{},{},{:.3},{:.3},{:.3},{:.3},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2}",
         state.quarter,
         state.aggregates.production,
         state.aggregates.ppi,
@@ -261,6 +271,16 @@ pub fn aggregate_row(state: &MacroEnvironment) -> String {
         a.demand_household_capital,
         a.demand_government,
         a.demand_export,
+        a.nfa_firms,
+        a.nfa_households,
+        a.nfa_banks,
+        a.nfa_government,
+        a.nfa_central_bank,
+        a.nfa_row,
+        a.nfa_sum,
+        a.nfa_residual,
+        state.aggregates.government_consumption_real,
+        f64::from(a.mortgages_discharged_on_sale),
     )
 }
 

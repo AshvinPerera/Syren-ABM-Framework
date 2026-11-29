@@ -178,14 +178,8 @@ fn build_closed_market_model() -> (syren::model::Model, EconomyIds) {
             emit_access,
             move |ecs| {
                 let buffers = ecs.boundary::<MessageBufferSet>(message_boundary)?;
-                let rows = Arc::new(Mutex::new(Vec::<Household>::new()));
-                let rows_for_query = Arc::clone(&rows);
                 let q = ecs.query()?.read::<Household>()?.build()?;
-                ecs.for_each::<(Read<Household>,), _>(q, move |household| {
-                    rows_for_query.lock().unwrap().push(*household.0);
-                })?;
-
-                for household in rows.lock().unwrap().iter().copied() {
+                ecs.for_each_fallible::<(Read<Household>,), _>(q, |(household,)| {
                     if household.labor > 0 {
                         buffers.emit(
                             labor,
@@ -205,7 +199,8 @@ fn build_closed_market_model() -> (syren::model::Model, EconomyIds) {
                             },
                         )?;
                     }
-                }
+                    Ok(())
+                })?;
                 Ok(())
             },
         ))

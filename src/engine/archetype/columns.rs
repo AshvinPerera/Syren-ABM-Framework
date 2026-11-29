@@ -1,4 +1,4 @@
-﻿//! Archetype component management operations.
+//! Archetype component management operations.
 //!
 //! This module implements the component-level mutation methods on [`Archetype`],
 //! covering the full lifecycle of component attributes within an archetype:
@@ -140,11 +140,9 @@ impl Archetype {
             Ok(pos) => {
                 let (_, locked) = self.components.remove(pos);
                 self.signature.clear(component_id);
-                Ok(Some(
-                    locked
-                        .into_inner()
-                        .map_err(SpawnError::StoragePushFailedWith)?,
-                ))
+                Ok(Some(locked.into_inner().map_err(|e| {
+                    SpawnError::StoragePushFailedWith(Box::new(e))
+                })?))
             }
             Err(_) => Ok(None),
         }

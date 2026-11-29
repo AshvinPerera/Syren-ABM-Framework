@@ -2,18 +2,24 @@
 //!
 //! # Overview
 //!
-//! This module implements [`EntityShards`], a globally shared entity manager that
-//! partitions entity storage across multiple independent [`Shard`]s. Sharding
-//! reduces lock contention during concurrent spawning, despawning, and lookup by
-//! ensuring that operations on different shards never block one another.
+//! This module implements [`EntityShards`], the entity allocator of one world.
+//! Entity storage is partitioned into independent [`Shard`]s, each with its
+//! own index space of `2^INDEX_BITS` slots, so the shard count sets the
+//! world's entity capacity. Structural changes are applied by one thread at a
+//! time; sharding does not add parallelism.
+//!
+//! # Determinism
+//!
+//! Spawns are striped across shards deterministically (round-robin for single
+//! spawns, contiguous runs for batches), so the raw bits of every [`Entity`]
+//! depend only on the shard count and the command order. The shard count is
+//! part of a run's provenance: two runs reproduce each other's entity ids only
+//! with the same count. [`DEFAULT_SHARDS`] is a fixed constant, independent of
+//! the thread pool.
 //!
 //! # Architecture
 //!
-//! Each [`Shard`] owns a [`Mutex`]-protected [`Entities`] pool along with
-//! atomic counters that provide lock-free estimates of live entity count and
-//! free slot availability. These counters are intentionally approximate and
-//! used only for load-balancing heuristics - they are never relied upon for
-//! correctness.
+//! Each [`Shard`] owns a [`Mutex`]-protected [`Entities`] pool.
 //!
 //! # Entity Identity
 //!
@@ -23,9 +29,8 @@
 //!
 //! # Thread Safety
 //!
-//! All public methods on [`EntityShards`] are thread-safe. Shards synchronize
-//! independently via their internal mutexes, meaning concurrent operations on
-//! different shards proceed without contention.
+//! All public methods on [`EntityShards`] are thread-safe; each shard is
+//! synchronised by its own mutex.
 //!
 //! # Errors
 //!
@@ -38,7 +43,6 @@
 //!   panicking thread.
 
 use std::fmt;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use crate::engine::error::{ShardBoundsError, SpawnError};
@@ -48,64 +52,38 @@ use super::entities::Entities;
 use super::entity::Entity;
 use super::location::EntityLocation;
 
-/// Synchronization unit for entity storage.
+/// Number of shards used when a model does not configure its own.
 ///
-/// ## Purpose
-/// `Shard` groups a subset of entities together to reduce contention during
-/// concurrent spawning, despawning, and lookup operations.
-///
-/// ## Design
-/// - Entity data is protected by a `Mutex`.
-/// - Lightweight counters are maintained using atomics for load estimation.
-/// - Shards are independent and do not share entity indices.
+/// A fixed constant, so entity ids never depend on the thread count. With
+/// `INDEX_BITS = 22` it allows about 268 million live entities.
+pub const DEFAULT_SHARDS: usize = 64;
+
+/// One partition of the entity index space.
 ///
 /// ## Invariants
 /// - All entities stored in this shard have matching shard IDs.
-/// - Atomic counters are approximate and used only for heuristics.
 pub struct Shard {
     /// Entity pool protected by a mutex.
     pub(crate) entities: Mutex<Entities>,
-
-    /// Count of live entities in the shard.
-    pub(crate) live_entity_count: AtomicU32,
-
-    /// Approximate number of free entity slots.
-    pub(crate) approximate_free_store_length: AtomicU32,
 }
 
 impl Shard {
     fn new() -> Self {
         Self {
             entities: Mutex::new(Entities::default()),
-            live_entity_count: AtomicU32::new(0),
-            approximate_free_store_length: AtomicU32::new(0),
         }
-    }
-
-    /// Returns the approximate count of live entities in this shard.
-    #[allow(dead_code)]
-    #[inline]
-    pub fn live_count(&self) -> u32 {
-        self.live_entity_count.load(Ordering::Relaxed)
-    }
-
-    /// Returns the approximate number of free entity slots in this shard.
-    #[allow(dead_code)]
-    #[inline]
-    pub fn approximate_free_count(&self) -> u32 {
-        self.approximate_free_store_length.load(Ordering::Relaxed)
     }
 }
 
 /// Global sharded entity manager.
 ///
 /// ## Purpose
-/// Provides scalable entity allocation, destruction, and lookup by distributing
-/// entities across multiple independent shards.
+/// Allocates, destroys and locates entities, partitioning the index space
+/// across a fixed number of shards (see the module documentation).
 ///
 /// ## Design
-/// - Shards are selected explicitly or via load-balancing heuristics.
-/// - Public methods route operations to the appropriate shard.
+/// - The caller chooses the shard of each spawn; the world stripes spawns
+///   deterministically.
 /// - Entity handles encode shard identity directly.
 ///
 /// ## Invariants
@@ -145,15 +123,11 @@ impl EntityShards {
 
     /// Creates a new sharded entity manager.
     ///
-    /// ## Purpose
-    /// Initializes the global entity storage by partitioning entity management
-    /// across a fixed number of independent shards. Sharding reduces contention
-    /// during concurrent entity creation, destruction, and lookup.
-    ///
     /// ## Behaviour
-    /// - Allocates `n_shards` independent `Shard` instances.
-    /// - Each shard manages its own entity pool and metadata.
-    /// - Initializes internal counters used for future load-balancing heuristics.
+    /// - Allocates `n_shards` independent `Shard` instances, each with its own
+    ///   index space.
+    /// - The shard count is part of a run's provenance: entity ids are
+    ///   reproducible only for the same count.
     ///
     /// ## Errors
     /// Returns `SpawnError::InvalidShardCount` if:
@@ -163,7 +137,7 @@ impl EntityShards {
     ///
     /// ## Invariants
     /// - Shard identifiers encoded in `Entity` values are always in
-    ///   `[0, n_shards]`.
+    ///   `0..n_shards`.
     /// - All shards are fully initialized and independent.
     ///
     /// ## Notes
@@ -173,7 +147,7 @@ impl EntityShards {
         let max_shards = 1usize << SHARD_BITS;
         if n_shards == 0 || n_shards > max_shards {
             return Err(SpawnError::InvalidShardCount {
-                requested: n_shards as u16,
+                requested: n_shards,
                 max: max_shards as u16,
             });
         }
@@ -189,7 +163,6 @@ impl EntityShards {
     /// ## Behaviour
     /// - Validates shard bounds.
     /// - Allocates a new entity slot in the shard.
-    /// - Updates shard-level counters for load tracking.
     ///
     /// ## Errors
     /// - `ShardBounds` if the shard ID is invalid.
@@ -210,28 +183,8 @@ impl EntityShards {
             }));
         }
 
-        // Lock shard entities.
         let mut entities = self.lock_entities(shard_id)?;
-
-        let before_free = entities.free_store.len();
-        let entity = entities.spawn(shard_id, location)?;
-
-        // Update counters.
-        let shard = &self.shards[shard_id as usize];
-        shard.live_entity_count.fetch_add(1, Ordering::Relaxed);
-
-        if before_free > 0 {
-            shard
-                .approximate_free_store_length
-                .fetch_sub(1, Ordering::Relaxed);
-        } else {
-            let after_free = entities.free_store.len();
-            shard
-                .approximate_free_store_length
-                .fetch_add(after_free as u32, Ordering::Relaxed);
-        }
-
-        Ok(entity)
+        Ok(entities.spawn(shard_id, location)?)
     }
 
     /// Returns `true` if the entity is alive.
@@ -335,35 +288,20 @@ impl EntityShards {
         let mut shard_id: ShardID = 0;
         while offset < count {
             let run = per_shard.min(count - offset);
-            let result = {
-                let mut entities = self.lock_entities(shard_id)?;
-                let base = offset;
-                entities.spawn_many(shard_id, run, |k| location_for(base + k), &mut out)
-            };
-
-            match result {
-                Ok(()) => {
-                    let shard = &self.shards[shard_id as usize];
-                    shard
-                        .live_entity_count
-                        .fetch_add(run as u32, Ordering::Relaxed);
-                    let free_now = self
-                        .lock_entities(shard_id)
-                        .map(|entities| entities.free_store.len())
-                        .unwrap_or(0);
-                    shard
-                        .approximate_free_store_length
-                        .store(free_now as u32, Ordering::Relaxed);
+            let base = offset;
+            let result = self.lock_entities(shard_id).and_then(|mut entities| {
+                entities
+                    .spawn_many(shard_id, run, |k| location_for(base + k), &mut out)
+                    .map_err(SpawnError::Capacity)
+            });
+            if let Err(error) = result {
+                // Roll back everything the batch allocated so far, including
+                // when a shard lock could not be taken.
+                for entity in out.drain(..) {
+                    let _ = self.despawn(entity);
                 }
-                Err(error) => {
-                    // Roll back everything the batch allocated so far.
-                    for entity in out.drain(..) {
-                        let _ = self.despawn(entity);
-                    }
-                    return Err(SpawnError::Capacity(error));
-                }
+                return Err(error);
             }
-
             offset += run;
             shard_id += 1;
         }
@@ -404,10 +342,6 @@ impl EntityShards {
                         crate::engine::error::StaleEntityError,
                     ));
                 }
-                shard
-                    .approximate_free_store_length
-                    .fetch_add(1, Ordering::Relaxed);
-                shard.live_entity_count.fetch_sub(1, Ordering::Relaxed);
             }
         }
         Ok(())
@@ -471,14 +405,52 @@ impl EntityShards {
             .lock()
             .map_err(|_| SpawnError::ShardLockPoisoned)?;
 
-        if entities.despawn(entity) {
-            shard
-                .approximate_free_store_length
-                .fetch_add(1, Ordering::Relaxed);
-            shard.live_entity_count.fetch_sub(1, Ordering::Relaxed);
-            Ok(true)
-        } else {
-            Ok(false)
+        Ok(entities.despawn(entity))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn location(k: usize) -> EntityLocation {
+        EntityLocation {
+            archetype: 0,
+            chunk: 0,
+            row: k as u32,
         }
+    }
+
+    #[test]
+    fn a_batch_that_hits_a_poisoned_shard_allocates_nothing() {
+        let shards = EntityShards::new(3).unwrap();
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = shards.shards[2].entities.lock().unwrap();
+            panic!("poison shard 2");
+        }));
+        assert!(poisoned.is_err());
+        assert!(matches!(
+            shards.spawn_batch(9, location),
+            Err(SpawnError::ShardLockPoisoned)
+        ));
+        for shard in &shards.shards[..2] {
+            let pool = shard.entities.lock().unwrap();
+            assert!(!(0..3).any(|i| pool.is_alive(super::super::entity::make_entity(0, i, 0))));
+        }
+        assert!(shards.spawn_batch(2, location).is_ok());
+    }
+
+    #[test]
+    fn fresh_slots_are_allocated_in_ascending_index_order() {
+        let shards = EntityShards::new(1).unwrap();
+        let indices: Vec<u32> = (0..10)
+            .map(|k| shards.spawn_on(0, location(k)).unwrap().index())
+            .collect();
+        assert_eq!(indices, (0..10).collect::<Vec<_>>());
+        let batch = shards.spawn_batch(5, location).unwrap();
+        assert_eq!(
+            batch.iter().map(|e| e.index()).collect::<Vec<_>>(),
+            (10..15).collect::<Vec<_>>()
+        );
     }
 }

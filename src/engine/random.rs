@@ -25,7 +25,8 @@
 //!
 //! ```text
 //! // Inside a system, with `ctx = ecs.run_context()` captured *before*
-//! // entering a parallel for_each:
+//! // entering a parallel for_each. `to_raw()` includes the shard bits, so
+//! // draws reproduce for a fixed shard count (see `EntityShards`).
 //! let mut rng = DetRng::from_context(ctx, entity.to_raw());
 //! let draw = rng.next_f64();
 //! ```

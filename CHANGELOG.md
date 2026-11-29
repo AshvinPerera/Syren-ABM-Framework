@@ -1,5 +1,203 @@
 # Changelog
 
+## Unreleased (0.7.0)
+
+This release makes model results independent of the thread count in every
+mechanism the engine controls, closes several ways safe code could corrupt
+memory, and makes fragmented and structurally busy models much faster.
+**Trajectories change once** for most models (see *Results that change*);
+after this release they are bit-identical at any thread count.
+
+### Results that change
+
+Every change below alters trajectories of existing models, once. Re-check
+calibrated numbers after upgrading.
+
+- **Reductions** fold fixed blocks of 2048 rows and combine the block partials
+  in order, so a floating-point `Sum` differs in its low bits from earlier
+  releases but is now identical at any thread count.
+- **Deferred commands** are applied in the order of where they were issued
+  (system id, query, data block, program order) instead of arrival order;
+  commands of a query nested in another query's closure apply at that point
+  of the outer block. Spawn order, entity ids, and storage order change.
+- **Messages** are delivered in that same order instead of worker order.
+- **Default shard count.** `ModelBuilder` without `with_shards` uses the fixed
+  `DEFAULT_SHARDS` (64) instead of the Rayon pool size, so entity ids (and any
+  `DetRng` salted with `to_raw()`) no longer depend on the thread count. Fresh
+  entity slots are allocated in ascending index order.
+- **Shuffled activation orders** (`ShuffleChunks`, `ShuffleFull`) draw a new
+  order every tick, mixing the tick into the seed, instead of repeating one
+  order for the whole run. Reductions always visit storage order.
+- **Scheduler packing.** Systems whose component access conflicts always run
+  in system-id order (unless a channel or `add_ordering` orders them the other
+  way), and ready systems on the longest dependency chain are packed first.
+  Some stage compositions change.
+- **Commands on dead entities** are no-ops instead of aborting the drain (see
+  *Changed*).
+
+### Added
+
+- `ECSReference::defer_keyed` and `MessageBufferSet::emit_keyed` /
+  `MessageEmitter::emit_keyed`: order commands or messages by a caller-chosen
+  key, identically at any thread count, also when they come from tasks a system
+  spawns or from queries it issues concurrently. The keyed commands of a system
+  apply after its other commands; the keyed messages of a type are delivered
+  after its other messages. The order of unkeyed commands and messages from
+  such tasks and queries is unspecified.
+- `ECSReference::for_each_fallible::<P, _>`, the fallible form of `for_each`.
+- `Scheduler::allow_undeclared_access(bool)` (see *Breaking changes*).
+- `Scheduler::set_seed` (replacing `seed`) and
+  `Scheduler::unproduced_consumed_channels`.
+- `CommandEvents::stale` (`StaleCommands`): per-kind counts of commands that
+  targeted dead entities. `ECSData::set_strict_commands(true)` turns those
+  into `StaleEntity` errors.
+- `ComponentRegistry::mark_gpu_safe::<T: GPUPod>()` (replacing the id-based
+  form).
+- `advanced::DEFAULT_SHARDS`; `AccessKind`, `InvalidAccessReason`,
+  `CommandEvents`, `SpawnEvent`, `DespawnEvent` and `StaleCommands` at the
+  crate root; public `AccessSets::component_conflict`.
+- `BoundaryContext::empty`, for driving a boundary resource directly in tests
+  and benchmarks.
+- `SpatialConfig::validate`; `as_slice()` and an exact `len()` on every
+  message iterator.
+- Errors: `ExecutionError::UndeclaredAccess`, `ExecutionError::RowOutOfRange`,
+  `SpawnError::ArchetypeCapacityExceeded`,
+  `MoveError::UnexpectedAddedComponent`, `MessagingError::ZeroSizedMessage`,
+  `MessagingError::CapacityOverflow`.
+
+### Breaking changes and migration
+
+- **Declared access is enforced.** Every query a scheduled system issues, and
+  every `read_entity_component`, must stay within the system's `AccessSets`
+  (a write declared as a write; a read declared as a read or a write).
+  Otherwise the call returns `ExecutionError::UndeclaredAccess`. Fix the
+  declaration (prefer `FnSystem::from_queries`), or call
+  `scheduler.allow_undeclared_access(true)` while migrating.
+- **Conflicting borrows fail immediately.** The borrow tracker's default spin
+  limit is 0, so two conflicting queries running at once (only possible
+  inside one system, or with undeclared access allowed) return
+  `BorrowConflict` at once instead of after a timing-dependent wait.
+- **Structural changes never wait for readers.** `with_exclusive` and
+  `apply_deferred_commands` return `StructuralMutationDuringIteration` if any
+  query or read phase is active, including on the calling thread, instead of
+  blocking.
+- **`mark_gpu_safe(id)` is now `mark_gpu_safe::<T>()`** and requires
+  `T: GPUPod`.
+- **`Scheduler::run()` advances its tick.** Systems see tick `0, 1, 2, …` on
+  successive `run()` calls instead of `0` every time.
+- **Worker ids are process-unique, not pool-relative.** `worker_id()` values
+  can exceed `max_workers()` and are never an order; index per-worker state
+  by them only as scratch slots.
+- **Zero-sized message types are rejected** at registration
+  (`ZeroSizedMessage`); use a one-byte payload. Capacities that cannot be
+  allocated are rejected (`CapacityOverflow`), as are spatial grids with
+  non-finite or non-positive dimensions, no cells, or more than `u32::MAX`
+  cells.
+- **Reading a message type with the wrong specialisation** returns
+  `WrongSpecialisation` instead of an empty iterator.
+- `TypeErasedAttribute` is sealed and gains `element_size`, `empty_like`,
+  `swap_remove_held_dyn` and `drop_held_dyn`; `extend_from_rows_dyn` and
+  `swap_remove_forgotten_dyn` are `unsafe`; `extend_permuted_from_vec_any` takes
+  the values by mutable reference with their count, and leaves values the order
+  does not name in place.
+  `advanced::ChunkBorrow::writes` holds `(ptr, len)` pairs.
+  `LockedAttribute::try_read` returns an `Option`.
+  `Archetype::update_entity_on_row_move` is removed.
+- **Error payloads are boxed**, so results stay small. Code that constructs
+  them, or destructures a payload by value, needs a dereference:
+  - `ECSError::{Environment, Messaging, Agent}` hold a `Box` of the layer's
+    error;
+  - `AttributeError::{Position, TypeMismatch}`,
+    `SpawnError::{Registry, StoragePushFailedWith, StorageSwapRemoveFailed}` and
+    the `source_error` of `MoveError::{PushFailed, PushFromFailed,
+    SwapRemoveError}` hold a `Box`;
+  - `ExecutionError::SystemRuntime` and the `message` of
+    `ExecutionError::{GpuInitFailed, GpuDispatchFailed}` are `Box<str>`;
+  - `ExecutionError::QueryTypeMismatch` is a tuple variant holding a
+    `Box<QueryTypeMismatchError>` with the former fields.
+- `AttributeError` is no longer `Copy`; clone it.
+- `SpawnError::InvalidShardCount::requested` is a `usize`, and
+  `SpawnError::MissingComponent` has no `type_id`.
+- `MoveError::BatchWouldEmptyEntity` (see *Changed*) and
+  `MoveError::MetadataFailure` are removed.
+- `Archetype` is no longer `UnwindSafe`; wrap it in `AssertUnwindSafe` to move
+  it through `catch_unwind`.
+- `CommandEvents` has a new public field; construct it with
+  `..Default::default()`.
+- `Scheduler::seed` is deprecated in favour of `set_seed`.
+
+### Changed
+
+- **Commands on dead entities are counted no-ops.** `Despawn`,
+  `DespawnTagged`, `Add`, `Remove` and `Set` on an entity that is already
+  dead, and dead entities in `DespawnBatchTagged`, `AddComponentBatch` (with
+  their values) and `RemoveComponentBatch`, no longer abort the drain; they are
+  counted in `CommandEvents::stale`.
+- **Removing an entity's last component** despawns it and reports a
+  `DespawnEvent`, per entity and in `RemoveComponentBatch` (an error in 0.6.0).
+- **`RemoveComponentBatch` is atomic:** a duplicate entity in any archetype
+  group fails the command before anything changes.
+- **A failing stage** reports the error of the lowest system id and discards
+  the commands its systems deferred; commands deferred earlier stay queued. A
+  stage in which a system panics discards its commands too, and the panic
+  propagates. Discarding needs no exclusive access, so it also holds while
+  another thread reads the world, and it covers exactly the failed run.
+- Fallible queries report the error of the lowest failing data block, the
+  same at any thread count.
+- Queries issued from threads a system spawns use the system's activation
+  order, run context and declared access.
+- Spatial queries no longer include the row and column of cells just beyond
+  the query's bounding box.
+- Panics inside a query closure no longer poison component columns.
+
+### Fixed
+
+- A `BuiltQuery` built from a forged `ComponentDesc`, or from another world's
+  registry, is rejected with `QueryTypeMismatch` instead of reading and
+  writing out of bounds.
+- `WorkerStage` (and every per-worker staging buffer) is sound when threads
+  from several Rayon pools push concurrently.
+- A component whose `Drop` panics is never dropped twice by removal,
+  truncation, clearing, `Set`, despawn or batch migration, and a despawn leaves
+  columns, metadata and entity locations consistent when it does.
+- Commands deferred by tasks a system spawns belong to that system, whichever
+  thread executes the task: they are ordered and discarded with it.
+- A value of the wrong type supplied to a component move is reported with its
+  real type.
+- Impure `bucket_key`/`position` implementations can no longer write outside
+  the message buffer; keys are evaluated once.
+- Message buffer arithmetic is overflow-checked; zero-sized message types can
+  no longer reach the allocator.
+- GPU message bytes are copied only for GPU-backed (`Pod`) message types.
+- The 65,537th archetype returns `ArchetypeCapacityExceeded` instead of
+  silently aliasing archetype 0.
+- `Archetype::chunk_valid_length` returns `0` for chunks past the end,
+  including on an empty archetype.
+- A nested read phase on a thread that already holds it can no longer
+  deadlock behind a structural change.
+- A spawn batch that fails on a shard lock releases every entity it
+  allocated.
+
+### Performance
+
+- Queries plan rows across all matched archetypes and run them in one
+  parallel scope: 64 archetypes of 1,500 rows scale about 6.5-7× at 8 threads
+  (about 1× in 0.6.0).
+- Entity-aware queries borrow entity slices instead of copying them
+  (1M rows: the cost of a plain query, where 0.6.0 took at least 7× as long).
+- Per-entity `Spawn`/`Add`/`Remove` runs are applied as batches: about 300 ns
+  per entity, 1.2× (spawn) to 2.5× or more (add, remove) faster than 0.6.0.
+- Targeted message finalisation uses a radix sort and a sorted recipient
+  list (1M messages to 100k recipients: 205 → 19 ms); bucket and spatial
+  finalisation evaluate keys once and use a parallel counting sort above 64k
+  messages. Channels finalised at the same boundary are processed in parallel.
+- `emit` no longer looks up a global registry per message (39 → 8 ns).
+- `ShuffleFull` builds each chunk's permutation once per query.
+- Column storage starts small and grows to full chunks, and an emptied
+  column keeps one chunk for reuse: 60 one-entity archetypes use 0.3 MiB
+  instead of 45 MiB.
+- `WorkerStage` slots are cache-line aligned and need no mutex.
+
 ## 0.6.0 — 2026-08-15
 
 First release under the crate name `syren`. It renames the crate, adds

@@ -120,7 +120,7 @@ impl AgentError {
 /// Converts an [`AgentError`] into an [`ECSError`].
 impl From<AgentError> for ECSError {
     fn from(e: AgentError) -> Self {
-        ECSError::Agent(e)
+        ECSError::Agent(Box::new(e))
     }
 }
 
@@ -182,7 +182,7 @@ mod tests {
         let ecs: ECSError = e.into();
         assert!(matches!(
             ecs,
-            ECSError::Agent(AgentError::TemplateNotFound(_))
+            ECSError::Agent(ref inner) if matches!(**inner, AgentError::TemplateNotFound(_))
         ));
     }
 }

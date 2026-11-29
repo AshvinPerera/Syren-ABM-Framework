@@ -19,6 +19,8 @@
 //! # Design Notes
 //!
 //! - **Free list allocation**: indices are recycled via `free_store`, keeping allocation O(1).
+//!   Fresh slots are allocated in ascending index order; recycled slots are
+//!   reused most-recently-freed first.
 //! - **Generational versioning**: each slot carries a [`VersionID`] that is incremented on
 //!   despawn, making stale [`Entity`] handles detectable without extra bookkeeping.
 //! - **Dense parallel vecs**: `versions`, `alive`, and `locations` are kept in lockstep,
@@ -91,7 +93,9 @@ impl Entities {
         self.locations
             .resize(entities_needed as usize, EntityLocation::default());
 
-        for index in current_entity_count..entities_needed {
+        // The free list is a stack: push in descending order so new slots
+        // are handed out in ascending index order.
+        for index in (current_entity_count..entities_needed).rev() {
             self.free_store.push(index as IndexID);
         }
         Ok(())

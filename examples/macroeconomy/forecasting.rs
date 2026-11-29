@@ -1,3 +1,25 @@
+/// Largest autoregressive root the expectation fits are allowed to carry.
+///
+/// A.2 specifies "a deterministic autoregressive process with lag one",
+/// recalibrated every timestep. Nothing constrains the OLS estimate, and an
+/// unconstrained AR(1) in log levels is explosive whenever `rho > 1`: the
+/// forecast then runs away from the last observation instead of reverting
+/// toward the fitted mean.
+///
+/// This is not hypothetical. Government consumption in this model collapsed
+/// from 3,376 to zero over 29 quarters on a fit that settled at `rho = 1.15`,
+/// with the one-step forecasts reproducing the observed path to three
+/// significant figures; the same estimator had previously produced a 239%
+/// growth forecast that drove the policy rate to 24% in one quarter, which was
+/// worked around by feeding the Taylor rule realised values instead. Both are
+/// the same defect. The estimator drives production, PPI, CPI, HPI, RPI, all 18
+/// sector growth rates and A.95, so the guard belongs here rather than at each
+/// call site.
+///
+/// Declared in `docs/deviations.md` as a numerical guard, not an equation
+/// change: it binds only where OLS returns a non-stationary root.
+const MAX_AUTOREGRESSIVE_ROOT: f64 = 0.995;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Ar1Fit {
     pub intercept: f64,
@@ -25,13 +47,27 @@ pub fn fit_ar1_log_level_forecast(history: &[f64], fallback: f64) -> Ar1Fit {
     let xs = &clean_logs[..clean_logs.len() - 1];
     let ys = &clean_logs[1..];
     let (intercept, rho) = ols_ar1(xs, ys);
+    // Constrain the root to the stationary region. Re-solving the intercept at
+    // the clamped root keeps the fitted point `(mean_x, mean_y)` on the line,
+    // so a series that OLS wanted to extrapolate explosively instead reverts
+    // toward its own mean rather than jumping.
+    let stable_rho = rho.clamp(-MAX_AUTOREGRESSIVE_ROOT, MAX_AUTOREGRESSIVE_ROOT);
+    let intercept = if stable_rho == rho {
+        intercept
+    } else {
+        let n = xs.len() as f64;
+        let mean_x = xs.iter().sum::<f64>() / n;
+        let mean_y = ys.iter().sum::<f64>() / n;
+        mean_y - stable_rho * mean_x
+    };
     let last = *clean_logs.last().unwrap_or(&fallback.max(1e-9).ln());
-    let forecast_log = intercept + rho * last;
+    let forecast_log = intercept + stable_rho * last;
+    let forecast_level = forecast_log.exp().max(0.0);
     Ar1Fit {
         intercept,
-        rho,
+        rho: stable_rho,
         observations: clean_logs.len(),
-        forecast_level: forecast_log.exp().max(0.0),
+        forecast_level,
     }
 }
 
@@ -51,12 +87,13 @@ pub fn fit_ar1_level_forecast(history: &[f64], fallback: f64) -> Ar1Fit {
     }
 
     let (intercept, rho) = ols_ar1(&clean[..clean.len() - 1], &clean[1..]);
+    let stable_rho = rho.clamp(-MAX_AUTOREGRESSIVE_ROOT, MAX_AUTOREGRESSIVE_ROOT);
     let last = *clean.last().unwrap_or(&fallback);
     Ar1Fit {
         intercept,
-        rho,
+        rho: stable_rho,
         observations: clean.len(),
-        forecast_level: (intercept + rho * last).max(0.0),
+        forecast_level: (intercept + stable_rho * last).max(0.0),
     }
 }
 

@@ -356,7 +356,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(
             err,
-            ECSError::Environment(EnvironmentError::LockPoisoned {
+            ECSError::Environment(ref inner) if matches!(**inner, EnvironmentError::LockPoisoned {
                 what: "environment dirty channels"
             })
         ));
@@ -375,7 +375,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(
             err,
-            ECSError::Environment(EnvironmentError::LockPoisoned {
+            ECSError::Environment(ref inner) if matches!(**inner, EnvironmentError::LockPoisoned {
                 what: "environment dirty channels"
             })
         ));
