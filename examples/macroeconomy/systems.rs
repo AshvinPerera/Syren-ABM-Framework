@@ -12,10 +12,9 @@ use super::equations::{
     bank_liabilities_a42, bank_reserves_a43, buy_probability_a110,
     constrained_goods_target_a83_a84, cost_push_inflation_a76, firm_predicted_profit_a61,
     firm_target_demand_a60, firm_target_production_a62, household_saving_rate_a105,
-    idiosyncratic_growth_a59, log_growth,
-    min_input_constraint_a63_a64, ppi_a3, price_a73, price_or_rent_reduction_a113_a115,
-    purchase_cost_a109, ratio, rent_cost_a108, sector_price_a5, target_capital_a79,
-    target_intermediate_a78, unit_cost_a77, work_effort_a66_a67,
+    idiosyncratic_growth_a59, log_growth, min_input_constraint_a63_a64, ppi_a3, price_a73,
+    price_or_rent_reduction_a113_a115, purchase_cost_a109, ratio, rent_cost_a108, sector_price_a5,
+    target_capital_a79, target_intermediate_a78, unit_cost_a77, work_effort_a66_a67,
 };
 use super::forecasting::{
     ardl_error_correction_delta_rate, fit_ar1_log_level_forecast, ArdlErrorCorrectionInput,
@@ -698,7 +697,9 @@ fn labour_market_system(
             };
             let window = state.params.wage_tightness_window.clamp(1, 8);
             let mu_wn = state.params.wage_tightness_sensitivity
-                * firm.target_labour_gap_history[8 - window..].iter().sum::<f64>()
+                * firm.target_labour_gap_history[8 - window..]
+                    .iter()
+                    .sum::<f64>()
                 / window as f64;
             let prospective_per_labour =
                 ((1.0 + mu_wn) * phi_we * firm.previous_wage_per_labour).max(0.0);
@@ -765,9 +766,8 @@ fn labour_market_system(
             // A.70: record `[(H_hat_f - H_f) / H_hat_f]^+` -- the fraction of the
             // labour target the firm failed to fill this quarter -- for the
             // wage-markup window. `T^WN <= 8`.
-            let shortfall = positive_part(
-                (firm.target_labour - firm.labour) / firm.target_labour.max(1e-9),
-            );
+            let shortfall =
+                positive_part((firm.target_labour - firm.labour) / firm.target_labour.max(1e-9));
             firm.target_labour_gap_history.rotate_left(1);
             firm.target_labour_gap_history[7] = shortfall;
         }
@@ -1685,9 +1685,7 @@ fn housing_preclear_system(
                     // owns. Without this guard a household that had sold its
                     // home but not yet been re-homed would re-list it, resetting
                     // the price and evicting the new owner-occupant.
-                    .filter(|&position| {
-                        properties[position].owner_household_id == household.id
-                    })
+                    .filter(|&position| properties[position].owner_household_id == household.id)
                 {
                     let property = &mut properties[position];
                     // A property already on the market is re-listed at a new
@@ -1985,8 +1983,11 @@ fn credit_market_system(
                 rng.shuffle(&mut bank_order);
                 bank_order.truncate(visits.min(bank_order.len()));
                 bank_order.sort_by(|&a, &b| {
-                    offered_rate(&banks[a], app.loan_class, app.sector)
-                        .total_cmp(&offered_rate(&banks[b], app.loan_class, app.sector))
+                    offered_rate(&banks[a], app.loan_class, app.sector).total_cmp(&offered_rate(
+                        &banks[b],
+                        app.loan_class,
+                        app.sector,
+                    ))
                 });
                 if !bank_order.windows(2).all(|window| {
                     offered_rate(&banks[window[0]], app.loan_class, app.sector)
@@ -2339,7 +2340,12 @@ fn housing_completion_system(
                 let old_residence = households[idx].residence_property_id;
                 households[idx].residence_property_id = purchase.property_id;
                 households[idx].owns_residence = true;
-                vacate_old_residence(old_residence, purchase.household_id, &property_index, &mut properties);
+                vacate_old_residence(
+                    old_residence,
+                    purchase.household_id,
+                    &property_index,
+                    &mut properties,
+                );
             }
             if let Some(idx) = seller_idx {
                 households[idx].deposits += purchase.price;
@@ -2464,10 +2470,7 @@ fn housing_completion_system(
                     .push((loan.bank_id, repaid));
             }
         }
-        state
-            .loan_book
-            .loans
-            .retain(|loan| loan.outstanding > 1e-9);
+        state.loan_book.loans.retain(|loan| loan.outstanding > 1e-9);
         state.audit.mortgages_discharged_on_sale += mortgage_discharges.len() as u32;
         state.audit.mortgage_discharge_value +=
             mortgage_discharges.iter().map(|d| d.amount).sum::<f64>();
@@ -2506,8 +2509,7 @@ fn vacate_old_residence(
         // occupant was already cleared there and this branch is not reached.
         property.market_status = PROPERTY_FOR_RENT;
         property.quarters_on_rent_market = 0;
-    } else if property.owner_household_id != NOT_LINKED
-        && property.market_status == PROPERTY_RENTAL
+    } else if property.owner_household_id != NOT_LINKED && property.market_status == PROPERTY_RENTAL
     {
         // A tenancy released back to the landlord's rental market.
         property.market_status = PROPERTY_FOR_RENT;
@@ -2846,9 +2848,14 @@ fn goods_market_system(
                     payment,
                     split,
                 );
-                for receipt in
-                    sale_receipts(demand, BUYER_FIRM, firms[firm_idx].id, quantity, payment, split)
-                {
+                for receipt in sale_receipts(
+                    demand,
+                    BUYER_FIRM,
+                    firms[firm_idx].id,
+                    quantity,
+                    payment,
+                    split,
+                ) {
                     buffers.emit(messages.goods_receipt, receipt)?;
                 }
                 remaining -= quantity;
@@ -2976,8 +2983,7 @@ fn realised_accounting_system(
         for firm in &firms {
             opening_firm_loans_by_sector[firm.sector as usize] += firm.short_debt + firm.long_debt;
         }
-        let opening_consumption_loans: f64 =
-            households.iter().map(|h| h.consumption_debt).sum();
+        let opening_consumption_loans: f64 = households.iter().map(|h| h.consumption_debt).sum();
         let opening_mortgage_loans: f64 = households.iter().map(|h| h.mortgage_debt).sum();
         // Tax rates for A.91's corporate tax and A.123's capital-formation tax.
         let account = accounts.first().copied().unwrap_or_default();
@@ -3008,7 +3014,8 @@ fn realised_accounting_system(
         let mut labour_input_by_firm = vec![0.0f64; firms.len()];
         for individual in &individuals {
             if individual.labour_status == LABOUR_EMPLOYED {
-                if let Some(slot) = labour_input_by_firm.get_mut(individual.employer_firm_id as usize)
+                if let Some(slot) =
+                    labour_input_by_firm.get_mut(individual.employer_firm_id as usize)
                 {
                     *slot += individual.labour_input;
                 }
@@ -3142,8 +3149,7 @@ fn realised_accounting_system(
                 .get(firm.id as usize)
                 .copied()
                 .unwrap_or(policy_rate);
-            let deposit_interest_cost = overdraft_rate
-                * negative_abs(firm.opening_deposits)
+            let deposit_interest_cost = overdraft_rate * negative_abs(firm.opening_deposits)
                 - policy_rate * positive_part(firm.opening_deposits);
             // B6 / A.98 erratum: the firm pays the employer social contribution
             // tau^SIF on its wage bill (A.50 defines w_f from labour
@@ -3565,7 +3571,8 @@ fn realised_accounting_system(
             let mut for_rent = 0u32;
             for property in properties.iter() {
                 if property.occupant_household_id != NOT_LINKED {
-                    if let Some(slot) = occupancies.get_mut(property.occupant_household_id as usize) {
+                    if let Some(slot) = occupancies.get_mut(property.occupant_household_id as usize)
+                    {
                         *slot += 1;
                     }
                 }
@@ -3816,11 +3823,10 @@ fn realised_accounting_system(
             // extends.
             let overdraft_income = bank.firm_overdraft_rate * firm_overdrafts
                 + bank.household_overdraft_rate * household_overdrafts;
-            bank.profit = loan_settlement.bank_interest(bank.id)
-                + overdraft_income
-                + positive_reserve_income
-                - negative_reserve_cost
-                - bank.deposit_rate * bank.deposits;
+            bank.profit =
+                loan_settlement.bank_interest(bank.id) + overdraft_income + positive_reserve_income
+                    - negative_reserve_cost
+                    - bank.deposit_rate * bank.deposits;
             // A.41 in full: previous equity, plus profit net of corporate tax,
             // -- see the loan retirement immediately before this loop.
             // plus appropriated deposits, less the loans written off.
@@ -3943,7 +3949,8 @@ fn realised_accounting_system(
         state.audit.nfa_banks = banks
             .iter()
             .map(|b| {
-                b.reserves + b.firm_loan_volume_by_sector.iter().sum::<f64>()
+                b.reserves
+                    + b.firm_loan_volume_by_sector.iter().sum::<f64>()
                     + b.consumption_loan_volume
                     + b.mortgage_volume
                     - b.deposits
@@ -3970,16 +3977,18 @@ fn realised_accounting_system(
         state.audit.bank_reserves_total = banks.iter().map(|b| b.reserves).sum();
         state.audit.bank_deposits_total = banks.iter().map(|b| b.deposits).sum();
         let bank_count_f = banks.len().max(1) as f64;
-        state.audit.mean_short_firm_rate =
-            banks.iter().map(|b| mean_firm_rate(&b.short_firm_rate)).sum::<f64>() / bank_count_f;
+        state.audit.mean_short_firm_rate = banks
+            .iter()
+            .map(|b| mean_firm_rate(&b.short_firm_rate))
+            .sum::<f64>()
+            / bank_count_f;
         state.audit.mean_mortgage_rate =
             banks.iter().map(|b| b.mortgage_rate).sum::<f64>() / bank_count_f;
         state.audit.household_consumption_total = state.aggregates.household_consumption;
         state.audit.unemployment_benefit = account.unemployment_benefit;
         state.audit.social_benefits_household_total =
             households.iter().map(|h| h.social_benefits_other).sum();
-        state.audit.social_benefits_account =
-            accounts.iter().map(|a| a.other_benefits).sum();
+        state.audit.social_benefits_account = accounts.iter().map(|a| a.other_benefits).sum();
         // A.105 saving-rate dispersion.
         state.audit.saving_rate_min = households
             .iter()
@@ -4156,8 +4165,7 @@ fn realised_accounting_system(
             .filter(|i| i.labour_status == LABOUR_EMPLOYED)
             .map(|i| i.wage * (1.0 + account.social_insurance_firm_rate))
             .sum();
-        let gross_value_added =
-            production_value - production_tax_total - intermediate_use;
+        let gross_value_added = production_value - production_tax_total - intermediate_use;
         let gross_operating_surplus = gross_value_added - compensation_of_employees;
 
         state.aggregates.gdp = GdpIdentity {
@@ -5220,8 +5228,7 @@ fn bank_class_credit_supply(
         .sum();
     let consumption_weight =
         bank.initial_consumption_loan_volume.max(0.0) * (-phi * bank.npl_consumption).exp();
-    let mortgage_weight =
-        bank.initial_mortgage_volume.max(0.0) * (-phi * bank.npl_mortgage).exp();
+    let mortgage_weight = bank.initial_mortgage_volume.max(0.0) * (-phi * bank.npl_mortgage).exp();
     let total = firm_weight + consumption_weight + mortgage_weight;
     let envelope = bank_credit_supply(bank, state);
     if total <= 1e-12 {

@@ -582,9 +582,8 @@ pub fn synthetic_population(
     // `capital_row_mean` is `d`, a flow ratio and therefore period-invariant;
     // the factor of four converts the stock/flow ratio from the annual basis
     // the source tables are on to the quarterly output A.56 multiplies.
-    let capital_per_output = QUARTERS_PER_YEAR
-        * capital_row_mean
-        * CAPITAL_STOCK_TO_ANNUAL_CAPITAL_COMPENSATION;
+    let capital_per_output =
+        QUARTERS_PER_YEAR * capital_row_mean * CAPITAL_STOCK_TO_ANNUAL_CAPITAL_COMPENSATION;
     // A.26 pulls the opposite way to A.27 and still has to hold at t=0:
     //
     //   A.26:  K - L + D     >= Pi / rho^RoE        (capital large vs profit)
@@ -892,7 +891,11 @@ pub fn synthetic_population(
                     // per-worker wage; rescaled within each firm below so the
                     // A.50 total is preserved exactly.
                     let mult = rng.lognormal_multiplier(0.4);
-                    (firm_id, firm_sector_of(firm_id), firm_wage_of(firm_id) * mult)
+                    (
+                        firm_id,
+                        firm_sector_of(firm_id),
+                        firm_wage_of(firm_id) * mult,
+                    )
                 }
                 LABOUR_INACTIVE => {
                     household_inactive[hid] += 1;
@@ -900,7 +903,11 @@ pub fn synthetic_population(
                 }
                 _ => (NOT_LINKED, 0u8, 0.0),
             };
-            let bench = if status == LABOUR_INACTIVE { 0.0 } else { benefit };
+            let bench = if status == LABOUR_INACTIVE {
+                0.0
+            } else {
+                benefit
+            };
             individuals.push(individual(
                 next_id, hid as u32, employer, sector, status, raw_wage, bench,
             ));
@@ -971,8 +978,7 @@ pub fn synthetic_population(
     // after this point, and at the synthetic yield it is ~2% of revenue.
     let labour_tax_base = account_template.social_insurance_firm_rate
         + account_template.social_insurance_worker_rate
-        + account_template.income_tax_rate
-            * (1.0 - account_template.social_insurance_worker_rate);
+        + account_template.income_tax_rate * (1.0 - account_template.social_insurance_worker_rate);
     let firm_positive_profits: f64 = firms.iter().map(|firm| firm.profits.max(0.0)).sum();
     let opening_revenue = labour_tax_base * total_wage_bill
         + account_template.vat_rate * sam_consumption_total
@@ -989,8 +995,7 @@ pub fn synthetic_population(
     let opening_debt = 0.8 * total_output;
     let opening_policy_rate = CentralBank::default().policy_rate;
     let unemployment_benefit_total = unemployed_total as f64 * benefit;
-    let social_benefits_total = (opening_revenue
-        + TARGET_DEFICIT_TO_GDP * opening_gdp
+    let social_benefits_total = (opening_revenue + TARGET_DEFICIT_TO_GDP * opening_gdp
         - sam_government_total
         - opening_policy_rate * opening_debt
         - unemployment_benefit_total)
@@ -1024,7 +1029,9 @@ pub fn synthetic_population(
         .sum();
     let hpi_raw: Vec<f64> = (0..household_count as usize)
         .map(|h| {
-            HOUSE_PRICE_TO_INCOME * rng.lognormal_multiplier(0.5) * (4.0 * household_gross[h]).max(1.0)
+            HOUSE_PRICE_TO_INCOME
+                * rng.lognormal_multiplier(0.5)
+                * (4.0 * household_gross[h]).max(1.0)
         })
         .collect();
     let hpi_raw_total: f64 = hpi_raw.iter().sum();
@@ -1044,11 +1051,13 @@ pub fn synthetic_population(
     // Ownership probability rises with a household's income+wealth score;
     // exactly `OWNER_OCCUPIER_SHARE` of households own, chosen by ranking, so
     // the aggregate is held while tenure correlates with means.
-    let owner_count = ((household_count as f64 * OWNER_OCCUPIER_SHARE).round() as u32)
-        .clamp(1, household_count);
+    let owner_count =
+        ((household_count as f64 * OWNER_OCCUPIER_SHARE).round() as u32).clamp(1, household_count);
     let mut tenure_rank: Vec<(f64, usize)> = (0..household_count as usize)
         .map(|h| {
-            let score = (household_gross[h] + 0.05 * property_value[h]).max(1.0).ln()
+            let score = (household_gross[h] + 0.05 * property_value[h])
+                .max(1.0)
+                .ln()
                 + rng.normal(0.0, 0.3);
             (score, h)
         })
@@ -1132,9 +1141,8 @@ pub fn synthetic_population(
     let mut households = Vec::with_capacity(household_count as usize);
     for id in 0..household_count {
         let idx = id as usize;
-        let gross = household_labour_income[idx]
-            + household_sb_other[idx]
-            + household_rent_income[idx];
+        let gross =
+            household_labour_income[idx] + household_sb_other[idx] + household_rent_income[idx];
         households.push(Household {
             id,
             country: 0,
@@ -1156,17 +1164,16 @@ pub fn synthetic_population(
     }
     // Rescale each balance-sheet aggregate to the homogeneous total, so the
     // A.23 reserve solve and the SAM are untouched by the dispersion.
-    let rescale_to = |field: fn(&mut Household) -> &mut f64,
-                      target: f64,
-                      households: &mut [Household]| {
-        let current: f64 = households.iter_mut().map(|h| *field(h)).sum();
-        if current.abs() > 1e-9 {
-            let k = target / current;
-            for h in households.iter_mut() {
-                *field(h) *= k;
+    let rescale_to =
+        |field: fn(&mut Household) -> &mut f64, target: f64, households: &mut [Household]| {
+            let current: f64 = households.iter_mut().map(|h| *field(h)).sum();
+            if current.abs() > 1e-9 {
+                let k = target / current;
+                for h in households.iter_mut() {
+                    *field(h) *= k;
+                }
             }
-        }
-    };
+        };
     let deposit_target: f64 = households
         .iter()
         .map(|h| HOUSEHOLD_DEPOSIT_QUARTERS * h.income)
@@ -1234,17 +1241,13 @@ pub fn synthetic_population(
             - h.consumption_debt
             - h.mortgage_debt
     };
-    let (weighted_terms, total_income): (f64, f64) = households.iter().fold(
-        (0.0, 0.0),
-        |(terms, income), h| {
+    let (weighted_terms, total_income): (f64, f64) =
+        households.iter().fold((0.0, 0.0), |(terms, income), h| {
             let y = h.income.max(1.0);
             let l = h.consumption_debt + h.mortgage_debt;
-            let term = beta[1] * y.ln()
-                + beta[2] * (household_wealth(h) / y)
-                + beta[3] * (l / y);
+            let term = beta[1] * y.ln() + beta[2] * (household_wealth(h) / y) + beta[3] * (l / y);
             (terms + term * y, income + y)
-        },
-    );
+        });
     beta[0] = if total_income > 1e-9 {
         saving_rate - weighted_terms / total_income
     } else {
@@ -1679,7 +1682,9 @@ fn solve_sam(
         investment[s] = investment_total * output_weight[s];
         government[s] = government_total * government_weight[s];
         exports[s] = export_total * output_weight[s];
-        imports[s] = intermediate_demand[s] + capital_demand[s] + consumption[s]
+        imports[s] = intermediate_demand[s]
+            + capital_demand[s]
+            + consumption[s]
             + investment[s]
             + government[s]
             + exports[s]

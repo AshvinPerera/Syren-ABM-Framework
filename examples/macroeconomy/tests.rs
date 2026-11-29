@@ -61,7 +61,10 @@ fn a140_ranks_a_cheaper_seller_above_a_dearer_one() {
     let phi_gm = 2.0;
     let cheap = seller_priority_weight_a140(phi_gm, 1.0);
     let dear = seller_priority_weight_a140(phi_gm, 1.15);
-    assert!(cheap > dear, "A.140 weight not monotone decreasing in price");
+    assert!(
+        cheap > dear,
+        "A.140 weight not monotone decreasing in price"
+    );
     assert!(seller_priority_weight_a140(phi_gm, 1.0) > seller_priority_weight_a140(phi_gm, 2.0));
     // Equal prices tie.
     assert_eq!(
@@ -570,7 +573,10 @@ fn npl_ratios_track_bankruptcies_and_move_lending_rates() {
         }
     }
     assert!(saw_bankruptcy, "no household bankruptcies produced");
-    assert!(saw_npl, "A.12-A.14 recorded no NPL despite bankruptcies with debt");
+    assert!(
+        saw_npl,
+        "A.12-A.14 recorded no NPL despite bankruptcies with debt"
+    );
     assert!(
         rate_moved,
         "A.24 mortgage rate never moved off its initial value"
@@ -899,8 +905,7 @@ fn mortgages_are_all_or_nothing() {
     for scenario in [None, Some("low_ltv_squeeze")] {
         let config = MacroeconomyConfig {
             scenario: scenario.map(str::to_owned),
-            config_path: scenario
-                .map(|_| PathBuf::from("examples/macroeconomy/config.yaml")),
+            config_path: scenario.map(|_| PathBuf::from("examples/macroeconomy/config.yaml")),
             firms_per_sector: 20,
             ticks: 20,
             ..MacroeconomyConfig::default()
@@ -998,7 +1003,10 @@ fn corporate_tax_is_summed_per_firm_not_on_aggregate_profit() {
         let s = macro_state(&example.model).unwrap();
         let per_firm = s.audit.firm_corporate_tax_paid;
         let on_aggregate = s.aggregates.profit_income.max(0.0) * tau_corp;
-        assert!(per_firm + 1e-9 >= on_aggregate, "per-firm tax below aggregate tax");
+        assert!(
+            per_firm + 1e-9 >= on_aggregate,
+            "per-firm tax below aggregate tax"
+        );
         if per_firm > on_aggregate + 1.0 {
             saw_strict = true;
         }
@@ -1140,7 +1148,10 @@ fn synthetic_population_is_dispersed_but_mean_preserving() {
             .collect();
         let rmin = ratios.iter().copied().fold(f64::INFINITY, f64::min);
         let rmax = ratios.iter().copied().fold(0.0, f64::max);
-        assert!(rmax > rmin * 1.3, "seed {seed}: deposit ratios not dispersed");
+        assert!(
+            rmax > rmin * 1.3,
+            "seed {seed}: deposit ratios not dispersed"
+        );
     }
 
     let ratio0 = deposit_ratio_by_seed[0];
