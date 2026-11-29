@@ -18,12 +18,13 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 
 use rayon::prelude::*;
 
 use crate::engine::activation::{
-    with_activation_context, with_order_key, with_run_context, ActivationContext, ActivationOrder,
-    OrderKey, RunContext, SystemContext,
+    with_activation_context, with_position, with_run_context, ActivationContext, ActivationOrder,
+    RunContext, SystemContext,
 };
 use crate::engine::boundary::BoundaryChannelProfile;
 use crate::engine::commands::CommandEvents;
@@ -936,9 +937,14 @@ impl Scheduler {
     /// lifecycle events after each command drain.
     ///
     /// Systems of one stage run concurrently. If any of them fails, the error
-    /// of the system with the lowest id is returned, every command deferred
-    /// during that stage is discarded, and later stages do not run. Earlier
+    /// of the system with the lowest id is returned, every command the stage's
+    /// systems deferred is discarded, and later stages do not run. Earlier
     /// stages' effects remain applied.
+    ///
+    /// # Panics
+    /// If a system panics, the panic propagates once the other systems of its
+    /// stage have finished, and the stage's commands are discarded in the same
+    /// way.
     pub fn run_with_context_and_lifecycle_events(
         &mut self,
         ecs: ECSReference<'_>,
@@ -1027,7 +1033,7 @@ impl Scheduler {
                         let context = SystemContext::new(activation, run_context, declared);
                         let result = with_run_context(run_context, || {
                             with_activation_context(activation, || {
-                                with_order_key(OrderKey::system_body(id, 0), || {
+                                with_position(context.body_position(), || {
                                     sys.run(ecs.with_context(&context))
                                 })
                             })
@@ -1036,7 +1042,7 @@ impl Scheduler {
                         result
                     };
 
-                    let outcome = match stage.system_indices.as_slice() {
+                    let run_stage = || match stage.system_indices.as_slice() {
                         [only] => run_one(*only),
                         indices => indices
                             .par_iter()
@@ -1048,15 +1054,20 @@ impl Scheduler {
                             .find(Result::is_err)
                             .unwrap_or(Ok(())),
                     };
-                    if let Err(error) = outcome {
+                    // Rayon waits for the other systems of the stage before
+                    // it propagates a panic, so nothing is still deferring
+                    // when the commands are discarded. No state of the caught
+                    // run is used: the panic always continues.
+                    let outcome = catch_unwind(AssertUnwindSafe(run_stage));
+                    if !matches!(outcome, Ok(Ok(()))) {
                         let ids: Vec<SystemID> = stage
                             .system_indices
                             .iter()
                             .map(|&i| self.systems[i].id())
                             .collect();
                         ecs.discard_deferred_commands(&ids);
-                        return Err(error);
                     }
+                    outcome.unwrap_or_else(|panic| resume_unwind(panic))?;
                 }
 
                 StageType::Gpu => {

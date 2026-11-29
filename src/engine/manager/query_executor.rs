@@ -35,7 +35,9 @@ use parking_lot::RwLockWriteGuard;
 use smallvec::SmallVec;
 
 use super::phase::BlockPhase;
-use crate::engine::activation::{with_order_key, ActivationContext, ActivationOrder, OrderKey};
+use crate::engine::activation::{
+    with_position, ActivationContext, ActivationOrder, ThreadPosition,
+};
 use crate::engine::archetype::Archetype;
 use crate::engine::entity::Entity;
 use crate::engine::error::{AccessKind, ECSError, ExecutionError};
@@ -67,7 +69,7 @@ const _: () = assert!(CHUNK_CAP.is_multiple_of(REDUCTION_BLOCK_ROWS));
 pub(crate) struct QueryContext {
     pub(crate) activation: ActivationContext,
     /// Position the query was issued at.
-    pub(crate) position: OrderKey,
+    pub(crate) position: ThreadPosition,
     /// Address of the world, identifying whose read phase the blocks run in.
     pub(crate) world: usize,
 }
@@ -77,16 +79,18 @@ impl QueryContext {
     /// levels deep shares its block's position, so its program order is the
     /// only order its commands have.
     fn is_inline(&self) -> bool {
-        self.position.in_nested_block()
+        self.position.key.in_nested_block()
     }
 
-    /// Order key of the block with `ordinal`.
+    /// Position of the block with `ordinal`.
     #[inline]
-    fn block_key(&self, ordinal: usize) -> OrderKey {
+    fn block_position(&self, ordinal: usize) -> ThreadPosition {
         if self.is_inline() {
-            self.position
-        } else {
-            self.position.block(ordinal)
+            return self.position;
+        }
+        ThreadPosition {
+            key: self.position.key.block(ordinal),
+            ..self.position
         }
     }
 }
@@ -502,7 +506,7 @@ impl Plan<'_> {
         pack(&self.blocks, rayon::current_num_threads().max(1))
     }
 
-    /// Runs `visit` over block `index`, with that block's order key installed.
+    /// Runs `visit` over block `index`, with that block's position installed.
     #[inline]
     fn run_block<R>(&self, index: usize, visit: impl FnOnce(usize, BlockRows<'_, '_>) -> R) -> R {
         let block = self.blocks[index];
@@ -522,7 +526,7 @@ impl Plan<'_> {
         let read_base = &view.reads[chunk * self.n_reads..(chunk + 1) * self.n_reads];
         let write_base = &view.writes[chunk * self.n_writes..(chunk + 1) * self.n_writes];
         let _phase = BlockPhase::enter(self.ctx.world);
-        with_order_key(self.ctx.block_key(index), || {
+        with_position(self.ctx.block_position(index), || {
             if self.shuffled_rows {
                 return visit(
                     index,

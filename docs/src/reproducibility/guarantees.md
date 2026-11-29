@@ -22,9 +22,12 @@ Given the same crate version, feature set, seed, shard count, and initial state:
   thread count. When two commands conflict, the later one wins. Commands of a
   query issued inside another query's closure are ordered at that point of the
   outer block, and commands issued outside any system keep program order.
+  Commands deferred with `defer_keyed` apply after the other commands of their
+  system, in ascending key order, whichever query, block or thread issued them.
 - **Deterministic message delivery.** Messages are delivered in the same order
   as commands are applied, and keyed specialisations keep that order inside
-  each bucket, cell and inbox.
+  each bucket, cell and inbox. Messages emitted with `emit_keyed` are delivered
+  after all other messages of their type, in ascending key order.
 - **Deterministic entity ids.** Spawns are striped across a fixed number of
   shards. Models that do not set a shard count use `DEFAULT_SHARDS` (64), which
   does not depend on the thread pool. The shard count is part of a run's
@@ -32,7 +35,8 @@ Given the same crate version, feature set, seed, shard count, and initial state:
 - **Deterministic scheduling.** The scheduler produces the same stages every
   run. Conflicting systems keep system-id order unless an explicit ordering says
   otherwise. When a stage fails, the error of the lowest system id is reported
-  and the commands its systems deferred are discarded.
+  and the commands its systems deferred are discarded. A panicking system
+  discards them too, and the panic propagates.
 - **Deterministic activation order.** `ShuffleChunks` and `ShuffleFull` draw a
   new visit order every tick from `(seed, tick, system, archetype, chunk)`, the
   same for a given tick in every run.
@@ -58,12 +62,23 @@ results.
 
 ## What is outside the guarantee
 
-- **Threads the model spawns itself.** Commands and messages issued from a
-  thread the model starts (for example inside `rayon::join` or
-  `std::thread::scope` within a system) share one position. Their relative order
-  is unspecified unless they carry a key: use `ECSReference::defer_keyed` and
-  `MessageBufferSet::emit_keyed`. Queries issued from such threads still use the
-  system's activation order and declared access.
+- **Unkeyed commands and messages of tasks the model spawns itself.** Code the
+  model runs in its own tasks or threads (for example a `par_iter`, a
+  `rayon::join` or a `std::thread::scope` within a system or a query closure)
+  has no position the data defines, so where its commands and messages sort is
+  unspecified. Commands deferred through the handle the system received still
+  belong to that system. Queries issued from such tasks use the system's
+  activation order and declared access.
+- **Unkeyed commands and messages of concurrent queries.** Two queries one
+  system issues at the same time (for example in the arms of a `rayon::join`)
+  have no defined order relative to each other. Queries issued one after another
+  are ordered.
+
+  For both, use `ECSReference::defer_keyed` and `MessageBufferSet::emit_keyed`
+  with distinct keys derived from the data; their order is inside the guarantee.
+  Items that share a key keep program order when a single task or query block
+  issued them; the order between different tasks, or between concurrent queries,
+  is unspecified.
 - **Per-worker scratch state.** `worker_id()` selects a scratch slot; it is not
   an order. Combining per-worker partial results in worker order is not
   reproducible. Combine per-entity values in entity order, or use a reduction.

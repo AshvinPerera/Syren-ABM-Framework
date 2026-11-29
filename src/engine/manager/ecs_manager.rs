@@ -63,7 +63,7 @@ use parking_lot::RwLock as ResourceLock;
 use super::data::ECSData;
 use super::ecs_reference::ECSReference;
 use super::phase::{PhaseRead, PhaseWrite};
-use crate::engine::activation::{reset_outside_position, OrderKey};
+use crate::engine::activation::{reset_outside_position, OrderKey, Scope};
 use crate::engine::borrow::BorrowTracker;
 use crate::engine::boundary::{BoundaryChannelProfile, BoundaryContext, BoundaryResource};
 use crate::engine::commands::{Command, CommandEvents};
@@ -91,20 +91,50 @@ pub(crate) struct CommandDrainError {
     pub(crate) events: CommandEvents,
 }
 
-/// One thread's staged commands, with the order key of each run.
+/// Apply order of a command: by the code it belongs to, unkeyed commands
+/// before keyed ones, keyed ones by their key, and otherwise by position.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct CommandKey {
+    scope: Scope,
+    user: Option<u64>,
+    position: OrderKey,
+}
+
+impl CommandKey {
+    /// Key of a command ordered by `position` alone.
+    #[inline]
+    pub(super) fn unkeyed(position: OrderKey) -> Self {
+        Self {
+            scope: position.scope(),
+            user: None,
+            position,
+        }
+    }
+
+    /// Key of a command ordered by `user` among the keyed commands of `scope`.
+    #[inline]
+    pub(super) fn keyed(scope: Scope, user: u64, position: OrderKey) -> Self {
+        Self {
+            scope,
+            user: Some(user),
+            position,
+        }
+    }
+}
+
+/// One thread's staged commands, with the key of each run.
 #[derive(Default)]
 pub(super) struct CommandStage {
     commands: Vec<Command>,
-    /// `(order key, user key, first command)` of each run of commands that
-    /// share both keys.
-    runs: Vec<(OrderKey, u64, usize)>,
+    /// `(key, first command)` of each run of commands that share a key.
+    runs: Vec<(CommandKey, usize)>,
 }
 
 impl CommandStage {
-    fn push(&mut self, key: OrderKey, user: u64, command: Command) {
+    fn push(&mut self, key: CommandKey, command: Command) {
         match self.runs.last() {
-            Some(&(k, u, _)) if k == key && u == user => {}
-            _ => self.runs.push((key, user, self.commands.len())),
+            Some((last, _)) if *last == key => {}
+            _ => self.runs.push((key, self.commands.len())),
         }
         self.commands.push(command);
     }
@@ -114,14 +144,14 @@ impl CommandStage {
         let runs = std::mem::take(&mut self.runs);
         let total = self.commands.len();
         let mut commands = std::mem::take(&mut self.commands).into_iter();
-        for (r, &(key, user, start)) in runs.iter().enumerate() {
-            let end = runs.get(r + 1).map_or(total, |next| next.2);
+        for (r, &(key, start)) in runs.iter().enumerate() {
+            let end = runs.get(r + 1).map_or(total, |next| next.1);
             let run = commands.by_ref().take(end - start);
-            if systems.iter().any(|&id| key.is_in_system(id)) {
+            if systems.iter().any(|&id| key.scope == Scope::system(id)) {
                 out.extend(run);
             } else {
                 for command in run {
-                    self.push(key, user, command);
+                    self.push(key, command);
                 }
             }
         }
@@ -365,32 +395,26 @@ impl ECSManager {
         }
     }
 
-    /// Stages `command` on the calling thread under `key` and `user`.
-    pub(super) fn stage_command(
-        &self,
-        key: OrderKey,
-        user: u64,
-        command: Command,
-    ) -> ECSResult<()> {
+    /// Stages `command` on the calling thread under `key`.
+    pub(super) fn stage_command(&self, key: CommandKey, command: Command) -> ECSResult<()> {
         // Inside a query block the thread is already in the read phase, so
         // its own slot is safe to use without locking. Elsewhere the command
         // goes to the locked stage: entering the read phase here could make a
         // concurrent drain fail, or wait for a thread that waits for this one.
         let Some(_phase) = PhaseRead::nested(self as *const Self as usize) else {
             let mut shared = self.shared.lock().unwrap_or_else(|p| p.into_inner());
-            shared.push(key, user, command);
+            shared.push(key, command);
             return Ok(());
         };
         // SAFETY: a drain needs this world's exclusive phase, which is
         // excluded by the read phase this thread is in; the push does not
         // re-enter the slot table.
-        self.deferred
-            .with_local(|stage| stage.push(key, user, command));
+        self.deferred.with_local(|stage| stage.push(key, command));
         Ok(())
     }
 
     /// Collects every staged command in apply order: leftovers from a failed
-    /// drain, then staged runs sorted by `(order key, user key)`.
+    /// drain, then staged runs sorted by [`CommandKey`].
     ///
     /// The caller must hold the exclusive phase.
     fn take_staged_commands(&self) -> ECSResult<Vec<Command>> {
@@ -406,17 +430,17 @@ impl ECSManager {
             .filter(|stage| !stage.commands.is_empty())
             .chain(std::iter::once(&mut shared))
             .collect();
-        let mut segments: Vec<(OrderKey, u64, usize, usize, usize)> = Vec::new();
+        let mut segments: Vec<(CommandKey, usize, usize, usize)> = Vec::new();
         for (s, stage) in stages.iter().enumerate() {
-            for (r, &(key, user, start)) in stage.runs.iter().enumerate() {
+            for (r, &(key, start)) in stage.runs.iter().enumerate() {
                 let end = stage
                     .runs
                     .get(r + 1)
-                    .map_or(stage.commands.len(), |next| next.2);
-                segments.push((key, user, s, start, end));
+                    .map_or(stage.commands.len(), |next| next.1);
+                segments.push((key, s, start, end));
             }
         }
-        segments.sort_by_key(|&(key, user, _, _, _)| (key, user));
+        segments.sort_by_key(|&(key, _, _, _)| key);
         let mut taken: Vec<Vec<Option<Command>>> = stages
             .into_iter()
             .map(|stage| {
@@ -424,8 +448,8 @@ impl ECSManager {
                 stage.commands.drain(..).map(Some).collect()
             })
             .collect();
-        out.reserve(segments.iter().map(|&(_, _, _, a, b)| b - a).sum());
-        for (_, _, s, start, end) in segments {
+        out.reserve(segments.iter().map(|&(_, _, a, b)| b - a).sum());
+        for (_, s, start, end) in segments {
             out.extend(taken[s][start..end].iter_mut().filter_map(Option::take));
         }
         reset_outside_position();

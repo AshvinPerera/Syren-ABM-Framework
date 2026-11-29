@@ -210,10 +210,24 @@ fn check_count(desc: &MessageDescriptor, len: usize) -> ECSResult<()> {
 /// order), and within a block in program order. Messages emitted from a
 /// system body between queries come after the previous query's messages.
 /// This order does not depend on the thread count or on work stealing.
-/// Messages emitted from threads the caller spawns share one position;
-/// [`emit_keyed`](Self::emit_keyed) orders those. A query issued inside another
-/// query's closure delivers at that point of the outer block. Keyed
-/// specialisations keep delivery order inside each bucket, cell and inbox.
+/// A query issued inside another query's closure delivers at that point of the
+/// outer block. Keyed specialisations keep delivery order inside each bucket,
+/// cell and inbox.
+///
+/// Messages emitted with [`emit_keyed`](Self::emit_keyed) are delivered after
+/// all other messages of their type, in ascending key order, wherever they
+/// were emitted.
+///
+/// Two kinds of code have no position the data defines, so where [`emit`]
+/// and [`MessageEmitter::emit`] deliver their messages is unspecified; use
+/// `emit_keyed` there:
+/// - tasks and threads the caller spawns (for example a `par_iter` in a
+///   system body or a query closure);
+/// - queries one system issues concurrently (for example in both arms of a
+///   `rayon::join`), and code of that system body after them until its next
+///   query. Queries issued one after another are ordered.
+///
+/// [`emit`]: Self::emit
 pub struct MessageBufferSet {
     registry: Arc<MessageRegistry>,
     inner: MessageBufferSetInner,
@@ -259,20 +273,37 @@ impl MessageBufferSet {
     /// validates once. Both deliver in the same order.
     #[inline]
     pub fn emit<M: Message>(&self, handle: MessageHandle<M>, msg: M) -> ECSResult<()> {
-        self.emit_keyed(handle, 0, msg)
+        self.emit_ordered(handle, None, msg)
     }
 
     /// Emits one message with a caller-chosen ordering key.
     ///
-    /// Messages emitted at the same position (see the type-level delivery
-    /// order) are delivered in ascending `key` order; [`emit`](Self::emit)
-    /// uses key `0`. Emission from caller-spawned threads, which all share
-    /// one position, is deterministic when the keys are.
+    /// The keyed messages of a type are delivered after all its unkeyed ones,
+    /// in ascending `key` order. The order does not depend on the system,
+    /// query, block or thread that emitted them, so distinct keys order
+    /// messages from spawned tasks and from concurrent queries identically at
+    /// any thread count.
+    ///
+    /// Messages that share a key are ordered by position as for
+    /// [`emit`](Self::emit): in program order when one task or one query block
+    /// emitted them, by query and block for queries issued one after another,
+    /// and in an unspecified order between spawned tasks or concurrent
+    /// queries.
     #[inline]
     pub fn emit_keyed<M: Message>(
         &self,
         handle: MessageHandle<M>,
         key: u64,
+        msg: M,
+    ) -> ECSResult<()> {
+        self.emit_ordered(handle, Some(key), msg)
+    }
+
+    #[inline]
+    fn emit_ordered<M: Message>(
+        &self,
+        handle: MessageHandle<M>,
+        key: Option<u64>,
         msg: M,
     ) -> ECSResult<()> {
         let desc = self.validate_handle(handle)?;

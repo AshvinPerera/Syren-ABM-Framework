@@ -42,8 +42,8 @@ use parking_lot::ArcRwLockReadGuard;
 use parking_lot::RawRwLock;
 
 use crate::engine::activation::{
-    current_activation_context, current_order_key, current_run_context, set_order_key,
-    ActivationOrder, OrderKey, RunContext, SystemContext,
+    current_activation_context, current_position, current_run_context, set_order_key,
+    ActivationOrder, OrderKey, RunContext, Scope, SystemContext, ThreadPosition,
 };
 use crate::engine::borrow::BorrowGuard;
 use crate::engine::boundary::BoundaryResource;
@@ -60,7 +60,7 @@ use crate::gpu::GPUResource;
 use crate::{ComponentID, Entity};
 
 use super::data::ECSData;
-use super::ecs_manager::{CommandDrainError, ECSManager};
+use super::ecs_manager::{CommandDrainError, CommandKey, ECSManager};
 use super::iteration::IterationScope;
 use super::query_executor::{BlockRows, QueryContext};
 use super::query_param::{EntityQueryParam, QueryParam, Read, Write};
@@ -121,16 +121,21 @@ impl<'a> ECSReference<'a> {
         f(data)
     }
 
-    /// Position of the calling thread, for ordering what it issues.
+    /// Position of the calling code, for ordering what it issues.
+    ///
+    /// The thread's own position counts only in the system that received
+    /// this handle: a task the system spawned can run on a thread that is in
+    /// no system or inside another one. Outside query blocks, code comes after
+    /// every query the system has issued so far, on whichever thread.
     #[inline]
-    fn current_key(&self) -> OrderKey {
-        let current = current_order_key();
+    fn position(&self) -> ThreadPosition {
+        let current = current_position();
         match self.context {
-            // A thread the system spawned has no position of its own; it uses
-            // the system's position between queries.
-            Some(ctx) if current.is_outside() => {
-                OrderKey::system_body(ctx.run.system_id, ctx.peek_query())
-            }
+            Some(ctx) if current.owner != ctx.owner() => ctx.body_position(),
+            Some(ctx) if !current.key.in_block() => ThreadPosition {
+                key: current.key.max(ctx.body_position().key),
+                ..current
+            },
             _ => current,
         }
     }
@@ -142,20 +147,50 @@ impl<'a> ECSReference<'a> {
     /// system id, then by query within the system's run, then by the data
     /// block that issued them, and within a block in program order. Later
     /// commands win on conflict. The order does not depend on the thread
-    /// count. Commands issued from threads the caller spawns share a
-    /// position; use [`defer_keyed`](Self::defer_keyed) to order those.
+    /// count.
+    ///
+    /// Two kinds of code have no position the data defines, so the relative
+    /// order of the commands they defer is unspecified; use
+    /// [`defer_keyed`](Self::defer_keyed) there:
+    /// - tasks and threads the caller spawns (for example a `par_iter` in a
+    ///   system body or a query closure);
+    /// - queries one system issues concurrently (for example in both arms of
+    ///   a `rayon::join`). Queries issued one after another are ordered.
+    ///
+    /// A command deferred through the handle a system received always
+    /// belongs to that system, whichever thread runs the call.
     #[inline]
     pub fn defer(&self, command: Command) -> ECSResult<()> {
-        self.defer_keyed(0, command)
+        let key = CommandKey::unkeyed(self.position().key);
+        self.manager.stage_command(key, command)
     }
 
     /// Enqueues a command with a caller-chosen ordering key.
     ///
-    /// Commands issued at the same position are applied in ascending `key`
-    /// order; [`defer`](Self::defer) uses key `0`.
+    /// The keyed commands of one system are applied after all its unkeyed
+    /// ones, in ascending `key` order. The order does not depend on the
+    /// query, block or thread that issued them, so distinct keys order
+    /// commands from spawned tasks and from concurrent queries identically at
+    /// any thread count.
+    ///
+    /// The system is the one that received this handle. Keyed commands
+    /// deferred through a handle no system received (such as
+    /// [`ECSManager::world_ref`]) belong to the code outside systems and are
+    /// applied before every system's commands.
+    ///
+    /// Commands of one system that share a key are ordered by position as in
+    /// [`defer`](Self::defer): in program order when one task or one query
+    /// block issued them, by query and block for queries issued one after
+    /// another, and in an unspecified order between spawned tasks or
+    /// concurrent queries.
     #[inline]
     pub fn defer_keyed(&self, key: u64, command: Command) -> ECSResult<()> {
-        self.manager.stage_command(self.current_key(), key, command)
+        let scope = match self.context {
+            Some(ctx) => Scope::system(ctx.run.system_id),
+            None => Scope::OUTSIDE,
+        };
+        let key = CommandKey::keyed(scope, key, self.position().key);
+        self.manager.stage_command(key, command)
     }
 
     /// Begins construction of a component query against this world's registry.
@@ -285,7 +320,7 @@ impl<'a> ECSReference<'a> {
         body: impl FnOnce(&super::query_executor::Plan<'_>) -> ECSResult<R>,
     ) -> ECSResult<R> {
         self.check_access(query)?;
-        let issued_at = self.current_key();
+        let issued_at = self.position();
         let mut activation = match self.context {
             Some(c) => c.activation,
             None => current_activation_context(),
@@ -296,9 +331,10 @@ impl<'a> ECSReference<'a> {
         let position = match self.context {
             // Queries of a system take the next index of the system's run,
             // also on threads the system spawned.
-            Some(c) if !issued_at.in_block() => {
-                OrderKey::system_body(c.run.system_id, c.next_query())
-            }
+            Some(c) if !issued_at.key.in_block() => ThreadPosition {
+                key: OrderKey::system_body(c.run.system_id, c.next_query()),
+                owner: issued_at.owner,
+            },
             _ => issued_at,
         };
         let ctx = QueryContext {
@@ -316,14 +352,11 @@ impl<'a> ECSReference<'a> {
         let data = unsafe { self.manager.data_ref_unchecked(&_phase) };
         let plan = data.plan_query(query, ctx, with_entities)?;
         let result = body(&plan);
-        // Later code on this thread comes after the query. Threads a system
-        // spawned keep no position of their own.
-        let owns_position = match self.context {
-            Some(c) => current_order_key().is_in_system(c.run.system_id),
-            None => true,
-        };
-        if (issued_at.in_block() || owns_position) && !issued_at.in_nested_block() {
-            set_order_key(position.after_query());
+        // Later code of the issuing task comes after the query. A thread that
+        // is inside other code and only executes the task keeps its position.
+        let on_own_thread = current_position().owner == issued_at.owner;
+        if on_own_thread && !issued_at.key.in_nested_block() {
+            set_order_key(position.key.after_query());
         }
         result
     }

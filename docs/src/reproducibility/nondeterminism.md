@@ -14,9 +14,10 @@ check that the model is built with `with_seed` and that draws go through
 A correct model is thread-count invariant. If a trajectory changes with the
 number of workers, some step depends on visitation order. The usual culprits are
 a shared mutable RNG, a floating-point sum accumulated per worker or in
-completion order, commands or messages issued from threads the model spawned
-without a key, or a collected set whose order was not stabilised. See
-[reproducibility](guarantees.md).
+completion order, unkeyed commands or messages issued from tasks the model
+spawned or from queries one system issued concurrently, or a collected set whose
+order was not stabilised. `defer_keyed` and `emit_keyed` order commands and
+messages from such tasks and queries. See [reproducibility](guarantees.md).
 
 ## Shard count
 

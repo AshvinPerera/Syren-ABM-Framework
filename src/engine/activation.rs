@@ -128,8 +128,24 @@ impl SystemContext {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Identifies this run of the system among all running systems.
+    #[inline]
+    pub(crate) fn owner(&self) -> Owner {
+        Owner(std::ptr::from_ref(self) as usize)
+    }
+
+    /// Position of the system's code between queries: after every query it
+    /// has issued so far.
+    #[inline]
+    pub(crate) fn body_position(&self) -> ThreadPosition {
+        ThreadPosition {
+            key: OrderKey::system_body(self.run.system_id, self.peek_query()),
+            owner: self.owner(),
+        }
+    }
+
     /// Index the next query will receive.
-    pub(crate) fn peek_query(&self) -> u32 {
+    fn peek_query(&self) -> u32 {
         self.next_query.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
@@ -216,9 +232,9 @@ const QUERY_MASK: u64 = (1 << QUERY_BITS) - 1;
 
 impl OrderKey {
     #[inline]
-    fn new(scope: u64, query: u64, slot: u64) -> Self {
+    fn new(scope: Scope, query: u64, slot: u64) -> Self {
         Self {
-            key: scope << (SLOT_BITS + QUERY_BITS)
+            key: scope.0 << (SLOT_BITS + QUERY_BITS)
                 | query.min(QUERY_MASK) << SLOT_BITS
                 | slot.min(SLOT_MASK),
             sub: 0,
@@ -228,25 +244,19 @@ impl OrderKey {
     /// Position of a system's body before it issues `query`.
     #[inline]
     pub(crate) fn system_body(system_id: crate::engine::types::SystemID, query: u32) -> Self {
-        Self::new(u64::from(system_id) + 1, u64::from(query), 0)
+        Self::new(Scope::system(system_id), u64::from(query), 0)
     }
 
-    /// `0` outside any system, otherwise system id + 1.
+    /// The system or other code this position belongs to.
     #[inline]
-    fn scope(self) -> u64 {
-        self.key >> (SLOT_BITS + QUERY_BITS)
-    }
-
-    /// Whether this position belongs to `system_id`.
-    #[inline]
-    pub(crate) fn is_in_system(self, system_id: crate::engine::types::SystemID) -> bool {
-        self.scope() == u64::from(system_id) + 1
+    pub(crate) fn scope(self) -> Scope {
+        Scope(self.key >> (SLOT_BITS + QUERY_BITS))
     }
 
     /// Whether this position is outside every system and query block.
     #[inline]
-    pub(crate) fn is_outside(self) -> bool {
-        self.scope() == 0 && !self.in_block()
+    fn is_outside(self) -> bool {
+        self.scope() == Scope::OUTSIDE && !self.in_block()
     }
 
     /// Whether this position is inside a query block.
@@ -295,39 +305,81 @@ impl OrderKey {
     }
 }
 
+/// The code a position belongs to: `0` outside any system, system id + 1
+/// inside one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Scope(u64);
+
+impl Scope {
+    /// Code outside every system.
+    pub(crate) const OUTSIDE: Self = Self(0);
+
+    /// The system `system_id`.
+    #[inline]
+    pub(crate) fn system(system_id: crate::engine::types::SystemID) -> Self {
+        Self(u64::from(system_id) + 1)
+    }
+}
+
+/// Identity of one run of one system, distinct from every other system
+/// running in any world of the process; the default is no system.
+///
+/// A thread waiting inside one system can execute a task another system
+/// spawned. Comparing owners tells whether the thread's position belongs to
+/// the system that issued the task, also when several worlds run systems with
+/// the same id.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Owner(usize);
+
+/// Where a thread is executing: its position and the system run it is in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ThreadPosition {
+    pub(crate) key: OrderKey,
+    pub(crate) owner: Owner,
+}
+
 thread_local! {
-    static CURRENT_ORDER_KEY: std::cell::Cell<OrderKey> =
-        const { std::cell::Cell::new(OrderKey { key: 0, sub: 0 }) };
+    static CURRENT_POSITION: std::cell::Cell<ThreadPosition> =
+        const { std::cell::Cell::new(ThreadPosition {
+            key: OrderKey { key: 0, sub: 0 },
+            owner: Owner(0),
+        }) };
+}
+
+/// Returns the calling thread's [`ThreadPosition`].
+#[inline]
+pub(crate) fn current_position() -> ThreadPosition {
+    CURRENT_POSITION.with(std::cell::Cell::get)
 }
 
 /// Returns the calling thread's current [`OrderKey`].
 #[inline]
 pub(crate) fn current_order_key() -> OrderKey {
-    CURRENT_ORDER_KEY.with(std::cell::Cell::get)
+    current_position().key
 }
 
-/// Moves the calling thread to `key`.
+/// Moves the calling thread to `key` within its current owner.
 #[inline]
 pub(crate) fn set_order_key(key: OrderKey) {
-    CURRENT_ORDER_KEY.with(|cell| cell.set(key));
+    CURRENT_POSITION.with(|cell| {
+        cell.set(ThreadPosition { key, ..cell.get() });
+    });
 }
 
 /// Restarts the position of code running outside every system; called once
 /// its staged commands have been collected.
 pub(crate) fn reset_outside_position() {
-    CURRENT_ORDER_KEY.with(|cell| {
-        if cell.get().is_outside() {
-            cell.set(OrderKey::default());
-        }
-    });
+    if current_order_key().is_outside() {
+        set_order_key(OrderKey::default());
+    }
 }
 
-/// Runs `f` with `key` installed as the calling thread's [`OrderKey`],
-/// restoring the previous key afterwards (also on unwind).
+/// Runs `f` with `position` installed as the calling thread's position,
+/// restoring the previous one afterwards (also on unwind).
 #[inline]
-pub(crate) fn with_order_key<R>(key: OrderKey, f: impl FnOnce() -> R) -> R {
-    CURRENT_ORDER_KEY.with(|cell| {
-        let _restore = RestoreOnDrop::install(cell, key);
+pub(crate) fn with_position<R>(position: ThreadPosition, f: impl FnOnce() -> R) -> R {
+    CURRENT_POSITION.with(|cell| {
+        let _restore = RestoreOnDrop::install(cell, position);
         f()
     })
 }
