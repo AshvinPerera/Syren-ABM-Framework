@@ -359,6 +359,15 @@ pub enum ExecutionError {
         message: Box<str>,
     },
 
+    /// A component was accessed whose values a GPU system of the same run
+    /// wrote and that have not been copied back. The system did not declare the
+    /// access, or the code does not belong to a system.
+    #[cfg(feature = "gpu")]
+    GpuColumnNotSynced {
+        /// The component.
+        component_id: ComponentID,
+    },
+
     /// A required GPU buffer was missing during dispatch.
     #[cfg(feature = "gpu")]
     GpuMissingBuffer {
@@ -498,6 +507,11 @@ impl fmt::Display for ExecutionError {
             #[cfg(feature = "gpu")]
             ExecutionError::GpuShaderMismatch { message } =>
                 write!(f, "GPU shader does not fit its system: {message}"),
+
+            #[cfg(feature = "gpu")]
+            ExecutionError::GpuColumnNotSynced { component_id } =>
+                write!(f,
+                       "the values of component {component_id} are on the GPU: the access is not declared by the running system"),
 
             #[cfg(feature = "gpu")]
             ExecutionError::GpuMissingBuffer { archetype_id, component_id, access } =>

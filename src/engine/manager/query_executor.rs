@@ -47,9 +47,7 @@ use crate::engine::storage::TypeErasedAttribute;
 use crate::engine::types::{ArchetypeID, ChunkID, ComponentID, CHUNK_CAP};
 
 #[cfg(feature = "gpu")]
-use crate::engine::dirty::{DirtyChunks, Entry};
-#[cfg(feature = "gpu")]
-use std::sync::Arc;
+use crate::engine::dirty::DirtyChunks;
 
 /// Rows per block of the execution plan.
 ///
@@ -118,8 +116,6 @@ struct View {
     entities: Vec<*const Entity>,
     /// Row visit order of each chunk under `ShuffleFull`.
     permutations: Vec<Vec<u32>>,
-    #[cfg(feature = "gpu")]
-    dirty: Vec<Arc<Entry>>,
 }
 
 /// One block of the plan: rows `lo..hi` of `chunk` in `view` (positions in
@@ -240,7 +236,7 @@ pub(crate) fn plan<'a>(
     query: &BuiltQuery,
     ctx: QueryContext,
     with_entities: bool,
-    #[cfg(feature = "gpu")] dirty_chunks: Option<&DirtyChunks>,
+    #[cfg(feature = "gpu")] dirty: &DirtyChunks,
 ) -> Result<Plan<'a>, ExecutionError> {
     let n_reads = query.reads().len();
     let n_writes = query.writes().len();
@@ -358,15 +354,9 @@ pub(crate) fn plan<'a>(
         }
 
         #[cfg(feature = "gpu")]
-        let dirty = dirty_chunks
-            .map(|dirty_chunks| {
-                query
-                    .write_ids()
-                    .iter()
-                    .map(|&cid| dirty_chunks.resolve_entry(archetype_id, cid, chunks))
-                    .collect()
-            })
-            .unwrap_or_default();
+        for &cid in query.write_ids() {
+            dirty.mark_column(archetype_id, cid);
+        }
 
         guards
             ._reads
@@ -381,8 +371,6 @@ pub(crate) fn plan<'a>(
             writes: write_ptrs,
             entities: entity_ptrs,
             permutations: Vec::new(),
-            #[cfg(feature = "gpu")]
-            dirty,
         });
     }
 
@@ -513,10 +501,6 @@ impl Plan<'_> {
         let view = &self.views[block.view as usize];
         let chunk = block.chunk as usize;
         let (lo, hi) = (block.lo as usize, block.hi as usize);
-        #[cfg(feature = "gpu")]
-        for entry in &view.dirty {
-            entry.mark_dirty(chunk);
-        }
         let chunk_entities: &[Entity] = match view.entities.get(chunk) {
             // SAFETY: the metadata read guard in `_guards` keeps the
             // positions alive; the chunk holds `chunk_lens[chunk]` entities.
@@ -676,8 +660,6 @@ mod tests {
             writes: Vec::new(),
             entities: Vec::new(),
             permutations: Vec::new(),
-            #[cfg(feature = "gpu")]
-            dirty: Vec::new(),
         }
     }
 

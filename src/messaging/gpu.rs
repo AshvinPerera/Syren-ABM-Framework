@@ -12,8 +12,8 @@ use bytemuck::{Pod, Zeroable};
 use crate::engine::error::{ECSError, ECSResult, ExecutionError};
 use crate::engine::types::{ChannelID, GPUResourceID};
 use crate::gpu::{
-    BoundaryGpuDispatch, BoundaryKernelDesc, GPUBindingDesc, GPUBindingKind, GPUContext,
-    GPUResource,
+    BoundaryGpuDispatch, BoundaryKernelDesc, GPUBindingDesc, GPUBindingKind, GPUBindingSet,
+    GPUContext, GPUResource,
 };
 
 use super::error::MessagingError;
@@ -250,7 +250,7 @@ impl<M: GpuMessage> GpuMessageHandle<M> {
         self.specialisation
     }
 
-    /// GPU resource IDs to declare in `uses_resources()`/`writes_resources()`.
+    /// GPU resource IDs to declare in `GpuSystem::uses_resources`.
     #[inline]
     pub fn resource_ids(&self) -> GpuMessageResourceIds {
         self.resource_ids
@@ -828,6 +828,8 @@ pub struct GpuMessageResource {
     control_words: [u32; CONTROL_WORDS],
     downloaded_gpu_raw: Vec<u8>,
     buffers: Option<GpuBuffers>,
+    /// Changes when the buffers are replaced.
+    generation: u64,
 }
 
 impl GpuMessageResource {
@@ -874,6 +876,7 @@ impl GpuMessageResource {
             control_words,
             downloaded_gpu_raw: Vec::new(),
             buffers: None,
+            generation: 0,
         })
     }
 
@@ -1211,6 +1214,7 @@ impl GpuMessageResource {
             storage,
         );
 
+        self.generation += 1;
         self.buffers = Some(GpuBuffers {
             raw_cpu,
             raw_gpu,
@@ -1302,12 +1306,17 @@ impl GPUResource for GpuMessageResource {
         false
     }
 
-    fn bindings(&self) -> &[GPUBindingDesc] {
+    fn bindings(&self, _set: GPUBindingSet) -> &[GPUBindingDesc] {
         &BINDINGS
+    }
+
+    fn binding_generation(&self) -> u64 {
+        self.generation
     }
 
     fn encode_bind_group_entries<'a>(
         &'a self,
+        _set: GPUBindingSet,
         base: u32,
         out: &mut Vec<wgpu::BindGroupEntry<'a>>,
     ) -> ECSResult<()> {

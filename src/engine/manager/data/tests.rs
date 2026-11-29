@@ -641,6 +641,19 @@ mod general {
     }
 
     #[cfg(feature = "gpu")]
+    fn take_dirty(
+        data: &mut ECSData,
+        archetype: ArchetypeID,
+        component: ComponentID,
+        chunks: usize,
+    ) -> Vec<usize> {
+        let mut upload = data.dirty.begin_upload();
+        let taken = upload.take(archetype, component, chunks).to_vec();
+        upload.commit();
+        taken
+    }
+
+    #[cfg(feature = "gpu")]
     fn clear_dirty_for_entity(
         data: &mut ECSData,
         entity: Entity,
@@ -650,9 +663,7 @@ mod general {
         let chunk_count = data.archetypes[loc.archetype as usize]
             .chunk_count()
             .unwrap();
-        let _ = data
-            .gpu_dirty_chunks
-            .take_dirty_chunks(loc.archetype, component_id, chunk_count);
+        take_dirty(data, loc.archetype, component_id, chunk_count);
         (loc.archetype, chunk_count)
     }
 
@@ -679,9 +690,7 @@ mod general {
 
         world
             .with_exclusive(|data| {
-                let dirty =
-                    data.gpu_dirty_chunks
-                        .take_dirty_chunks(archetype_id, marker_id, chunk_count);
+                let dirty = take_dirty(data, archetype_id, marker_id, chunk_count);
                 assert_eq!(dirty, vec![0]);
                 Ok(())
             })
@@ -709,9 +718,7 @@ mod general {
 
         world
             .with_exclusive(|data| {
-                let dirty =
-                    data.gpu_dirty_chunks
-                        .take_dirty_chunks(archetype_id, marker_id, chunk_count);
+                let dirty = take_dirty(data, archetype_id, marker_id, chunk_count);
                 assert!(dirty.is_empty());
                 Ok(())
             })
@@ -743,9 +750,7 @@ mod general {
 
         world
             .with_exclusive(|data| {
-                let dirty =
-                    data.gpu_dirty_chunks
-                        .take_dirty_chunks(archetype_id, marker_id, chunk_count);
+                let dirty = take_dirty(data, archetype_id, marker_id, chunk_count);
                 assert_eq!(dirty, vec![0]);
                 Ok(())
             })

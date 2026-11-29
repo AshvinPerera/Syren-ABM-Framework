@@ -7,9 +7,9 @@
 //!   boundary in between (the channel is finalised there);
 //! - an explicit [`Scheduler::add_ordering`] edge runs the dependency first,
 //!   also with a boundary in between;
-//! - two systems whose access to components or environment keys conflicts run
-//!   in system-id order, in different stages but without a forced boundary,
-//!   unless an explicit ordering already orders them the other way.
+//! - two systems whose access to components, environment keys or GPU resources
+//!   conflicts run in system-id order, in different stages but without a forced
+//!   boundary, unless an explicit ordering already orders them the other way.
 //!
 //! Stages are packed greedily; among the systems that are ready, those on
 //! the longest remaining dependency chain are considered first (ties by
@@ -47,6 +47,49 @@ enum StageType {
     #[default]
     Cpu,
     Gpu,
+}
+
+/// What the stages of one run have in common.
+#[derive(Clone, Copy)]
+struct Run<'a> {
+    ecs: ECSReference<'a>,
+    simulation_seed: u64,
+    tick: u64,
+}
+
+/// The columns that are newer on the device while a schedule runs. None is once
+/// the run has ended: if it panics, they are given up.
+#[cfg(feature = "gpu")]
+struct DeviceColumns<'a>(ECSReference<'a>);
+
+#[cfg(feature = "gpu")]
+impl DeviceColumns<'_> {
+    /// Copies the columns back at the end of a run with the given result.
+    fn settle(self, result: ECSResult<()>) -> ECSResult<()> {
+        // If copying fails, `drop` gives the columns up.
+        result.and(self.0.sync_columns(None))
+    }
+}
+
+#[cfg(feature = "gpu")]
+impl Drop for DeviceColumns<'_> {
+    fn drop(&mut self) {
+        self.0.discard_pending_columns();
+    }
+}
+
+/// Whether the order of two systems matters for the GPU resources they use.
+#[cfg(feature = "gpu")]
+fn resource_conflict(a: &dyn System, b: &dyn System) -> bool {
+    match (a.gpu(), b.gpu()) {
+        (Some(a), Some(b)) => gpu::uses_conflict(a.uses_resources(), b.uses_resources()),
+        _ => false,
+    }
+}
+
+#[cfg(not(feature = "gpu"))]
+fn resource_conflict(_: &dyn System, _: &dyn System) -> bool {
+    false
 }
 
 /// A logical execution stage used by [`Scheduler`] during planning.
@@ -492,9 +535,14 @@ impl Scheduler {
             // Holds for the whole row: the edges it adds leave `a`, so they
             // give no node a path to `a` that it did not have.
             let before_a = predecessors.ancestors(a);
+            let system_a = &self.systems[sorted_indices[a]];
             for b in (a + 1)..n {
-                let conflict =
-                    access[a].component_conflict(access[b]) || access[a].env_conflict(access[b]);
+                let conflict = access[a].component_conflict(access[b])
+                    || access[a].env_conflict(access[b])
+                    || resource_conflict(
+                        system_a.as_ref(),
+                        self.systems[sorted_indices[b]].as_ref(),
+                    );
                 if !conflict || predecessors.has_edge(a, b) || before_a.contains(b) {
                     continue;
                 }
@@ -708,11 +756,15 @@ impl Scheduler {
                 }
                 selected
             }
-            SystemBackend::GPU => ready
-                .iter()
-                .copied()
-                .filter(|&pos| self.systems[sorted_indices[pos]].backend() == SystemBackend::GPU)
-                .collect(),
+            SystemBackend::GPU => {
+                let is_gpu = |&pos: &usize| {
+                    self.systems[sorted_indices[pos]].backend() == SystemBackend::GPU
+                };
+                // The systems of a stage run one after another, by id.
+                let mut selected: Vec<usize> = ready.iter().copied().filter(is_gpu).collect();
+                selected.sort_unstable();
+                selected
+            }
         }
     }
 
@@ -899,9 +951,9 @@ impl Scheduler {
         let mut resources = Vec::new();
         for &idx in &stage.system_indices {
             if let Some(gpu_cap) = self.systems[idx].gpu() {
-                for &rid in gpu_cap.writes_resources() {
-                    if !resources.contains(&rid) {
-                        resources.push(rid);
+                for used in gpu_cap.uses_resources().iter().filter(|used| used.write) {
+                    if !resources.contains(&used.id) {
+                        resources.push(used.id);
                     }
                 }
             }
@@ -976,140 +1028,164 @@ impl Scheduler {
             return Err(e.clone());
         }
 
+        let run = Run {
+            ecs,
+            simulation_seed,
+            tick,
+        };
+        #[cfg(feature = "gpu")]
+        if self.plan.iter().any(|s| s.stage_type == StageType::Gpu) {
+            let columns = DeviceColumns(ecs);
+            let result = self.run_stages(run, &mut on_lifecycle_events);
+            return columns.settle(result);
+        }
+        self.run_stages(run, &mut on_lifecycle_events)
+    }
+
+    fn run_stages(
+        &self,
+        run: Run<'_>,
+        on_lifecycle_events: &mut dyn FnMut(&CommandEvents) -> ECSResult<()>,
+    ) -> ECSResult<()> {
         for stage in &self.plan {
             match stage.stage_type {
-                StageType::Boundary => {
-                    let _stage = crate::span!("Stage::Boundary");
+                StageType::Boundary => self.run_boundary(stage, run, on_lifecycle_events)?,
+                StageType::Cpu => self.run_cpu_stage(stage, run)?,
+                StageType::Gpu => self.run_gpu_stage(stage, run)?,
+            }
+        }
+        Ok(())
+    }
 
-                    #[cfg(feature = "gpu")]
-                    {
-                        let _sync = crate::span!("GPU::sync_pending_to_cpu");
-                        gpu::sync_pending_to_cpu(ecs, &stage.gpu_write_resources)?;
-                    }
+    fn run_boundary(
+        &self,
+        stage: &Stage,
+        run: Run<'_>,
+        on_lifecycle_events: &mut dyn FnMut(&CommandEvents) -> ECSResult<()>,
+    ) -> ECSResult<()> {
+        let _stage = crate::span!("Stage::Boundary");
+        let ecs = run.ecs;
 
-                    match ecs.apply_deferred_commands_with_events() {
-                        Ok(events) => on_lifecycle_events(&events)?,
-                        Err(failure) => {
-                            on_lifecycle_events(&failure.events)?;
-                            return Err(failure.error);
-                        }
-                    }
+        #[cfg(feature = "gpu")]
+        if !stage.gpu_write_resources.is_empty() {
+            ecs.with_exclusive_unsynced(|data| data.sync_resources(&stage.gpu_write_resources))?;
+        }
 
-                    if !stage.finalised_channels.is_empty() {
-                        ecs.finalise_boundaries_with_profiles(
-                            &stage.finalised_channels,
-                            &stage.finalised_channel_profiles,
-                        )?;
-                    }
-                }
-
-                StageType::Cpu => {
-                    let _stage = crate::span!("Stage::Cpu", systems = stage.system_indices.len());
-
-                    let stage_run = ecs.begin_stage_run(stage.system_indices.len());
-                    let run_one = |member: usize, i: usize| -> ECSResult<()> {
-                        let sys = &self.systems[i];
-                        let id = sys.id();
-                        let _system = crate::span!(
-                            format!("System::{}", sys.name()),
-                            system_id = id,
-                            backend = "CPU"
-                        );
-                        let activation = ActivationContext {
-                            order: self.resolved_orders[i],
-                            seed: self.seed,
-                            tick,
-                            system_id: id,
-                        };
-                        let run_context = RunContext {
-                            simulation_seed,
-                            tick,
-                            system_id: id,
-                        };
-                        let declared = (!self.allow_undeclared_access).then(|| sys.access());
-                        let context = SystemContext::new(
-                            activation,
-                            run_context,
-                            declared,
-                            stage_run.owner(member),
-                            ecs.world_id(),
-                        );
-                        with_run_context(run_context, || {
-                            with_activation_context(activation, || {
-                                with_position(context.body_position(), || {
-                                    sys.run(ecs.with_context(&context))
-                                })
-                            })
-                        })
-                    };
-
-                    let run_stage = || match stage.system_indices.as_slice() {
-                        [only] => run_one(0, *only),
-                        indices => indices
-                            .par_iter()
-                            .enumerate()
-                            .map(|(member, &i)| run_one(member, i))
-                            .map(|result| result.err())
-                            .enumerate()
-                            .filter_map(|(member, error)| Some((member, error?)))
-                            .min_by_key(|&(member, _)| self.systems[indices[member]].id())
-                            .map_or(Ok(()), |(_, error)| Err(error)),
-                    };
-                    // Rayon waits for the other systems of the stage before
-                    // it propagates a panic, so nothing is still deferring
-                    // when the commands are discarded. No state of the caught
-                    // run is used: the panic always continues.
-                    let outcome = catch_unwind(AssertUnwindSafe(run_stage));
-                    let failed = !matches!(outcome, Ok(Ok(())));
-                    ecs.end_stage_run(&stage_run, failed);
-                    outcome.unwrap_or_else(|panic| resume_unwind(panic))?;
-                }
-
-                StageType::Gpu => {
-                    let _stage = crate::span!("Stage::Gpu", systems = stage.system_indices.len());
-
-                    #[cfg(not(feature = "gpu"))]
-                    {
-                        let _ = &stage;
-                        return Err(ECSError::from(ExecutionError::GpuNotEnabled));
-                    }
-
-                    #[cfg(feature = "gpu")]
-                    {
-                        for &idx in &stage.system_indices {
-                            let system = &self.systems[idx];
-                            let _system = crate::span!(
-                                format!("System::{}", system.name()),
-                                system_id = system.id(),
-                                backend = "GPU"
-                            );
-
-                            let gpu_cap = system.gpu().ok_or_else(|| {
-                                ECSError::from(ExecutionError::SchedulerInvariantViolation)
-                            })?;
-
-                            {
-                                let _execute = crate::span!("GPU::execute_gpu_system");
-                                let run_context = RunContext {
-                                    simulation_seed,
-                                    tick,
-                                    system_id: system.id(),
-                                };
-                                with_run_context(run_context, || {
-                                    gpu::execute_gpu_system(
-                                        ecs,
-                                        system.as_ref(),
-                                        gpu_cap,
-                                        run_context,
-                                    )
-                                })?;
-                            }
-                        }
-                    }
-                }
+        match ecs.apply_deferred_commands_with_events() {
+            Ok(events) => on_lifecycle_events(&events)?,
+            Err(failure) => {
+                on_lifecycle_events(&failure.events)?;
+                return Err(failure.error);
             }
         }
 
+        if !stage.finalised_channels.is_empty() {
+            ecs.finalise_boundaries_with_profiles(
+                &stage.finalised_channels,
+                &stage.finalised_channel_profiles,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn run_cpu_stage(&self, stage: &Stage, run: Run<'_>) -> ECSResult<()> {
+        let _stage = crate::span!("Stage::Cpu", systems = stage.system_indices.len());
+        let ecs = run.ecs;
+
+        #[cfg(feature = "gpu")]
+        {
+            let mut declared = stage.aggregate_access.read;
+            or_signature_in_place(&mut declared, &stage.aggregate_access.write);
+            ecs.sync_columns((!self.allow_undeclared_access).then_some(&declared))?;
+        }
+
+        let stage_run = ecs.begin_stage_run(stage.system_indices.len());
+        let run_one = |member: usize, i: usize| -> ECSResult<()> {
+            let sys = &self.systems[i];
+            let id = sys.id();
+            let _system = crate::span!(
+                format!("System::{}", sys.name()),
+                system_id = id,
+                backend = "CPU"
+            );
+            let activation = ActivationContext {
+                order: self.resolved_orders[i],
+                seed: self.seed,
+                tick: run.tick,
+                system_id: id,
+            };
+            let run_context = RunContext {
+                simulation_seed: run.simulation_seed,
+                tick: run.tick,
+                system_id: id,
+            };
+            let declared = (!self.allow_undeclared_access).then(|| sys.access());
+            let context = SystemContext::new(
+                activation,
+                run_context,
+                declared,
+                stage_run.owner(member),
+                ecs.world_id(),
+            );
+            with_run_context(run_context, || {
+                with_activation_context(activation, || {
+                    with_position(context.body_position(), || {
+                        sys.run(ecs.with_context(&context))
+                    })
+                })
+            })
+        };
+
+        let run_stage = || match stage.system_indices.as_slice() {
+            [only] => run_one(0, *only),
+            indices => indices
+                .par_iter()
+                .enumerate()
+                .map(|(member, &i)| run_one(member, i))
+                .map(|result| result.err())
+                .enumerate()
+                .filter_map(|(member, error)| Some((member, error?)))
+                .min_by_key(|&(member, _)| self.systems[indices[member]].id())
+                .map_or(Ok(()), |(_, error)| Err(error)),
+        };
+        // Rayon waits for the other systems of the stage before
+        // it propagates a panic, so nothing is still deferring
+        // when the commands are discarded. No state of the caught
+        // run is used: the panic always continues.
+        let outcome = catch_unwind(AssertUnwindSafe(run_stage));
+        let failed = !matches!(outcome, Ok(Ok(())));
+        ecs.end_stage_run(&stage_run, failed);
+        outcome.unwrap_or_else(|panic| resume_unwind(panic))
+    }
+
+    #[cfg(not(feature = "gpu"))]
+    fn run_gpu_stage(&self, _stage: &Stage, _run: Run<'_>) -> ECSResult<()> {
+        Err(ECSError::from(ExecutionError::GpuNotEnabled))
+    }
+
+    #[cfg(feature = "gpu")]
+    fn run_gpu_stage(&self, stage: &Stage, run: Run<'_>) -> ECSResult<()> {
+        let _stage = crate::span!("Stage::Gpu", systems = stage.system_indices.len());
+        for &idx in &stage.system_indices {
+            let system = &self.systems[idx];
+            let _system = crate::span!(
+                format!("System::{}", system.name()),
+                system_id = system.id(),
+                backend = "GPU"
+            );
+            let gpu_system = system
+                .gpu()
+                .ok_or_else(|| ECSError::from(ExecutionError::SchedulerInvariantViolation))?;
+            let run_context = RunContext {
+                simulation_seed: run.simulation_seed,
+                tick: run.tick,
+                system_id: system.id(),
+            };
+            let _execute = crate::span!("GPU::execute_gpu_system");
+            with_run_context(run_context, || {
+                gpu::execute_gpu_system(run.ecs, system.as_ref(), gpu_system, run_context)
+            })?;
+        }
         Ok(())
     }
 

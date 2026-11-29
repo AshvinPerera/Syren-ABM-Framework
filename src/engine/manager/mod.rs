@@ -53,6 +53,8 @@ mod phase;
 mod query_executor;
 mod query_param;
 
+#[cfg(feature = "gpu")]
+pub(crate) use data::DeviceParts;
 pub use data::ECSData;
 pub use ecs_manager::ECSManager;
 pub use ecs_reference::{BoundaryHandle, ECSReference};

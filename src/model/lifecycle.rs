@@ -18,7 +18,13 @@ pub(super) fn deliver(
     events: &CommandEvents,
 ) -> ECSResult<()> {
     let mut result = Ok(());
-    for earlier in ecs.take_undelivered_events() {
+    let undelivered = ecs.take_undelivered_events();
+    // A drain with events has copied everything back for the hooks.
+    #[cfg(feature = "gpu")]
+    if !undelivered.is_empty() {
+        ecs.world_ref().sync_columns(None)?;
+    }
+    for earlier in undelivered {
         result = result.and(agents.record(&earlier));
     }
     result = result.and(agents.record(events));

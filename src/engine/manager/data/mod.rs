@@ -33,8 +33,8 @@
 //! # GPU support (`feature = "gpu"`)
 //!
 //! When the `gpu` feature is enabled, `ECSData` additionally maintains:
-//! - A [`DirtyChunks`] tracker that records which component chunks were written
-//!   during a query, enabling selective CPU->GPU uploads.
+//! - The columns that are on the device, with a record of the chunks the CPU
+//!   changed since they were uploaded (`device`).
 //! - A [`GPUResourceRegistry`] for world-owned GPU buffers and bind-group resources.
 //!
 //! # Safety contract
@@ -44,10 +44,10 @@
 //! alive (the read phase is held) and that component borrows are tracked.
 
 use std::any::TypeId;
-
+use std::ops::Range;
 use std::sync::{Arc, RwLock};
 
-use crate::engine::archetype::Archetype;
+use crate::engine::archetype::{AddedValues, Archetype};
 use crate::engine::commands::{
     Command, CommandEvents, DespawnEvent, SpawnBatch, SpawnEvent, TemplateLifecycleBatch,
 };
@@ -74,7 +74,12 @@ use crate::gpu::{GPUResource, GPUResourceRegistry, GpuWorldState};
 use crate::engine::types::WordMap;
 
 mod commands;
+#[cfg(feature = "gpu")]
+mod device;
 mod structural;
+
+#[cfg(feature = "gpu")]
+pub(crate) use device::DeviceParts;
 
 /// Cached archetype-graph edge: `(component, added?, destination)`.
 type Edge = (ComponentID, bool, ArchetypeID);
@@ -97,7 +102,7 @@ pub struct ECSData {
     expected_rows: Vec<usize>,
 
     #[cfg(feature = "gpu")]
-    gpu_dirty_chunks: DirtyChunks,
+    dirty: DirtyChunks,
 
     #[cfg(feature = "gpu")]
     gpu_resources: GPUResourceRegistry,
@@ -133,8 +138,8 @@ struct QueryMatchEntry {
 
 /// Outcome of [`ECSData::coalesce`].
 enum Coalesced {
-    /// A run was applied; carries the touched archetypes.
-    Applied(ECSResult<Vec<ArchetypeID>>),
+    /// A run was applied.
+    Applied(ECSResult<()>),
     /// The command is to be applied on its own.
     Single(Command),
 }
@@ -181,7 +186,7 @@ impl ECSData {
             expected_rows: Vec::new(),
 
             #[cfg(feature = "gpu")]
-            gpu_dirty_chunks: DirtyChunks::new(),
+            dirty: DirtyChunks::default(),
 
             #[cfg(feature = "gpu")]
             gpu_resources: GPUResourceRegistry::new(),
@@ -240,52 +245,62 @@ impl ECSData {
         shard
     }
 
-    #[cfg(feature = "gpu")]
+    /// Notes that `rows` of an archetype are about to change.
     #[inline]
-    /// Returns a reference to the dirty chunks tracker.
-    ///
-    /// The dirty chunks tracker records which component chunks were modified
-    /// during query execution, enabling selective CPU->GPU uploads. This is
-    /// used by the GPU synchronisation layer to minimise data transfer
-    /// between host and device.
-    pub fn gpu_dirty_chunks(&self) -> &DirtyChunks {
-        &self.gpu_dirty_chunks
+    fn mark_rows(&self, archetype: ArchetypeID, rows: Range<usize>) {
+        #[cfg(feature = "gpu")]
+        self.dirty.mark_archetype_rows(archetype, rows);
+        #[cfg(not(feature = "gpu"))]
+        let _ = (archetype, rows);
     }
 
-    #[cfg(feature = "gpu")]
-    #[inline]
-    pub(crate) fn gpu_world_state(&self) -> &GpuWorldState {
-        &self.gpu_world_state
+    /// Notes that `count` rows are about to be added to an archetype, and
+    /// returns the first of them.
+    fn mark_new_rows(&self, archetype: ArchetypeID, count: usize) -> ECSResult<usize> {
+        let start = self.archetypes[archetype as usize].length()?;
+        self.mark_rows(archetype, start..start + count);
+        Ok(start)
     }
 
-    #[cfg(feature = "gpu")]
-    #[inline]
-    pub(crate) fn gpu_world_state_mut(&mut self) -> &mut GpuWorldState {
-        &mut self.gpu_world_state
-    }
-
-    #[cfg(feature = "gpu")]
-    #[inline]
-    pub(crate) fn gpu_execution_parts(
-        &mut self,
-    ) -> (
-        &[Archetype],
-        &DirtyChunks,
-        &mut GpuWorldState,
-        &GPUResourceRegistry,
+    /// Notes that rows of an archetype are about to be removed. The rows that
+    /// take their places are noted with them.
+    fn mark_removed_rows(
+        &self,
+        archetype: ArchetypeID,
+        rows: impl IntoIterator<Item = (ChunkID, RowID)>,
     ) {
-        (
-            &self.archetypes,
-            &self.gpu_dirty_chunks,
-            &mut self.gpu_world_state,
-            &self.gpu_resources,
-        )
+        for (chunk, row) in rows {
+            let row = chunk as usize * CHUNK_CAP + row as usize;
+            self.mark_rows(archetype, row..row + 1);
+        }
     }
 
-    #[cfg(feature = "gpu")]
-    #[inline]
-    pub(crate) fn gpu_download_parts(&mut self) -> (&mut [Archetype], &mut GpuWorldState) {
-        (&mut self.archetypes, &mut self.gpu_world_state)
+    /// Moves rows from one archetype to another.
+    fn migrate_rows(
+        &mut self,
+        source: ArchetypeID,
+        destination: ArchetypeID,
+        targets: &[(Entity, ChunkID, RowID)],
+        added: Vec<AddedValues>,
+    ) -> ECSResult<()> {
+        self.mark_removed_rows(source, targets.iter().map(|&(_, chunk, row)| (chunk, row)));
+        self.mark_new_rows(destination, targets.len())?;
+        let shards = &self.shards;
+        let (from, to) = Self::get_archetype_pair_mut(&mut self.archetypes, source, destination)?;
+        from.migrate_rows_batch(to, shards, targets, added)
+    }
+
+    /// Despawns the entities in rows of one archetype, given by descending row.
+    fn despawn_rows(
+        &mut self,
+        archetype: ArchetypeID,
+        targets: &[(Entity, ChunkID, RowID)],
+    ) -> ECSResult<()> {
+        self.mark_removed_rows(
+            archetype,
+            targets.iter().map(|&(_, chunk, row)| (chunk, row)),
+        );
+        self.archetypes[archetype as usize].despawn_rows_batch(&self.shards, targets)
     }
 
     fn get_or_create_archetype(&mut self, signature: &Signature) -> ECSResult<ArchetypeID> {
@@ -444,6 +459,9 @@ impl ECSData {
             .get_location(entity)?
             .ok_or(ECSError::from(SpawnError::StaleEntity(StaleEntityError)))?;
 
+        #[cfg(feature = "gpu")]
+        self.check_synced(&[loc.archetype], component_id)?;
+
         let arch = self
             .archetypes
             .get(loc.archetype as usize)
@@ -495,7 +513,7 @@ impl ECSData {
     /// Locks and plans `query` for execution.
     ///
     /// `with_entities` also lends every matched chunk's entity positions.
-    /// Write queries mark the chunks they visit dirty for GPU upload.
+    /// The columns that the query writes are uploaded to the GPU again.
     pub(crate) fn plan_query(
         &self,
         query: &BuiltQuery,
@@ -503,6 +521,10 @@ impl ECSData {
         with_entities: bool,
     ) -> Result<super::query_executor::Plan<'_>, ExecutionError> {
         let matches = self.matching_archetype_ids(query.signature())?;
+        #[cfg(feature = "gpu")]
+        for &(component_id, _) in query.access_order() {
+            self.check_synced(&matches, component_id)?;
+        }
         super::query_executor::plan(
             &self.archetypes,
             &matches,
@@ -510,7 +532,7 @@ impl ECSData {
             ctx,
             with_entities,
             #[cfg(feature = "gpu")]
-            (!query.write_ids().is_empty()).then_some(&self.gpu_dirty_chunks),
+            &self.dirty,
         )
     }
 

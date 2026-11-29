@@ -6,7 +6,10 @@
 //!
 //! - Component columns are mirrored in storage buffers. Before a dispatch, rows
 //!   that CPU code changed are uploaded.
-//! - After a dispatch, written columns are copied back to the CPU.
+//! - Columns that a system wrote stay on the device. They are copied back before
+//!   a CPU stage that declares them, before deferred commands are applied,
+//!   before [`with_exclusive`](crate::ECSReference::with_exclusive), and at the
+//!   end of the run.
 //! - Everything happens in the world's exclusive phase, so no query runs at the
 //!   same time.
 //!
@@ -18,14 +21,18 @@ mod context;
 mod dispatch;
 mod mirror;
 mod pipeline;
+mod readback;
 mod resource;
 mod runtime;
 mod shader;
 
 pub use context::GPUContext;
-pub use resource::{GPUBindingDesc, GPUBindingKind, GPUResource, GPUResourceRegistry};
+pub(crate) use resource::uses_conflict;
+pub use resource::{
+    GPUBindingDesc, GPUBindingKind, GPUBindingSet, GPUResource, GPUResourceRegistry, GPUResourceUse,
+};
 pub use runtime::{adapter_info, configure, release, GpuAdapterInfo, GpuOptions};
 
-pub(crate) use dispatch::{execute_gpu_system, sync_pending_to_cpu, GpuWorldState};
+pub(crate) use dispatch::{execute_gpu_system, GpuWorldState};
 #[cfg(feature = "messaging_gpu")]
 pub(crate) use dispatch::{with_boundary_dispatch, BoundaryGpuDispatch, BoundaryKernelDesc};

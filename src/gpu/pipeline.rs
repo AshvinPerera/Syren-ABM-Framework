@@ -1,4 +1,4 @@
-﻿//! Compute pipelines of systems and of the engine's own kernels.
+//! Compute pipelines of systems and of the engine's own kernels.
 //!
 //! # Binding model of systems
 //!

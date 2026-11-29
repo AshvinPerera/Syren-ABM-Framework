@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use syren::advanced::EntityShards;
 use syren::{
     AccessSets, Bundle, Command, ComponentID, ComponentRegistry, ECSError, ECSManager,
-    ECSReference, ECSResult, Entity, ExecutionError, GPUPod, GpuSystem, Scheduler, System,
-    SystemBackend, SystemID,
+    ECSReference, ECSResult, Entity, ExecutionError, GPUPod, GPUResourceUse, GpuSystem, Scheduler,
+    System, SystemBackend, SystemID,
 };
 
 /// Whether GPU tests can run. Without an adapter they are skipped, unless the
@@ -139,6 +139,7 @@ pub struct Shader {
     pub access: AccessSets,
     pub source: &'static str,
     pub own_row_only: bool,
+    pub uses: Vec<GPUResourceUse>,
 }
 
 impl Shader {
@@ -156,7 +157,13 @@ impl Shader {
             access,
             source,
             own_row_only: false,
+            uses: Vec::new(),
         }
+    }
+
+    pub fn uses(mut self, uses: &[GPUResourceUse]) -> Self {
+        self.uses = uses.to_vec();
+        self
     }
 
     pub fn own_row_only(mut self) -> Self {
@@ -186,6 +193,9 @@ impl System for Shader {
 impl GpuSystem for Shader {
     fn shader(&self) -> &'static str {
         self.source
+    }
+    fn uses_resources(&self) -> &[GPUResourceUse] {
+        &self.uses
     }
     fn accesses_own_row_only(&self) -> bool {
         self.own_row_only

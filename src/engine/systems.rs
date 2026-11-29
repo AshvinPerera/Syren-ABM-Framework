@@ -74,9 +74,9 @@
 use crate::engine::component::Signature;
 use crate::engine::error::{ECSError, ECSResult, ExecutionError, InvalidAccessReason};
 use crate::engine::manager::ECSReference;
-#[cfg(feature = "gpu")]
-use crate::engine::types::GPUResourceID;
 use crate::engine::types::{ChannelID, ComponentID, SystemID};
+#[cfg(feature = "gpu")]
+use crate::gpu::GPUResourceUse;
 
 use smallvec::SmallVec;
 
@@ -411,13 +411,9 @@ pub trait GpuSystem {
         false
     }
 
-    /// GPU resources read or used by this kernel.
-    fn uses_resources(&self) -> &[GPUResourceID] {
-        &[]
-    }
-
-    /// GPU resources that this kernel may write.
-    fn writes_resources(&self) -> &[GPUResourceID] {
+    /// GPU resources that the shader uses. Their bindings make up group 1, in
+    /// this order.
+    fn uses_resources(&self) -> &[GPUResourceUse] {
         &[]
     }
 }

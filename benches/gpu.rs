@@ -335,7 +335,7 @@ mod messages {
         BruteForceMessage, Capacity, GpuMessage, GpuMessageHandle, Message, MessageBufferSet,
     };
     use syren::model::{Model, ModelBuilder};
-    use syren::{FnSystem, GPUResourceID};
+    use syren::{FnSystem, GPUResourceUse};
 
     const MESSAGES: usize = 4_096;
 
@@ -373,7 +373,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 
     struct Producer {
         inner: Shader,
-        resources: [GPUResourceID; 1],
+        resources: [GPUResourceUse; 1],
     }
 
     impl Producer {
@@ -386,7 +386,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                     access,
                     source: EMIT,
                 },
-                resources: [orders.resource_ids().resource],
+                resources: [GPUResourceUse::write(orders.resource_ids().resource)],
             }
         }
     }
@@ -413,10 +413,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         fn shader(&self) -> &'static str {
             self.inner.source
         }
-        fn uses_resources(&self) -> &[GPUResourceID] {
-            &self.resources
-        }
-        fn writes_resources(&self) -> &[GPUResourceID] {
+        fn uses_resources(&self) -> &[GPUResourceUse] {
             &self.resources
         }
     }
@@ -444,7 +441,15 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             }))
             .build()
             .unwrap();
-        setup.spawn_energy(model.ecs(), MESSAGES);
+        for _ in 0..MESSAGES {
+            let mut bundle = Bundle::new();
+            bundle.insert(setup.energy, Energy(1));
+            model
+                .ecs()
+                .world_ref()
+                .defer(Command::Spawn { bundle })
+                .unwrap();
+        }
         (model, seen)
     }
 

@@ -5,7 +5,7 @@ use crate::agents::AgentTemplate;
 use crate::engine::component::ComponentRegistry;
 use crate::engine::systems::{AccessSets, FnSystem};
 #[cfg(feature = "messaging_gpu")]
-use crate::gpu::GPUBindingKind;
+use crate::gpu::{GPUBindingKind, GPUResourceUse};
 use crate::model::ModelError;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -642,8 +642,9 @@ fn gpu_message_handles_expose_stable_resource_bindings() {
         .ecs()
         .world_ref()
         .with_exclusive(|data| {
-            let ids = [b.resource_ids().resource, a.resource_ids().resource];
-            let layout = data.gpu_resources().flattened_binding_descs(&ids);
+            let uses =
+                [b.resource_ids(), a.resource_ids()].map(|ids| GPUResourceUse::write(ids.resource));
+            let layout = data.gpu_resources().binding_descs(&uses)?;
             assert_eq!(layout.len(), 12);
             assert_eq!(layout[1].kind, GPUBindingKind::StorageReadWrite);
             assert_eq!(layout[6].kind, GPUBindingKind::StorageRead);

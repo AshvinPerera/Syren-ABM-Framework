@@ -99,6 +99,8 @@ pub use engine::query::{BuiltQuery, QueryBuilder, QueryComponent, QuerySignature
 pub use engine::systems::GpuSystem;
 pub use engine::systems::System;
 pub use engine::systems::{AccessSets, FnSystem, SystemBackend};
+#[cfg(feature = "gpu")]
+pub use gpu::GPUResourceUse;
 
 // Channel-aware scheduling
 

@@ -195,7 +195,6 @@ impl DeviceRuntime {
     }
 
     /// Waits until every submission has finished.
-    #[cfg(feature = "messaging_gpu")]
     pub(crate) fn wait(&self) -> ECSResult<()> {
         self.context
             .device
@@ -210,13 +209,15 @@ impl DeviceRuntime {
     /// Checks that a buffer of `size` bytes can be created and bound as a
     /// storage buffer.
     pub(crate) fn check_storage_size(&self, size: u64) -> ECSResult<()> {
-        check_limit(
-            "bytes of a storage buffer",
-            size,
-            self.limits
-                .max_storage_buffer_binding_size
-                .min(self.limits.max_buffer_size),
-        )
+        check_limit("bytes of a storage buffer", size, self.max_storage_size())
+    }
+
+    /// Size of the largest buffer that can be bound as a storage buffer.
+    pub(crate) fn max_storage_size(&self) -> u64 {
+        let limits = &self.limits;
+        limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size)
     }
 }
 
@@ -271,4 +272,15 @@ pub(crate) fn dispatch_failed(what: &str, error: &dyn std::fmt::Display) -> ECSE
     ECSError::from(ExecutionError::GpuDispatchFailed {
         message: format!("{what}: {error}").into(),
     })
+}
+
+/// Device for unit tests, or `None` if there is no adapter. With the environment
+/// variable `SYREN_REQUIRE_GPU` set, a missing adapter is a failure.
+#[cfg(test)]
+pub(crate) fn test_runtime() -> Option<Arc<DeviceRuntime>> {
+    match shared_runtime() {
+        Ok(runtime) => Some(runtime),
+        Err(error) if std::env::var_os("SYREN_REQUIRE_GPU").is_some() => panic!("{error}"),
+        Err(_) => None,
+    }
 }

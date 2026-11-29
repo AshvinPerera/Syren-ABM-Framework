@@ -1,547 +1,385 @@
-#![cfg(feature = "gpu")]
+//! Copies of component columns in device buffers.
+//!
+//! A column is uploaded before a system that uses it is dispatched, as far as
+//! the CPU changed it. A column that a system wrote is newer on the device until
+//! [`Mirror::sync`] copies it back; meanwhile the CPU neither reads nor writes it
+//! and its rows do not move.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
+
+use rayon::prelude::*;
+use smallvec::SmallVec;
 
 use crate::engine::archetype::Archetype;
-use crate::engine::component::{iter_bits_from_words, ComponentRegistry, Signature};
+use crate::engine::component::{ComponentRegistry, Signature};
+use crate::engine::dirty::{DirtyChunks, DirtyUpload};
 use crate::engine::error::{ECSError, ECSResult, ExecutionError};
-use crate::engine::types::{ArchetypeID, ChunkID, ComponentID};
+use crate::engine::types::{ArchetypeID, ChunkID, ComponentID, CHUNK_CAP};
 
-#[cfg(feature = "gpu")]
-use crate::engine::dirty::DirtyChunks;
-
+use crate::gpu::readback::{Readback, Source};
 use crate::gpu::runtime::DeviceRuntime;
 
-#[inline]
-fn align_to_4(bytes: usize) -> usize {
-    (bytes + 3) & !3
+/// Size of the units in which device memory is copied.
+const COPY_UNIT: u64 = wgpu::COPY_BUFFER_ALIGNMENT;
+
+/// Number of bytes from which a copy is worth waking other threads for.
+const PARALLEL_COPY_BYTES: usize = 1 << 20;
+
+fn copy_size(rows: usize, row_size: usize) -> u64 {
+    ((rows * row_size) as u64).next_multiple_of(COPY_UNIT)
 }
 
-#[derive(Debug)]
-struct BufferEntry {
+/// A column on the device.
+struct DeviceColumn {
     buffer: wgpu::Buffer,
-    bytes: usize,
     row_size: usize,
+    /// Number of rows, if the column is newer on the device.
+    device_rows: Option<usize>,
 }
 
-#[derive(Debug)]
-struct ReadbackEntry {
-    buffer: wgpu::Buffer,
-    bytes: usize,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct DownloadTask {
-    archetype_index: usize,
-    archetype_id: ArchetypeID,
-    component_id: ComponentID,
-    bytes_total: usize,
-}
-
-#[derive(Debug)]
-pub struct Mirror {
-    buffers: HashMap<(ArchetypeID, ComponentID), BufferEntry>,
-    readback_buffers: HashMap<(ArchetypeID, ComponentID), ReadbackEntry>,
-    binding_generation: u64,
+/// The columns of one world that are on the device.
+#[derive(Default)]
+pub(crate) struct Mirror {
+    columns: BTreeMap<(ArchetypeID, ComponentID), DeviceColumn>,
+    /// Whether some column is newer on the device.
+    is_pending: bool,
+    /// Changes when a buffer is replaced.
+    generation: u64,
+    readback: Readback,
 }
 
 impl Mirror {
-    pub fn new() -> Self {
-        Self {
-            buffers: HashMap::new(),
-            readback_buffers: HashMap::new(),
-            binding_generation: 0,
-        }
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
     }
 
-    /// Monotonic generation for component buffers used in GPU bind groups.
-    #[inline]
-    pub(crate) fn binding_generation(&self) -> u64 {
-        self.binding_generation
-    }
-
-    /// Checks that the component identified by `component_id` is registered and GPU-safe,
-    /// returning its element size in bytes and its name. Uses the provided `ComponentRegistry`
-    /// to look up the component description.
-    ///
-    /// # Errors
-    /// Returns an error if the component is not registered or if it is not marked for GPU usage.
-    pub fn ensure_gpu_safe(
-        &self,
-        component_id: ComponentID,
-        registry: &ComponentRegistry,
-    ) -> ECSResult<(usize, &'static str)> {
-        let description = registry
-            .description_by_component_id(component_id)
-            .ok_or_else(|| ECSError::from(ExecutionError::MissingComponent { component_id }))?;
-
-        if !description.gpu_usage {
-            return Err(ECSError::from(ExecutionError::GpuUnsupportedComponent {
-                component_id,
-                name: description.name,
-            }));
-        }
-        Ok((description.size, description.name))
-    }
-
-    /// Upload dirty chunks for the required signature.
-    pub fn upload_signature_dirty_chunks(
+    /// Uploads what the CPU changed in `components` of the archetypes `matched`.
+    pub(crate) fn upload(
         &mut self,
         runtime: &DeviceRuntime,
         archetypes: &[Archetype],
-        signature: &Signature,
-        dirty: &DirtyChunks,
+        matched: &[ArchetypeID],
+        components: &[ComponentID],
+        dirty: &mut DirtyChunks,
         registry: &ComponentRegistry,
     ) -> ECSResult<()> {
-        let mut component_ids: Vec<ComponentID> =
-            iter_bits_from_words(&signature.components).collect();
-        component_ids.sort_unstable();
-
-        for archetype in archetypes {
-            let chunk_count = archetype.chunk_count()?;
-            if chunk_count == 0 {
-                continue;
-            }
-
-            for &component_id in &component_ids {
-                if archetype.has(component_id) {
-                    let (size, _) = self.ensure_gpu_safe(component_id, registry)?;
-                    self.upload_column_dirty_chunks(runtime, archetype, component_id, size, dirty)?;
+        let mut upload = dirty.begin_upload();
+        let row_sizes = components
+            .iter()
+            .map(|&id| gpu_row_size(registry, id))
+            .collect::<ECSResult<SmallVec<[usize; 8]>>>()?;
+        runtime.scope("uploading columns", || {
+            for &id in matched {
+                let archetype = &archetypes[id as usize];
+                for (&component, &row_size) in components.iter().zip(&row_sizes) {
+                    self.upload_column(runtime, archetype, component, row_size, &mut upload)?;
                 }
             }
-        }
-
+            ECSResult::Ok(())
+        })??;
+        upload.commit();
         Ok(())
     }
 
-    pub fn download_signature(
+    fn upload_column(
         &mut self,
         runtime: &DeviceRuntime,
-        archetypes: &mut [Archetype],
-        signature: &Signature,
-        registry: &ComponentRegistry,
+        archetype: &Archetype,
+        component: ComponentID,
+        row_size: usize,
+        upload: &mut DirtyUpload<'_>,
     ) -> ECSResult<()> {
-        let mut component_ids: Vec<ComponentID> =
-            iter_bits_from_words(&signature.components).collect();
-        component_ids.sort_unstable();
-
-        let mut tasks = Vec::new();
-
-        for (archetype_index, archetype) in archetypes.iter().enumerate() {
-            for &component_id in &component_ids {
-                if archetype.has(component_id) {
-                    let (size, _) = self.ensure_gpu_safe(component_id, registry)?;
-                    let len = archetype.length()?;
-                    if len == 0 {
-                        continue;
-                    }
-
-                    let bytes_total = align_to_4(len * size);
-                    self.ensure_buffer(
-                        runtime,
-                        archetype.archetype_id(),
-                        component_id,
-                        bytes_total,
-                        size,
-                    )?;
-                    self.ensure_readback_buffer(
-                        runtime,
-                        archetype.archetype_id(),
-                        component_id,
-                        bytes_total,
-                    );
-                    tasks.push(DownloadTask {
-                        archetype_index,
-                        archetype_id: archetype.archetype_id(),
-                        component_id,
-                        bytes_total,
-                    });
-                }
-            }
+        let id = archetype.archetype_id();
+        let rows = archetype.length()?;
+        let buffer = self.reserve(runtime, (id, component), rows, row_size)?;
+        let chunks = upload.take(id, component, rows.div_ceil(CHUNK_CAP));
+        if chunks.is_empty() {
+            return Ok(());
         }
-
-        self.download_columns_batched(runtime, archetypes, &tasks)?;
+        let column = archetype
+            .component_locked(component)
+            .ok_or(ExecutionError::MissingComponent {
+                component_id: component,
+            })?
+            .read()
+            .map_err(|_| poisoned())?;
+        for &chunk in chunks {
+            let valid = archetype.chunk_valid_length(chunk)?;
+            let (pointer, size) = column
+                .chunk_bytes(chunk as ChunkID, valid)
+                .ok_or(ExecutionError::InternalExecutionError)?;
+            // SAFETY: the column's read lock is held, and `chunk_bytes` covers
+            // initialised rows; GPU components have no padding.
+            let bytes = unsafe { std::slice::from_raw_parts(pointer, size) };
+            write_padded(runtime, buffer, chunk * CHUNK_CAP * row_size, bytes);
+        }
         Ok(())
     }
 
-    /// Size of one row of a mirrored column.
-    pub(crate) fn row_size(&self, archetype: ArchetypeID, component: ComponentID) -> Option<u64> {
-        let entry = self.buffers.get(&(archetype, component))?;
-        Some(entry.row_size as u64)
+    /// Returns the buffer of a column, replacing it by a larger one with the same
+    /// contents if it cannot hold `rows` rows.
+    fn reserve(
+        &mut self,
+        runtime: &DeviceRuntime,
+        key: (ArchetypeID, ComponentID),
+        rows: usize,
+        row_size: usize,
+    ) -> ECSResult<&wgpu::Buffer> {
+        let needed = copy_size(rows, row_size);
+        let old = self.columns.get(&key);
+        if old.is_none_or(|column| column.buffer.size() < needed) {
+            runtime.check_storage_size(needed)?;
+            let size = match old {
+                Some(column) => grown_size(column.buffer.size(), needed, runtime),
+                None => needed,
+            };
+            let device = &runtime.context.device;
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("syren_column"),
+                size,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let mut device_rows = None;
+            if let Some(column) = old {
+                let mut encoder = device.create_command_encoder(&Default::default());
+                encoder.copy_buffer_to_buffer(&column.buffer, 0, &buffer, 0, column.buffer.size());
+                // Submitted now, so that it precedes the writes of new rows.
+                runtime.context.queue.submit(Some(encoder.finish()));
+                device_rows = column.device_rows;
+            }
+            self.generation += 1;
+            self.columns.insert(
+                key,
+                DeviceColumn {
+                    buffer,
+                    row_size,
+                    device_rows,
+                },
+            );
+        }
+        Ok(&self.columns[&key].buffer)
     }
 
-    /// Binding of a mirrored column, limited to `(first row, rows)` if given.
+    /// Size of one row of a column, if it is on the device.
+    pub(crate) fn row_size(&self, archetype: ArchetypeID, component: ComponentID) -> Option<u64> {
+        let column = self.columns.get(&(archetype, component))?;
+        Some(column.row_size as u64)
+    }
+
+    /// Binding of a column, limited to `(first row, rows)` if given.
     pub(crate) fn binding(
         &self,
         archetype: ArchetypeID,
         component: ComponentID,
         rows: Option<(u32, u32)>,
     ) -> Option<wgpu::BufferBinding<'_>> {
-        let entry = self.buffers.get(&(archetype, component))?;
-        let row_size = entry.row_size as u64;
+        let column = self.columns.get(&(archetype, component))?;
         let (first, count) = match rows {
-            Some((first, count)) => (u64::from(first), Some(u64::from(count))),
+            Some((first, count)) => (first as usize, Some(count as usize)),
             None => (0, None),
         };
         Some(wgpu::BufferBinding {
-            buffer: &entry.buffer,
-            offset: first * row_size,
-            size: count.and_then(|count| {
-                wgpu::BufferSize::new(align_to_4(count as usize * entry.row_size) as u64)
-            }),
+            buffer: &column.buffer,
+            offset: (first * column.row_size) as u64,
+            size: count.and_then(|count| wgpu::BufferSize::new(copy_size(count, column.row_size))),
         })
     }
 
-    fn ensure_buffer(
+    /// Records that a dispatch wrote a column of `rows` rows.
+    pub(crate) fn set_written(
         &mut self,
-        runtime: &DeviceRuntime,
         archetype: ArchetypeID,
-        component_id: ComponentID,
-        bytes: usize,
-        row_size: usize,
-    ) -> ECSResult<()> {
-        let key = (archetype, component_id);
-
-        let recreate = match self.buffers.get(&key) {
-            None => true,
-            Some(e) => e.bytes < bytes,
-        };
-
-        if recreate {
-            let label = format!("abm_component_storage[a{} c{}]", archetype, component_id);
-
-            runtime.check_storage_size(bytes as u64)?;
-            let buffer = runtime.scope("creating a column buffer", || {
-                runtime
-                    .context
-                    .device
-                    .create_buffer(&wgpu::BufferDescriptor {
-                        label: Some(&label),
-                        size: bytes as u64,
-                        usage: wgpu::BufferUsages::STORAGE
-                            | wgpu::BufferUsages::COPY_DST
-                            | wgpu::BufferUsages::COPY_SRC,
-                        mapped_at_creation: false,
-                    })
-            })?;
-            self.buffers.insert(
-                key,
-                BufferEntry {
-                    buffer,
-                    bytes,
-                    row_size,
-                },
-            );
-            self.binding_generation = self.binding_generation.wrapping_add(1);
-        }
-        Ok(())
-    }
-
-    fn ensure_readback_buffer(
-        &mut self,
-        runtime: &DeviceRuntime,
-        archetype: ArchetypeID,
-        component_id: ComponentID,
-        bytes: usize,
+        component: ComponentID,
+        rows: usize,
     ) {
-        let key = (archetype, component_id);
-
-        let recreate = match self.readback_buffers.get(&key) {
-            None => true,
-            Some(e) => e.bytes < bytes,
-        };
-
-        if recreate {
-            let label = format!("abm_readback_staging[a{} c{}]", archetype, component_id);
-
-            let buffer = runtime
-                .context
-                .device
-                .create_buffer(&wgpu::BufferDescriptor {
-                    label: Some(&label),
-                    size: bytes as u64,
-                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-            self.readback_buffers
-                .insert(key, ReadbackEntry { buffer, bytes });
+        if let Some(column) = self.columns.get_mut(&(archetype, component)) {
+            column.device_rows = Some(rows);
+            self.is_pending = true;
         }
     }
 
-    fn upload_column_dirty_chunks(
+    /// Whether some column is newer on the device.
+    pub(crate) fn is_pending(&self) -> bool {
+        self.is_pending
+    }
+
+    /// Whether a column is newer on the device.
+    pub(crate) fn is_column_pending(&self, archetype: ArchetypeID, component: ComponentID) -> bool {
+        let column = self.columns.get(&(archetype, component));
+        column.is_some_and(|column| column.device_rows.is_some())
+    }
+
+    /// Copies the columns that are newer on the device back to the CPU: those of
+    /// the components in `components`, or all of them.
+    ///
+    /// On an error nothing is copied, and the columns stay newer on the device.
+    pub(crate) fn sync(
         &mut self,
         runtime: &DeviceRuntime,
-        archetype: &Archetype,
-        component_id: ComponentID,
-        component_size: usize,
-        dirty: &DirtyChunks,
+        archetypes: &[Archetype],
+        components: Option<&Signature>,
     ) -> ECSResult<()> {
-        let len = archetype.length()?;
-        if len == 0 {
-            return Ok(());
-        }
-
-        let chunk_count = archetype.chunk_count()?;
-        if chunk_count == 0 {
-            return Ok(());
-        }
-        let require_aligned = component_size.is_multiple_of(4);
-
-        let bytes_total = align_to_4(len * component_size);
-        self.ensure_buffer(
-            runtime,
-            archetype.archetype_id(),
-            component_id,
-            bytes_total,
-            component_size,
-        )?;
-
-        // Determine dirty chunks and clear them in the tracker.
-        let mut dirty_chunks =
-            dirty.take_dirty_chunks(archetype.archetype_id(), component_id, chunk_count);
-
-        if dirty_chunks.is_empty() {
-            return Ok(());
-        }
-
-        // Sort for deterministic upload order.
-        dirty_chunks.sort_unstable();
-
-        if !require_aligned {
-            return self.upload_column_full(runtime, archetype, component_id, component_size);
-        }
-
-        let storage = self
-            .buffers
-            .get(&(archetype.archetype_id(), component_id))
-            .unwrap();
-
-        let locked = archetype
-            .component_locked(component_id)
-            .ok_or_else(|| ECSError::from(ExecutionError::MissingComponent { component_id }))?;
-        let guard = locked.read().map_err(|_| {
-            ECSError::from(ExecutionError::LockPoisoned {
-                what: "attribute read lock (upload)",
-            })
-        })?;
-
-        let mut prefix_rows: Vec<usize> = Vec::with_capacity(chunk_count + 1);
-        prefix_rows.push(0);
-        for c in 0..chunk_count {
-            let v = archetype.chunk_valid_length(c)?;
-            let prev = *prefix_rows.last().unwrap();
-            prefix_rows.push(prev + v);
-        }
-
-        // Upload each dirty chunk slice into the correct offset in the packed GPU buffer.
-        for &chunk in &dirty_chunks {
-            let valid = archetype.chunk_valid_length(chunk)?;
-            if valid == 0 {
+        let selected = |component| components.is_none_or(|signature| signature.has(component));
+        let mut columns: Vec<HostColumn<'_>> = Vec::new();
+        let mut sources = Vec::new();
+        for (&(archetype, component), column) in &self.columns {
+            let Some(rows) = column.device_rows.filter(|_| selected(component)) else {
                 continue;
-            }
-
-            let chunk_id: ChunkID = chunk
-                .try_into()
-                .map_err(|_| ECSError::from(ExecutionError::InternalExecutionError))?;
-
-            let (ptr, bytes) = guard
-                .chunk_bytes(chunk_id, valid)
-                .ok_or_else(|| ECSError::from(ExecutionError::InternalExecutionError))?;
-
-            // Calculate offset into packed buffer
-            let row_off = prefix_rows[chunk];
-            let byte_off = row_off * component_size;
-
-            // Ensure alignment for write_buffer
-            if !byte_off.is_multiple_of(4) || !bytes.is_multiple_of(4) {
-                return self.upload_column_full(runtime, archetype, component_id, component_size);
-            }
-
-            let src = unsafe { std::slice::from_raw_parts(ptr, bytes) };
-            runtime
-                .context
-                .queue
-                .write_buffer(&storage.buffer, byte_off as u64, src);
-        }
-
-        Ok(())
-    }
-
-    fn upload_column_full(
-        &mut self,
-        runtime: &DeviceRuntime,
-        archetype: &Archetype,
-        component_id: ComponentID,
-        component_size: usize,
-    ) -> ECSResult<()> {
-        let len = archetype.length()?;
-        if len == 0 {
-            return Ok(());
-        }
-
-        let bytes_total = align_to_4(len * component_size);
-        self.ensure_buffer(
-            runtime,
-            archetype.archetype_id(),
-            component_id,
-            bytes_total,
-            component_size,
-        )?;
-
-        let storage = self
-            .buffers
-            .get(&(archetype.archetype_id(), component_id))
-            .unwrap();
-
-        let locked = archetype
-            .component_locked(component_id)
-            .ok_or_else(|| ECSError::from(ExecutionError::MissingComponent { component_id }))?;
-        let guard = locked.read().map_err(|_| {
-            ECSError::from(ExecutionError::LockPoisoned {
-                what: "attribute read lock (full upload)",
-            })
-        })?;
-
-        let mut host = vec![0u8; bytes_total];
-        let mut offset = 0usize;
-
-        let chunks = archetype.chunk_count()?;
-        for chunk in 0..chunks {
-            let valid = archetype.chunk_valid_length(chunk)?;
-            if valid == 0 {
-                continue;
-            }
-
-            let (pointer, bytes) = guard
-                .chunk_bytes(chunk as ChunkID, valid)
-                .ok_or_else(|| ECSError::from(ExecutionError::InternalExecutionError))?;
-            let source = unsafe { std::slice::from_raw_parts(pointer, bytes) };
-
-            host[offset..offset + bytes].copy_from_slice(source);
-            offset += bytes;
-        }
-
-        runtime
-            .context
-            .queue
-            .write_buffer(&storage.buffer, 0, &host);
-        Ok(())
-    }
-
-    fn download_columns_batched(
-        &mut self,
-        runtime: &DeviceRuntime,
-        archetypes: &mut [Archetype],
-        tasks: &[DownloadTask],
-    ) -> ECSResult<()> {
-        if tasks.is_empty() {
-            return Ok(());
-        }
-
-        let mut encoder =
-            runtime
-                .context
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("abm_readback_encoder"),
-                });
-
-        for task in tasks {
-            let storage = self
-                .buffers
-                .get(&(task.archetype_id, task.component_id))
-                .unwrap();
-            let staging = self
-                .readback_buffers
-                .get(&(task.archetype_id, task.component_id))
-                .unwrap();
-            encoder.copy_buffer_to_buffer(
-                &storage.buffer,
-                0,
-                &staging.buffer,
-                0,
-                task.bytes_total as u64,
-            );
-        }
-
-        runtime.context.queue.submit(Some(encoder.finish()));
-
-        let mut receivers = Vec::with_capacity(tasks.len());
-        for task in tasks {
-            let staging = self
-                .readback_buffers
-                .get(&(task.archetype_id, task.component_id))
-                .unwrap();
-            let slice = staging.buffer.slice(0..task.bytes_total as u64);
-            let (sender, receiver) = std::sync::mpsc::channel();
-            slice.map_async(wgpu::MapMode::Read, move |r| {
-                let _ = sender.send(r);
+            };
+            columns.push(HostColumn::lock(
+                &archetypes[archetype as usize],
+                component,
+                rows,
+            )?);
+            sources.push(Source {
+                buffer: &column.buffer,
+                offset: 0,
+                size: copy_size(rows, column.row_size),
             });
-            receivers.push(receiver);
         }
-
-        runtime
+        if sources.is_empty() {
+            return Ok(());
+        }
+        let encoder = runtime
             .context
             .device
-            .poll(wgpu::PollType::Wait {
-                submission_index: None,
-                timeout: None,
-            })
-            .map_err(|e| {
-                ECSError::from(ExecutionError::GpuDispatchFailed {
-                    message: format!("wgpu poll failed during map_async: {e:?}").into(),
-                })
-            })?;
+            .create_command_encoder(&Default::default());
+        self.readback.read(runtime, encoder, &sources, |bytes| {
+            copy_rows(&mut columns, bytes)
+        })?;
 
-        for (task, receiver) in tasks.iter().zip(receivers) {
-            receiver.recv().ok().transpose().map_err(|_| {
-                ECSError::from(ExecutionError::GpuDispatchFailed {
-                    message: "failed to map readback buffer".into(),
-                })
-            })?;
-
-            let staging = self
-                .readback_buffers
-                .get(&(task.archetype_id, task.component_id))
-                .unwrap();
-            let slice = staging.buffer.slice(0..task.bytes_total as u64);
-            let data = slice.get_mapped_range();
-            let host: &[u8] = &data;
-
-            let archetype = &mut archetypes[task.archetype_index];
-            let locked = archetype
-                .component_locked(task.component_id)
-                .ok_or_else(|| {
-                    ECSError::from(ExecutionError::MissingComponent {
-                        component_id: task.component_id,
-                    })
-                })?;
-            let mut guard = locked.write().map_err(|_| {
-                ECSError::from(ExecutionError::LockPoisoned {
-                    what: "attribute write lock (download)",
-                })
-            })?;
-
-            let mut offset = 0usize;
-            let chunks = archetype.chunk_count()?;
-            for chunk in 0..chunks {
-                let valid = archetype.chunk_valid_length(chunk)?;
-                if valid == 0 {
-                    continue;
-                }
-
-                let (pointer, bytes) = guard
-                    .chunk_bytes_mut(chunk as ChunkID, valid)
-                    .ok_or_else(|| ECSError::from(ExecutionError::InternalExecutionError))?;
-                let destination = unsafe { std::slice::from_raw_parts_mut(pointer, bytes) };
-
-                destination.copy_from_slice(&host[offset..offset + bytes]);
-                offset += bytes;
+        for (&(_, component), column) in &mut self.columns {
+            if selected(component) {
+                column.device_rows = None;
             }
+        }
+        self.is_pending = self
+            .columns
+            .values()
+            .any(|column| column.device_rows.is_some());
+        Ok(())
+    }
 
-            drop(data);
-            staging.buffer.unmap();
+    /// Gives up the columns that are newer on the device: the CPU's values count
+    /// and are uploaded again.
+    pub(crate) fn discard_pending(&mut self, dirty: &DirtyChunks) {
+        for (&(archetype, component), column) in &mut self.columns {
+            if column.device_rows.take().is_some() {
+                dirty.mark_column(archetype, component);
+            }
+        }
+        self.is_pending = false;
+    }
+}
+
+/// Size of the buffer that replaces one of `old` bytes to hold `needed` bytes:
+/// half as large again, as far as the device can bind it.
+fn grown_size(old: u64, needed: u64, runtime: &DeviceRuntime) -> u64 {
+    let max = runtime.max_storage_size() / COPY_UNIT * COPY_UNIT;
+    needed.max((old + old / 2).next_multiple_of(COPY_UNIT).min(max))
+}
+
+/// Writes `bytes` followed by zeros up to a multiple of the copy unit.
+fn write_padded(runtime: &DeviceRuntime, buffer: &wgpu::Buffer, offset: usize, bytes: &[u8]) {
+    let queue = &runtime.context.queue;
+    let whole = bytes.len() - bytes.len() % COPY_UNIT as usize;
+    queue.write_buffer(buffer, offset as u64, &bytes[..whole]);
+    let rest = &bytes[whole..];
+    if !rest.is_empty() {
+        let mut last = [0; COPY_UNIT as usize];
+        last[..rest.len()].copy_from_slice(rest);
+        queue.write_buffer(buffer, (offset + whole) as u64, &last);
+    }
+}
+
+/// Row size of a component that may be used on the GPU.
+fn gpu_row_size(registry: &ComponentRegistry, component_id: ComponentID) -> ECSResult<usize> {
+    let description = registry
+        .description_by_component_id(component_id)
+        .ok_or(ExecutionError::MissingComponent { component_id })?;
+    if !description.gpu_usage {
+        return Err(ECSError::from(ExecutionError::GpuUnsupportedComponent {
+            component_id,
+            name: description.name,
+        }));
+    }
+    Ok(description.size)
+}
+
+fn poisoned() -> ExecutionError {
+    ExecutionError::LockPoisoned {
+        what: "component column (GPU)",
+    }
+}
+
+/// A column of the CPU, locked for writing.
+struct HostColumn<'a> {
+    guard: parking_lot::RwLockWriteGuard<'a, Box<dyn crate::engine::storage::TypeErasedAttribute>>,
+    rows: usize,
+}
+
+impl<'a> HostColumn<'a> {
+    /// # Errors
+    /// [`ExecutionError::SchedulerInvariantViolation`] if the archetype does not
+    /// have `rows` rows.
+    fn lock(archetype: &'a Archetype, component: ComponentID, rows: usize) -> ECSResult<Self> {
+        if archetype.length()? != rows {
+            return Err(ExecutionError::SchedulerInvariantViolation.into());
+        }
+        let guard = archetype
+            .component_locked(component)
+            .ok_or(ExecutionError::MissingComponent {
+                component_id: component,
+            })?
+            .write()
+            .map_err(|_| poisoned())?;
+        Ok(Self { guard, rows })
+    }
+
+    /// Appends the bytes of each chunk, together with those that replace them.
+    fn append_chunks<'b>(
+        &'b mut self,
+        mut source: &'b [u8],
+        out: &mut Vec<(&'b mut [u8], &'b [u8])>,
+    ) -> ECSResult<()> {
+        for chunk in 0..self.rows.div_ceil(CHUNK_CAP) {
+            let valid = (self.rows - chunk * CHUNK_CAP).min(CHUNK_CAP);
+            let (pointer, size) = self
+                .guard
+                .chunk_bytes_mut(chunk as ChunkID, valid)
+                .ok_or(ExecutionError::InternalExecutionError)?;
+            // SAFETY: the column is locked for writing and borrowed for `'b`, the
+            // bytes are the initialised rows of one chunk, and no other slice
+            // covers this chunk. Any bytes are valid values of a GPU component.
+            let target = unsafe { std::slice::from_raw_parts_mut(pointer, size) };
+            let (bytes, rest) = source
+                .split_at_checked(size)
+                .ok_or(ExecutionError::InternalExecutionError)?;
+            out.push((target, bytes));
+            source = rest;
         }
         Ok(())
     }
+}
+
+/// Copies the bytes of each column, in parallel over chunks if there are many.
+fn copy_rows(columns: &mut [HostColumn<'_>], bytes: &[&[u8]]) -> ECSResult<()> {
+    let mut chunks = Vec::new();
+    let total: usize = bytes.iter().map(|source| source.len()).sum();
+    for (column, &source) in columns.iter_mut().zip(bytes) {
+        column.append_chunks(source, &mut chunks)?;
+    }
+    if total < PARALLEL_COPY_BYTES {
+        chunks
+            .into_iter()
+            .for_each(|(target, source)| target.copy_from_slice(source));
+    } else {
+        chunks
+            .into_par_iter()
+            .for_each(|(target, source)| target.copy_from_slice(source));
+    }
+    Ok(())
 }

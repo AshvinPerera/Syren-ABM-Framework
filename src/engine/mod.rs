@@ -37,4 +37,4 @@ pub mod worker_stage;
 pub mod workers;
 
 #[cfg(feature = "gpu")]
-pub mod dirty;
+pub(crate) mod dirty;

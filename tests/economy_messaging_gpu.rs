@@ -66,8 +66,7 @@ struct EconomyGpuIds {
 
 struct HouseholdOrderGpuSystem {
     access: AccessSets,
-    resources: [syren::GPUResourceID; 1],
-    writes: [syren::GPUResourceID; 1],
+    resources: [syren::GPUResourceUse; 1],
 }
 
 impl HouseholdOrderGpuSystem {
@@ -81,8 +80,7 @@ impl HouseholdOrderGpuSystem {
         let resource = orders.resource_ids().resource;
         Self {
             access,
-            resources: [resource],
-            writes: [resource],
+            resources: [syren::GPUResourceUse::write(resource)],
         }
     }
 }
@@ -160,18 +158,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 "#
     }
 
-    fn uses_resources(&self) -> &[syren::GPUResourceID] {
+    fn uses_resources(&self) -> &[syren::GPUResourceUse] {
         &self.resources
-    }
-
-    fn writes_resources(&self) -> &[syren::GPUResourceID] {
-        &self.writes
     }
 }
 
 struct HouseholdReceiptGpuSystem {
     access: AccessSets,
-    resources: [syren::GPUResourceID; 1],
+    resources: [syren::GPUResourceUse; 1],
 }
 
 impl HouseholdReceiptGpuSystem {
@@ -184,7 +178,9 @@ impl HouseholdReceiptGpuSystem {
         access.consumes.insert(receipts.channel_id());
         Self {
             access,
-            resources: [receipts.resource_ids().resource],
+            resources: [syren::GPUResourceUse::read(
+                receipts.resource_ids().resource,
+            )],
         }
     }
 }
@@ -263,7 +259,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 "#
     }
 
-    fn uses_resources(&self) -> &[syren::GPUResourceID] {
+    fn uses_resources(&self) -> &[syren::GPUResourceUse] {
         &self.resources
     }
 }

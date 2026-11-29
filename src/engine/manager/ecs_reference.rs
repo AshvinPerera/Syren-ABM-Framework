@@ -116,12 +116,28 @@ impl<'a> ECSReference<'a> {
 
     /// Executes a closure with **exclusive access** to the ECS world.
     ///
+    /// Component values that GPU systems wrote are copied back first.
+    ///
     /// # Errors
     /// [`ExecutionError::StructuralMutationDuringIteration`] if any query or
     /// read phase is active, including one held by the calling thread; the
     /// call never blocks waiting for readers.
     #[inline]
     pub fn with_exclusive<R>(&self, f: impl FnOnce(&mut ECSData) -> ECSResult<R>) -> ECSResult<R> {
+        self.with_exclusive_unsynced(|data| {
+            #[cfg(feature = "gpu")]
+            data.sync_columns(None)?;
+            f(data)
+        })
+    }
+
+    /// [`with_exclusive`](Self::with_exclusive), leaving on the device what is
+    /// newer there.
+    #[inline]
+    pub(crate) fn with_exclusive_unsynced<R>(
+        &self,
+        f: impl FnOnce(&mut ECSData) -> ECSResult<R>,
+    ) -> ECSResult<R> {
         if self.manager.active_iters.load(Ordering::Acquire) != 0 {
             return Err(ECSError::from(
                 ExecutionError::StructuralMutationDuringIteration,
@@ -131,6 +147,32 @@ impl<'a> ECSReference<'a> {
         // SAFETY: We hold the exclusive phase lock.
         let data = unsafe { self.manager.data_mut_unchecked(&_phase) };
         f(data)
+    }
+
+    /// Copies the columns that are newer on the device back: those of
+    /// `components`, or all of them.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn sync_columns(&self, components: Option<&crate::Signature>) -> ECSResult<()> {
+        let is_pending = {
+            let phase = self.manager.phase_read()?;
+            // SAFETY: shared phase lock held.
+            unsafe { self.manager.data_ref_unchecked(&phase) }.has_pending_columns()
+        };
+        if !is_pending {
+            return Ok(());
+        }
+        self.with_exclusive_unsynced(|data| data.sync_columns(components))
+    }
+
+    /// Gives up what is newer on the device.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn discard_pending_columns(&self) {
+        // While another thread reads the world, the columns stay on the device;
+        // the next drain or run copies them back.
+        let _ = self.with_exclusive_unsynced(|data| {
+            data.discard_pending_columns();
+            Ok(())
+        });
     }
 
     /// Position of the calling code, for ordering what it issues.

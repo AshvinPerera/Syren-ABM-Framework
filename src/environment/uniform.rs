@@ -68,7 +68,7 @@ use wgpu::util::DeviceExt;
 
 use crate::engine::error::{ECSError, ECSResult, ExecutionError};
 use crate::engine::types::ChannelID;
-use crate::gpu::{GPUBindingDesc, GPUContext, GPUResource};
+use crate::gpu::{GPUBindingDesc, GPUBindingSet, GPUContext, GPUResource};
 
 use super::error::{EnvironmentError, EnvironmentResult};
 use super::store::Environment;
@@ -299,7 +299,7 @@ impl GPUResource for EnvUniformBuffer {
         Ok(())
     }
 
-    fn bindings(&self) -> &[GPUBindingDesc] {
+    fn bindings(&self, _set: GPUBindingSet) -> &[GPUBindingDesc] {
         // One read-only uniform binding.
         static B: [GPUBindingDesc; 1] = [GPUBindingDesc {
             kind: crate::gpu::GPUBindingKind::StorageRead,
@@ -312,6 +312,7 @@ impl GPUResource for EnvUniformBuffer {
     /// Returns an error if the GPU buffer has not been created yet.
     fn encode_bind_group_entries<'a>(
         &'a self,
+        _set: GPUBindingSet,
         base: u32,
         out: &mut Vec<wgpu::BindGroupEntry<'a>>,
     ) -> ECSResult<()> {
@@ -325,6 +326,10 @@ impl GPUResource for EnvUniformBuffer {
             resource: buf.as_entire_binding(),
         });
         Ok(())
+    }
+
+    fn binding_generation(&self) -> u64 {
+        u64::from(self.gpu_buf.is_some())
     }
 
     fn as_any(&self) -> &dyn std::any::Any {

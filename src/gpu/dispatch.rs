@@ -2,7 +2,7 @@
 //!
 //! A system is dispatched once per matching archetype, in archetype order. All
 //! dispatches of a system are encoded into one submission, which is not waited
-//! for.
+//! for: what it writes stays on the device until the CPU needs it.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -11,15 +11,17 @@ use smallvec::SmallVec;
 
 use crate::engine::activation::RunContext;
 use crate::engine::archetype::Archetype;
-use crate::engine::component::{iter_bits_from_words, or_signature_in_place, Signature};
+use crate::engine::component::{iter_bits_from_words, Signature};
 use crate::engine::error::{ECSError, ECSResult, ExecutionError, GpuLimit};
-use crate::engine::manager::ECSReference;
+use crate::engine::manager::{DeviceParts, ECSReference};
 use crate::engine::systems::{AccessSets, GpuSystem, System};
-use crate::engine::types::{ArchetypeID, ComponentID, GPUAccessMode, GPUResourceID, SystemID};
+use crate::engine::types::{ArchetypeID, ComponentID, GPUAccessMode, SystemID};
 
 use crate::gpu::mirror::Mirror;
 use crate::gpu::pipeline::{SystemPipeline, SystemPipelineDesc};
-use crate::gpu::resource::{GPUBindingDesc, GPUBindingKind, GPUResourceRegistry};
+#[cfg(feature = "messaging_gpu")]
+use crate::gpu::resource::GPUBindingDesc;
+use crate::gpu::resource::{GPUResourceRegistry, GPUResourceUse};
 use crate::gpu::runtime::{check_limit, DeviceRuntime};
 
 /// Uniform parameters of one dispatch, as shaders see them.
@@ -41,7 +43,6 @@ const PARAMS_SIZE: u64 = size_of::<Params>() as u64;
 /// GPU state owned by one ECS world.
 pub(crate) struct GpuWorldState {
     pub(crate) mirror: Mirror,
-    pub(crate) pending_download: Signature,
     params: Option<wgpu::Buffer>,
     /// Changes when the parameter buffer is replaced.
     params_generation: u64,
@@ -52,8 +53,7 @@ impl GpuWorldState {
     /// Creates empty world-local GPU state.
     pub(crate) fn new() -> Self {
         Self {
-            mirror: Mirror::new(),
-            pending_download: Signature::default(),
+            mirror: Mirror::default(),
             params: None,
             params_generation: 0,
             bind_groups: BindGroupCache::default(),
@@ -140,75 +140,39 @@ struct ColumnGroupKey {
     bound_rows: Option<(u32, u32)>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct ResourceGroupKey {
-    system_id: SystemID,
-    resources: SmallVec<[GPUResourceID; 4]>,
-    bindings: SmallVec<[GPUBindingKind; 8]>,
+/// Bind group of a system's resources, with what it was created from.
+struct ResourceGroup {
+    uses: SmallVec<[GPUResourceUse; 4]>,
+    generations: SmallVec<[u64; 4]>,
+    group: Arc<wgpu::BindGroup>,
 }
 
-/// Bind groups of previous dispatches, valid for one generation of buffers.
+/// Bind groups of previous dispatches.
 #[derive(Default)]
 struct BindGroupCache {
     columns: HashMap<ColumnGroupKey, Arc<wgpu::BindGroup>>,
-    resources: HashMap<ResourceGroupKey, Arc<wgpu::BindGroup>>,
+    /// Generation of the buffers in `columns`.
     column_generation: (u64, u64),
-    resource_generation: u64,
+    resources: HashMap<SystemID, ResourceGroup>,
+    /// Number of bind groups created.
+    #[cfg(test)]
+    created: usize,
 }
 
 impl BindGroupCache {
-    fn sync(&mut self, column_generation: (u64, u64), resource_generation: u64) {
-        if self.column_generation != column_generation {
+    fn sync_columns(&mut self, generation: (u64, u64)) {
+        if self.column_generation != generation {
             self.columns.clear();
-            self.column_generation = column_generation;
-        }
-        if self.resource_generation != resource_generation {
-            self.resources.clear();
-            self.resource_generation = resource_generation;
+            self.column_generation = generation;
         }
     }
-}
 
-/// Synchronize pending GPU downloads into ECS storage.
-pub(crate) fn sync_pending_to_cpu(
-    ecs: ECSReference<'_>,
-    affected_resources: &[GPUResourceID],
-) -> ECSResult<()> {
-    ecs.with_exclusive(|data| {
-        // A CPU-only model has no GPU work to synchronise. Return before
-        // touching the device so a model that uses no GPU resources never
-        // initialises a GPU adapter, which fails on machines without one.
-        let pending = data.gpu_world_state().pending_download;
-        let no_columns = pending.components.iter().all(|&w| w == 0);
-        if affected_resources.is_empty() && no_columns {
-            return Ok(());
+    fn note_created(&mut self) {
+        #[cfg(test)]
+        {
+            self.created += 1;
         }
-
-        let runtime = data.gpu_resources_mut().runtime()?;
-        let resources = data.gpu_resources_mut();
-        resources.ensure_created(&runtime.context)?;
-        if affected_resources.is_empty() {
-            resources.download_pending(&runtime.context)?;
-        } else {
-            resources.download_pending_filtered(&runtime.context, affected_resources)?;
-        }
-        if no_columns {
-            return Ok(());
-        }
-
-        let registry = data.registry().clone();
-        let registry = registry.read().map_err(|_| {
-            ECSError::from(ExecutionError::LockPoisoned {
-                what: "component registry",
-            })
-        })?;
-        let (archetypes, world_state) = data.gpu_download_parts();
-        world_state
-            .mirror
-            .download_signature(&runtime, archetypes, &pending, &registry)?;
-        world_state.pending_download = Signature::default();
-        Ok(())
-    })
+    }
 }
 
 /// Executes a single GPU-backed ECS system with exclusive world access.
@@ -218,54 +182,69 @@ pub(crate) fn execute_gpu_system(
     gpu: &dyn GpuSystem,
     run_context: RunContext,
 ) -> ECSResult<()> {
-    ecs.with_exclusive(|data| {
-        let columns = Columns::of(system.access());
-        let runtime = data.gpu_resources_mut().runtime()?;
-        data.gpu_resources_mut().ensure_created(&runtime.context)?;
-        data.gpu_resources_mut().upload_dirty(&runtime.context)?;
+    ecs.with_exclusive_unsynced(|data| {
+        let DeviceParts {
+            archetypes,
+            registry,
+            dirty,
+            world,
+            resources,
+        } = data.device_parts();
+        let runtime = resources.runtime()?;
+        resources.prepare(&runtime)?;
 
-        let registry = data.registry().clone();
-        let registry = registry.read().map_err(|_| {
-            ECSError::from(ExecutionError::LockPoisoned {
-                what: "component registry",
-            })
-        })?;
+        let columns = Columns::of(system.access());
+        let matched = matching(archetypes, &columns)?;
+        let components: SmallVec<[ComponentID; 8]> = columns.all().map(|(id, _)| id).collect();
         {
-            let (archetypes, dirty_chunks, world_state, gpu_resources) = data.gpu_execution_parts();
-            world_state.mirror.upload_signature_dirty_chunks(
+            let registry = registry.read().map_err(|_| {
+                ECSError::from(ExecutionError::LockPoisoned {
+                    what: "component registry",
+                })
+            })?;
+            let mirror = &mut world.mirror;
+            mirror.upload(
                 &runtime,
                 archetypes,
-                &columns.signature(),
-                dirty_chunks,
+                &matched,
+                &components,
+                dirty,
                 &registry,
             )?;
-            let dispatch = Dispatch {
-                runtime: &runtime,
-                system_id: system.id(),
-                gpu,
-                run_context,
-                columns: &columns,
-                resources: gpu_resources,
-            };
-            dispatch.run(world_state, archetypes)?;
         }
-
-        or_signature_in_place(
-            &mut data.gpu_world_state_mut().pending_download,
-            &system.access().write,
-        );
-        let writes = gpu.writes_resources();
-        let written = if writes.is_empty() {
-            gpu.uses_resources()
-        } else {
-            writes
+        let dispatch = Dispatch {
+            runtime: &runtime,
+            system_id: system.id(),
+            gpu,
+            run_context,
+            columns: &columns,
+            resources,
         };
-        for &resource_id in written {
-            data.gpu_resources_mut()
-                .mark_pending_download(resource_id)?;
+        dispatch.run(world, archetypes, &matched)?;
+
+        for &archetype in &matched {
+            let rows = archetypes[archetype as usize].length()?;
+            for &component in &columns.writes {
+                world.mirror.set_written(archetype, component, rows);
+            }
+        }
+        for used in gpu.uses_resources().iter().filter(|used| used.write) {
+            resources.mark_pending_download(used.id)?;
         }
         Ok(())
     })
+}
+
+/// Archetypes with rows that have the components of a system.
+fn matching(archetypes: &[Archetype], columns: &Columns) -> ECSResult<SmallVec<[ArchetypeID; 8]>> {
+    let signature = columns.signature();
+    let mut matched = SmallVec::new();
+    for archetype in archetypes {
+        if archetype.signature().contains_all(&signature) && archetype.length()? > 0 {
+            matched.push(archetype.archetype_id());
+        }
+    }
+    Ok(matched)
 }
 
 /// One run of a GPU system.
@@ -279,14 +258,14 @@ struct Dispatch<'a> {
 }
 
 impl Dispatch<'_> {
-    fn run(&self, world: &mut GpuWorldState, archetypes: &[Archetype]) -> ECSResult<()> {
-        let mut resource_ids: SmallVec<[GPUResourceID; 4]> = SmallVec::new();
-        for &id in self.gpu.uses_resources() {
-            if !resource_ids.contains(&id) {
-                resource_ids.push(id);
-            }
-        }
-        let bindings = self.resources.flattened_binding_descs(&resource_ids);
+    fn run(
+        &self,
+        world: &mut GpuWorldState,
+        archetypes: &[Archetype],
+        matched: &[ArchetypeID],
+    ) -> ECSResult<()> {
+        let uses = self.gpu.uses_resources();
+        let bindings = self.resources.binding_descs(uses)?;
         let pipeline = self.runtime.pipelines.lock().system(
             self.runtime,
             &SystemPipelineDesc {
@@ -298,21 +277,18 @@ impl Dispatch<'_> {
             },
         )?;
 
-        let parts = self.parts(&pipeline, world, archetypes)?;
+        let parts = self.parts(&pipeline, world, archetypes, matched)?;
         if parts.is_empty() {
             return Ok(());
         }
         let stride = self.write_params(world, &parts)?;
-        world.bind_groups.sync(
-            (world.mirror.binding_generation(), world.params_generation),
-            self.resources.binding_generation(),
-        );
+        world
+            .bind_groups
+            .sync_columns((world.mirror.generation(), world.params_generation));
 
         self.runtime.scope("dispatching a GPU system", || {
             let resource_group = match &pipeline.resources {
-                Some(layout) => {
-                    Some(self.resource_group(world, layout, &resource_ids, &bindings)?)
-                }
+                Some(layout) => Some(self.resource_group(world, layout, uses)?),
                 None => None,
             };
             let groups = parts
@@ -330,23 +306,21 @@ impl Dispatch<'_> {
         })?
     }
 
-    /// Splits the matching archetypes into dispatches.
+    /// Splits the matched archetypes into dispatches.
     fn parts(
         &self,
         pipeline: &SystemPipeline,
         world: &GpuWorldState,
         archetypes: &[Archetype],
+        matched: &[ArchetypeID],
     ) -> ECSResult<Vec<Part>> {
         let workgroup = u64::from(pipeline.shader.workgroup_size[0]);
         let max_groups = u64::from(self.runtime.limits.max_compute_workgroups_per_dimension);
         let max_rows = workgroup * max_groups;
-        let signature = self.columns.signature();
         let mut parts = Vec::new();
-        for archetype in archetypes {
+        for &id in matched {
+            let archetype = &archetypes[id as usize];
             let rows = archetype.length()? as u64;
-            if rows == 0 || !archetype.signature().contains_all(&signature) {
-                continue;
-            }
             check_limit("rows of an archetype", rows, u64::from(u32::MAX))?;
             let rows_per_part = if rows <= max_rows {
                 rows
@@ -454,6 +428,7 @@ impl Dispatch<'_> {
         });
         let group = self.create_group("syren_columns", layout, &entries);
         world.bind_groups.columns.insert(key, Arc::clone(&group));
+        world.bind_groups.note_created();
         Ok(group)
     }
 
@@ -461,22 +436,23 @@ impl Dispatch<'_> {
         &self,
         world: &mut GpuWorldState,
         layout: &wgpu::BindGroupLayout,
-        ids: &[GPUResourceID],
-        bindings: &[GPUBindingDesc],
+        uses: &[GPUResourceUse],
     ) -> ECSResult<Arc<wgpu::BindGroup>> {
-        let key = ResourceGroupKey {
-            system_id: self.system_id,
-            resources: ids.into(),
-            bindings: bindings.iter().map(|desc| desc.kind).collect(),
-        };
-        if let Some(group) = world.bind_groups.resources.get(&key) {
-            return Ok(Arc::clone(group));
+        let generations = self.resources.binding_generations(uses)?;
+        if let Some(cached) = world.bind_groups.resources.get(&self.system_id) {
+            if cached.uses.as_slice() == uses && cached.generations == generations {
+                return Ok(Arc::clone(&cached.group));
+            }
         }
-        let mut entries = Vec::with_capacity(bindings.len());
-        self.resources
-            .append_bind_group_entries(ids, 0, &mut entries)?;
+        let entries = self.resources.bind_group_entries(uses)?;
         let group = self.create_group("syren_resources", layout, &entries);
-        world.bind_groups.resources.insert(key, Arc::clone(&group));
+        let cached = ResourceGroup {
+            uses: uses.into(),
+            generations,
+            group: Arc::clone(&group),
+        };
+        world.bind_groups.resources.insert(self.system_id, cached);
+        world.bind_groups.note_created();
         Ok(group)
     }
 
@@ -629,7 +605,137 @@ pub(crate) fn with_boundary_dispatch<R>(
     f: impl FnOnce(&mut BoundaryGpuDispatch, &mut GPUResourceRegistry) -> ECSResult<R>,
 ) -> ECSResult<R> {
     let runtime = gpu_resources.runtime()?;
-    gpu_resources.ensure_created(&runtime.context)?;
-    gpu_resources.upload_dirty(&runtime.context)?;
+    gpu_resources.prepare(&runtime)?;
     f(&mut BoundaryGpuDispatch { runtime }, gpu_resources)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::RwLock;
+
+    use super::*;
+    use crate::engine::entity::EntityShards;
+    use crate::engine::scheduler::Scheduler;
+    use crate::engine::systems::SystemBackend;
+    use crate::gpu::readback::tests::FAIL_MAP;
+    use crate::{Bundle, Command, ComponentRegistry, ECSManager, Entity, GPUPod};
+
+    #[repr(C)]
+    #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+    struct Value(u32);
+    // SAFETY: one `u32`, as in the shader.
+    unsafe impl GPUPod for Value {}
+
+    struct Increment(AccessSets);
+
+    impl System for Increment {
+        fn id(&self) -> SystemID {
+            1
+        }
+        fn access(&self) -> &AccessSets {
+            &self.0
+        }
+        fn backend(&self) -> SystemBackend {
+            SystemBackend::GPU
+        }
+        fn run(&self, _: ECSReference<'_>) -> ECSResult<()> {
+            Ok(())
+        }
+        fn gpu(&self) -> Option<&dyn GpuSystem> {
+            Some(self)
+        }
+    }
+
+    impl GpuSystem for Increment {
+        fn shader(&self) -> &'static str {
+            "@group(0) @binding(0) var<storage, read_write> values: array<u32>;
+            @compute @workgroup_size(1)
+            fn main(@builtin(global_invocation_id) id: vec3<u32>) { values[id.x] += 1u; }"
+        }
+    }
+
+    struct World {
+        manager: ECSManager,
+        scheduler: Scheduler,
+        value: ComponentID,
+    }
+
+    impl World {
+        /// A world whose schedule increments every value, if there is an adapter.
+        fn new() -> Option<Self> {
+            crate::gpu::runtime::test_runtime()?;
+            let mut registry = ComponentRegistry::new();
+            let value = registry.register_gpu::<Value>().unwrap();
+            registry.freeze();
+            let registry = Arc::new(RwLock::new(registry));
+            let shards = EntityShards::new(1).unwrap();
+            let mut access = AccessSets::default();
+            access.write.set(value);
+            let mut scheduler = Scheduler::new();
+            scheduler.add_system(Increment(access));
+            Some(Self {
+                manager: ECSManager::with_registry(shards, registry),
+                scheduler,
+                value,
+            })
+        }
+
+        fn spawn(&self, value: u32) -> Entity {
+            let mut bundle = Bundle::new();
+            bundle.insert(self.value, Value(value));
+            let ecs = self.manager.world_ref();
+            ecs.defer(Command::Spawn { bundle }).unwrap();
+            self.manager.apply_deferred_commands().unwrap().spawned[0].entity
+        }
+
+        fn run(&mut self) -> ECSResult<()> {
+            self.manager.run(&mut self.scheduler)
+        }
+
+        fn read(&self, entity: Entity) -> u32 {
+            let ecs = self.manager.world_ref();
+            let value = ecs.read_entity_component::<Value>(entity, self.value);
+            value.unwrap().0
+        }
+
+        fn groups_created(&self) -> usize {
+            let ecs = self.manager.world_ref();
+            ecs.with_exclusive(|data| Ok(data.device_parts().world.bind_groups.created))
+                .unwrap()
+        }
+    }
+
+    #[test]
+    fn a_steady_run_creates_no_bind_groups() {
+        let Some(mut world) = World::new() else {
+            return;
+        };
+        for i in 0..4 {
+            let _ = world.spawn(i);
+        }
+        world.run().unwrap();
+        let created = world.groups_created();
+        world.run().unwrap();
+        assert_eq!((created, world.groups_created()), (1, 1));
+        // Growth within the capacity of the buffer keeps them, too.
+        let _ = world.spawn(0);
+        world.run().unwrap();
+        let _ = world.spawn(0);
+        world.run().unwrap();
+        assert_eq!(world.groups_created(), 2);
+    }
+
+    #[test]
+    fn a_failed_readback_is_returned_and_the_cpu_values_count() {
+        let Some(mut world) = World::new() else {
+            return;
+        };
+        let entity = world.spawn(10);
+        world.run().unwrap();
+        FAIL_MAP.set(true);
+        assert!(world.run().is_err());
+        assert_eq!(world.read(entity), 11);
+        world.run().unwrap();
+        assert_eq!(world.read(entity), 12);
+    }
 }
