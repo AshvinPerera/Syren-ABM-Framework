@@ -476,7 +476,7 @@ pub(crate) fn with_run_context<R>(context: RunContext, f: impl FnOnce() -> R) ->
 ///
 /// A thread that waits inside one world's system can be given a task that
 /// drives another world.
-#[cfg(feature = "model")]
+#[cfg(feature = "agents")]
 pub(crate) fn with_outside_context<R>(f: impl FnOnce() -> R) -> R {
     with_run_context(RunContext::default(), || {
         with_activation_context(ActivationContext::default(), || {

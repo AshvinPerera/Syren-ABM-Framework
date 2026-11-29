@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::engine::commands::Command;
-use crate::engine::component::Signature;
+use crate::engine::component::{ComponentRegistry, Signature};
 use crate::engine::error::ECSResult;
 use crate::engine::manager::ECSReference;
 use crate::engine::types::{AgentTemplateId, ComponentID};
@@ -63,9 +63,7 @@ pub(crate) struct ComponentDefault {
 
 /// Named, typed descriptor for a class of agents.
 ///
-/// Registered once, through
-/// [`ModelBuilder::register_agent_template`](crate::model::ModelBuilder::register_agent_template)
-/// or [`AgentRegistry::register`](super::registry::AgentRegistry::register),
+/// Registered once, through `ModelBuilder::register_agent_template` or [`AgentRegistry::register`](super::registry::AgentRegistry::register),
 /// which return an [`AgentTemplateHandle`]. A template that is not registered
 /// can neither spawn nor despawn agents.
 ///
@@ -136,6 +134,36 @@ impl AgentTemplate {
     pub fn despawn(&self, ecs: ECSReference<'_>, entity: Entity) -> ECSResult<()> {
         self.registered_id()?;
         ecs.defer(Command::Despawn { entity })
+    }
+
+    /// Checks that the template has components, and that each is registered
+    /// with the template's type.
+    ///
+    /// # Errors
+    /// [`AgentError::EmptyTemplate`], [`AgentError::UnregisteredComponent`] or
+    /// [`AgentError::ComponentTypeMismatch`].
+    pub fn check_components(&self, components: &ComponentRegistry) -> AgentResult<()> {
+        if self.defaults.is_empty() {
+            return Err(AgentError::EmptyTemplate(self.name.clone()));
+        }
+        for component_id in self.signature.iterate_over_components() {
+            let found = &self.defaults[&component_id];
+            let Some(registered) = components.description_by_component_id(component_id) else {
+                return Err(AgentError::UnregisteredComponent {
+                    template: self.name.clone(),
+                    component_id,
+                });
+            };
+            if registered.type_id != found.type_id {
+                return Err(AgentError::ComponentTypeMismatch {
+                    template: self.name.clone(),
+                    component_id,
+                    registered: registered.name,
+                    found: found.type_name,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// The id assigned by the registry.

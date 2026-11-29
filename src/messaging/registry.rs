@@ -15,6 +15,7 @@ use std::any::TypeId;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::engine::cell_grid::CellAxis;
 use crate::engine::channel_allocator::ChannelAllocator;
 use crate::engine::entity::Entity;
 use crate::engine::types::ChannelID;
@@ -67,25 +68,36 @@ impl SpatialConfig {
     /// has between one and `u32::MAX` cells.
     pub fn validate(&self) -> Result<(), MessagingError> {
         let finite_positive = |v: f32| v.is_finite() && v > 0.0;
-        let invalid = || MessagingError::InvalidSpatialConfig {
-            cell_size: self.cell_size,
-            width: self.width,
-            height: self.height,
-        };
         if !finite_positive(self.width)
             || !finite_positive(self.height)
             || !finite_positive(self.cell_size)
         {
-            return Err(invalid());
+            return Err(self.invalid());
         }
         let cols = (self.width / self.cell_size).ceil();
         let rows = (self.height / self.cell_size).ceil();
         // `f64` keeps the product of two `f32` cell counts exact.
         let cells = f64::from(cols) * f64::from(rows);
         if cols < 1.0 || rows < 1.0 || cells > f64::from(u32::MAX) {
-            return Err(invalid());
+            return Err(self.invalid());
         }
         Ok(())
+    }
+
+    pub(crate) fn invalid(&self) -> MessagingError {
+        MessagingError::InvalidSpatialConfig {
+            cell_size: self.cell_size,
+            width: self.width,
+            height: self.height,
+        }
+    }
+
+    /// Cells along both axes. `None` for an invalid configuration.
+    pub(crate) fn axes(&self) -> Option<(CellAxis, CellAxis)> {
+        Some((
+            CellAxis::bounded(self.width, self.cell_size)?,
+            CellAxis::bounded(self.height, self.cell_size)?,
+        ))
     }
 
     /// Converts a world-space `(x, y)` coordinate to a flat cell index.
@@ -95,10 +107,10 @@ impl SpatialConfig {
     /// cell `(0, 0)`.
     #[inline]
     pub fn cell_id_of(&self, x: f32, y: f32) -> u32 {
-        let cols = self.cols();
-        let col = ((x / self.cell_size) as u32).min(cols - 1) as usize;
-        let row = ((y / self.cell_size) as u32).min(self.rows() - 1) as usize;
-        (row * cols as usize + col) as u32
+        match self.axes() {
+            Some((columns, rows)) => cell_id(columns, rows, x, y),
+            None => 0,
+        }
     }
 
     /// Returns the range of cells (inclusive on both ends) covered by the
@@ -130,6 +142,12 @@ impl SpatialConfig {
             hi(cy + r, rows),
         )
     }
+}
+
+/// Flat index of the cell that holds `(x, y)`.
+#[inline]
+pub(crate) fn cell_id(columns: CellAxis, rows: CellAxis, x: f32, y: f32) -> u32 {
+    rows.cell_of(y) * columns.count() + columns.cell_of(x)
 }
 
 // -----------------------------------------------------------------------------

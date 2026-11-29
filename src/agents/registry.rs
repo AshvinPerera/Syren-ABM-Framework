@@ -3,7 +3,7 @@
 //! The registry is owned by the model. After every drain of deferred commands
 //! the model passes the drain's events to [`AgentRegistry::record`], which
 //! updates the populations and queues the calls of lifecycle hooks, and then
-//! runs the queued calls.
+//! runs the queued calls with [`AgentRegistry::run_hooks`].
 //!
 //! # Populations
 //!
@@ -18,8 +18,10 @@ use std::collections::{HashMap, VecDeque};
 
 use rayon::prelude::*;
 
+use crate::engine::activation::{with_outside_context, with_run_context, RunContext};
 use crate::engine::commands::CommandEvents;
 use crate::engine::manager::ECSReference;
+use crate::engine::types::{DESPAWN_HOOK_SYSTEM_ID, SPAWN_HOOK_SYSTEM_ID};
 use crate::{AgentTemplateId, Entity};
 
 use super::error::{AgentError, AgentResult};
@@ -56,7 +58,7 @@ struct Population {
 
 /// Lifecycle hook of a template.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum HookKind {
+enum HookKind {
     SpawnBatch,
     Spawn,
     DespawnBatch,
@@ -70,8 +72,7 @@ impl HookKind {
     }
 
     /// Whether the hook reports new agents.
-    #[cfg(feature = "model")]
-    pub(crate) fn is_spawn(self) -> bool {
+    fn is_spawn(self) -> bool {
         matches!(self, Self::SpawnBatch | Self::Spawn)
     }
 }
@@ -86,15 +87,15 @@ struct HookCalls {
 }
 
 /// One hook call taken from the queue.
-pub(crate) struct HookCall {
-    pub(crate) kind: HookKind,
+struct HookCall {
+    kind: HookKind,
     template: AgentTemplateHandle,
     entities: Vec<Entity>,
 }
 
 impl HookCall {
     /// Calls the hook.
-    pub(crate) fn run(&self, ecs: ECSReference<'_>) {
+    fn run(&self, ecs: ECSReference<'_>) {
         let each = |hook: Option<&super::hooks::SpawnHook>| {
             if let Some(hook) = hook {
                 self.entities.iter().for_each(|&entity| hook(ecs, entity));
@@ -249,7 +250,7 @@ impl AgentRegistry {
     /// # Errors
     /// [`AgentError::TemplateNotFound`] for the first unknown template, after
     /// every other event has been recorded.
-    pub(crate) fn record(&mut self, events: &CommandEvents) -> AgentResult<()> {
+    pub fn record(&mut self, events: &CommandEvents) -> AgentResult<()> {
         let mut displaced = HashMap::new();
         let mut result = Ok(());
 
@@ -456,8 +457,27 @@ impl AgentRegistry {
         }
     }
 
+    /// Runs the queued hook calls, as code outside every system and with a run
+    /// context that holds `seed`, `tick` and the id reserved for the kind of
+    /// hook.
+    pub fn run_hooks(&mut self, ecs: ECSReference<'_>, seed: u64, tick: u64) {
+        while let Some(call) = self.next_hook_call() {
+            let system_id = if call.kind.is_spawn() {
+                SPAWN_HOOK_SYSTEM_ID
+            } else {
+                DESPAWN_HOOK_SYSTEM_ID
+            };
+            let context = RunContext {
+                simulation_seed: seed,
+                tick,
+                system_id,
+            };
+            with_outside_context(|| with_run_context(context, || call.run(ecs)));
+        }
+    }
+
     /// Takes the next hook call from the queue.
-    pub(crate) fn next_hook_call(&mut self) -> Option<HookCall> {
+    fn next_hook_call(&mut self) -> Option<HookCall> {
         let calls = self.pending_hooks.front_mut()?;
         let (kind, template) = (calls.kind, calls.template);
         let entities = if kind.is_batch() {

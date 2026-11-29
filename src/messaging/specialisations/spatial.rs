@@ -16,7 +16,7 @@
 use crate::messaging::aligned_buffer::AlignedBuffer;
 use crate::messaging::error::MessagingError;
 use crate::messaging::message::Message;
-use crate::messaging::registry::{ErasedFns, SpatialConfig};
+use crate::messaging::registry::{cell_id, ErasedFns, SpatialConfig};
 use crate::ECSResult;
 
 use super::sort::{counting_scatter, fill_keys};
@@ -68,11 +68,11 @@ impl SpatialBuffer {
             specialisation: "Spatial",
             function: "position",
         })?;
-        let config = self.config;
+        let (columns, rows) = self.config.axes().ok_or_else(|| self.config.invalid())?;
         fill_keys(raw.len(), &mut self.scratch_cells, |i| {
             // SAFETY: `i < raw.len()`, so the pointer addresses a valid item.
             let (x, y) = unsafe { position_fn(raw.as_ptr_at(i)) };
-            config.cell_id_of(x, y)
+            cell_id(columns, rows, x, y)
         });
         counting_scatter(
             raw,
