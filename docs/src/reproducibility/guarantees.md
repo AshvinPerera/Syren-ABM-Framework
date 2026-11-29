@@ -71,8 +71,10 @@ results.
   activation order and declared access.
 - **Unkeyed commands and messages of concurrent queries.** Two queries one
   system issues at the same time (for example in the arms of a `rayon::join`)
-  have no defined order relative to each other. Queries issued one after another
-  are ordered.
+  have no defined order relative to each other. Commands the system defers after
+  both follow both; where unkeyed messages it emits after them sort is
+  unspecified until its next query. Queries issued one after another are
+  ordered.
 
   For both, use `ECSReference::defer_keyed` and `MessageBufferSet::emit_keyed`
   with distinct keys derived from the data; their order is inside the guarantee.
