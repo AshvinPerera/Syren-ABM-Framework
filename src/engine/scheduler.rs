@@ -960,7 +960,7 @@ impl Scheduler {
 
         #[cfg(feature = "profiling")]
         static BACKEND_CPU: &str = "CPU";
-        #[cfg(feature = "gpu")]
+        #[cfg(all(feature = "gpu", feature = "profiling"))]
         static BACKEND_GPU: &str = "GPU";
 
         for stage in &self.plan {
@@ -1075,11 +1075,17 @@ impl Scheduler {
                     {
                         for &idx in &stage.system_indices {
                             let system = &self.systems[idx];
-                            profiler::next_arg("system_id", profiler::Arg::U64(system.id() as u64));
-                            profiler::next_arg(
-                                "backend",
-                                profiler::Arg::Str(BACKEND_GPU.to_string()),
-                            );
+                            #[cfg(feature = "profiling")]
+                            {
+                                profiler::next_arg(
+                                    "system_id",
+                                    profiler::Arg::U64(system.id() as u64),
+                                );
+                                profiler::next_arg(
+                                    "backend",
+                                    profiler::Arg::Str(BACKEND_GPU.to_string()),
+                                );
+                            }
                             let _sg = profiler::span_fmt(format_args!("System::{}", system.name()));
 
                             let gpu_cap = system.gpu().ok_or_else(|| {

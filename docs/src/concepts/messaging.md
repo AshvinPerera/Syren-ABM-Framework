@@ -32,7 +32,8 @@ Messages are delivered in the order of where they were emitted: by system id,
 then by the query within the system's run, then by the data block of that query,
 and within a block in program order. The delivered order is therefore the same
 at any thread count, and keyed specialisations keep it inside each bucket, cell
-and inbox. Messages emitted from threads a system spawns itself share one
+and inbox. A query issued inside another query's closure delivers at that point
+of the outer block. Messages emitted from threads a system spawns itself share one
 position; give them an order with `emit_keyed`.
 
 Reading a message type through the wrong specialisation's reader returns

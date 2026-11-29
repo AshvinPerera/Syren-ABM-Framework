@@ -11,7 +11,6 @@
 //! | [`CapacityError`] | Insufficient capacity to create or place additional entities. |
 //! | [`ShardBoundsError`] | Shard index is outside the valid range for a shard set. |
 //! | [`StaleEntityError`] | Entity handle is no longer valid (despawned or generation mismatch). |
-//! | [`EmptyArchetypeError`] | Archetype contains no components when at least one was expected. |
 //! | [`PositionOutOfBoundsError`] | `(ChunkID, RowID)` pair addresses a position outside storage bounds. |
 //! | [`TypeMismatchError`] | Component write targets a storage slot with a mismatched element type. |
 

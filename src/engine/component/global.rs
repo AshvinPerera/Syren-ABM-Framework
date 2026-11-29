@@ -20,8 +20,8 @@
 //! 2. **Freeze** - call [`freeze_components`] once all components are registered.
 //!    After this point the registry is immutable: component IDs and storage
 //!    factories are stable and safe to use for archetype construction.
-//! 3. **Query / allocate** - use [`component_id_of`], [`component_description_by_component_id`],
-//!    and [`make_empty_component`] freely throughout the rest of the program.
+//! 3. **Look up** - use [`component_id_of`] freely throughout the rest of the
+//!    program.
 //!
 //! # GPU support
 //! When the `gpu` feature is enabled, [`register_gpu_component`] marks a
@@ -34,8 +34,6 @@
 //! functions return [`RegistryError::PoisonedLock`] if the lock has been
 //! poisoned by a panicking writer.
 
-use std::any::TypeId;
-use std::mem::size_of;
 use std::sync::{OnceLock, RwLock};
 
 use crate::engine::error::{ECSResult, RegistryError};
@@ -77,13 +75,6 @@ fn global_registry() -> &'static RwLock<ComponentRegistry> {
 pub fn register_component<T: 'static + Send + Sync>() -> ECSResult<ComponentID> {
     let registry = global_registry();
     let mut registry = registry.write().map_err(|_| RegistryError::PoisonedLock)?;
-
-    if size_of::<T>() == 0 {
-        return Err(RegistryError::ZeroSizedComponent {
-            type_id: TypeId::of::<T>(),
-        }
-        .into());
-    }
 
     Ok(registry.register::<T>()?)
 }

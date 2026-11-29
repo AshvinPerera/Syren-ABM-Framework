@@ -8,6 +8,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use rayon::prelude::*;
+
 use crate::engine::boundary::{BoundaryContext, BoundaryResource};
 use crate::engine::entity::Entity;
 use crate::engine::error::ECSResult;
@@ -24,7 +26,7 @@ use super::specialisations::brute_force::{BruteForceBuffer, BruteForceIter};
 use super::specialisations::bucket::{BucketBuffer, BucketIter};
 use super::specialisations::spatial::{SpatialBuffer, SpatialQueryIter};
 use super::specialisations::targeted::{InboxIter, TargetedBuffer};
-use super::staging::{ItemLayout, MessageEmitter, Staging};
+use super::staging::{ItemLayout, MessageEmitter, StagedMessages, Staging};
 
 #[cfg(feature = "messaging_gpu")]
 use super::gpu::{targeted_index_words, GpuFinaliseOutput, GpuMessageResource};
@@ -86,6 +88,118 @@ impl MessageBufferSetInner {
     }
 }
 
+/// Index storage of one channel, borrowed for finalisation.
+enum ChannelBuffer<'a> {
+    BruteForce(&'a mut BruteForceBuffer),
+    Bucket(&'a mut BucketBuffer),
+    Spatial(&'a mut SpatialBuffer),
+    Targeted(&'a mut TargetedBuffer),
+}
+
+/// Finalisation of one channel that has no GPU resource.
+struct CpuJob<'a> {
+    /// Index of the channel in the list being finalised.
+    position: usize,
+    desc: &'a MessageDescriptor,
+    raw: &'a mut AlignedBuffer,
+    buffer: ChannelBuffer<'a>,
+}
+
+impl CpuJob<'_> {
+    fn run(&mut self, staged: &StagedMessages<'_>) -> ECSResult<()> {
+        let mtid = self.desc.message_type_id;
+        // Limits are checked before anything is copied.
+        check_count(self.desc, staged.pending(mtid))?;
+        if let ChannelBuffer::BruteForce(buffer) = &mut self.buffer {
+            buffer.data.clear();
+            staged.drain_into(mtid, &mut buffer.data);
+            return Ok(());
+        }
+        self.raw.clear();
+        staged.drain_into(mtid, self.raw);
+        let (raw, fns) = (&*self.raw, &self.desc.erased_fns);
+        // SAFETY: the erased accessors belong to the buffer's message type.
+        unsafe {
+            match &mut self.buffer {
+                ChannelBuffer::BruteForce(_) => Ok(()),
+                ChannelBuffer::Bucket(buffer) => buffer.finalise(raw, fns),
+                ChannelBuffer::Spatial(buffer) => buffer.finalise(raw, fns),
+                ChannelBuffer::Targeted(buffer) => buffer.finalise(raw, fns),
+            }
+        }
+    }
+}
+
+impl MessageBufferSetInner {
+    /// Pairs each of `channels` that has no GPU resource with its buffers.
+    fn cpu_jobs<'a>(
+        &'a mut self,
+        registry: &'a MessageRegistry,
+        channels: &[ChannelID],
+    ) -> Vec<CpuJob<'a>> {
+        let descriptors = registry.descriptors();
+        let mut positions: Vec<Option<usize>> = vec![None; descriptors.len()];
+        for (position, channel) in channels.iter().enumerate() {
+            if let Some(mtid) = self.channel_to_mtid.get(channel) {
+                positions[mtid.index()].get_or_insert(position);
+            }
+        }
+        let mut jobs = Vec::with_capacity(channels.len());
+        let buffers = self
+            .brute_force
+            .iter_mut()
+            .zip(&mut self.bucket)
+            .zip(&mut self.spatial)
+            .zip(&mut self.targeted)
+            .zip(&mut self.raw);
+        for (((((brute, bucket), spatial), targeted), raw), (desc, position)) in
+            buffers.zip(descriptors.iter().zip(positions))
+        {
+            let Some(position) = position else { continue };
+            #[cfg(feature = "messaging_gpu")]
+            if desc.gpu_resource_id.is_some() {
+                continue;
+            }
+            let buffer = brute
+                .as_mut()
+                .map(ChannelBuffer::BruteForce)
+                .or(bucket.as_mut().map(ChannelBuffer::Bucket))
+                .or(spatial.as_mut().map(ChannelBuffer::Spatial))
+                .or(targeted.as_mut().map(ChannelBuffer::Targeted));
+            if let Some(buffer) = buffer {
+                jobs.push(CpuJob {
+                    position,
+                    desc,
+                    raw,
+                    buffer,
+                });
+            }
+        }
+        jobs
+    }
+}
+
+/// Checks a channel's message count against its per-tick cap and against the
+/// 32-bit indices of the keyed specialisations.
+fn check_count(desc: &MessageDescriptor, len: usize) -> ECSResult<()> {
+    if let Some(max) = desc.capacity.max.filter(|&max| len > max) {
+        return Err(MessagingError::EmitCapacityExceeded {
+            channel_id: desc.channel_id,
+            len,
+            max,
+        }
+        .into());
+    }
+    if !matches!(desc.specialisation, Specialisation::BruteForce) && u32::try_from(len).is_err() {
+        return Err(MessagingError::FinaliseInvariant {
+            specialisation: desc.specialisation.name(),
+            reason: "more than u32::MAX messages in one channel",
+        }
+        .into());
+    }
+    Ok(())
+}
+
 /// Runtime container for all message buffers in one model.
 ///
 /// # Delivery order
@@ -96,8 +210,9 @@ impl MessageBufferSetInner {
 /// order), and within a block in program order. Messages emitted from a
 /// system body between queries come after the previous query's messages.
 /// This order does not depend on the thread count or on work stealing.
-/// Messages emitted from threads the caller spawns, or outside any system,
-/// share one position; [`emit_keyed`](Self::emit_keyed) orders those. Keyed
+/// Messages emitted from threads the caller spawns share one position;
+/// [`emit_keyed`](Self::emit_keyed) orders those. A query issued inside another
+/// query's closure delivers at that point of the outer block. Keyed
 /// specialisations keep delivery order inside each bucket, cell and inbox.
 pub struct MessageBufferSet {
     registry: Arc<MessageRegistry>,
@@ -328,63 +443,48 @@ impl MessageBufferSet {
         #[cfg(not(feature = "messaging_gpu"))]
         let _ = ctx;
 
+        let staged = self.staging.snapshot();
+
+        // Channels without a GPU resource touch only their own buffers, so
+        // they are finalised in parallel. The error of the first failing
+        // channel (in `channels` order) is reported.
+        let mut jobs = self.inner.cpu_jobs(&self.registry, channels);
+        let failure = jobs
+            .par_iter_mut()
+            .filter_map(|job| job.run(&staged).err().map(|error| (job.position, error)))
+            .min_by_key(|&(position, _)| position);
+        if let Some((_, error)) = failure {
+            return Err(error);
+        }
+
+        #[cfg(feature = "messaging_gpu")]
         for &channel_id in channels {
             let Some(&mtid) = self.inner.channel_to_mtid.get(&channel_id) else {
                 continue;
             };
             let idx = mtid.index();
             let desc = self.registry.descriptor(mtid);
-
-            // The per-tick cap is checked before anything is copied.
-            if let Some(max) = desc.capacity.max {
-                let len = self.staging.pending(mtid);
-                if len > max {
-                    return Err(MessagingError::EmitCapacityExceeded {
-                        channel_id,
-                        len,
-                        max,
-                    }
-                    .into());
-                }
-            }
-
-            #[cfg(feature = "messaging_gpu")]
-            let gpu_backed = desc.gpu_resource_id.is_some();
-            #[cfg(not(feature = "messaging_gpu"))]
-            let gpu_backed = false;
-
-            if matches!(desc.specialisation, Specialisation::BruteForce) && !gpu_backed {
-                if let Some(buf) = self.inner.brute_force[idx].as_mut() {
-                    buf.data.clear();
-                    self.staging.drain_into(mtid, &mut buf.data)?;
-                }
+            if desc.gpu_resource_id.is_none() {
                 continue;
             }
+            check_count(desc, staged.pending(mtid))?;
 
             let raw = &mut self.inner.raw[idx];
             raw.clear();
-            self.staging.drain_into(mtid, raw)?;
+            staged.drain_into(mtid, raw);
 
-            #[cfg(feature = "messaging_gpu")]
-            if gpu_backed {
-                // SAFETY: GPU message types are `bytemuck::Pod`, so they have
-                // no padding bytes.
-                let cpu_raw_bytes = unsafe { raw.as_bytes() }.to_vec();
-                if let Some(GpuRoute::GpuFinalised(output)) =
-                    Self::try_gpu_route(ctx, channel_id, desc, raw)?
-                {
-                    if let Some(output) = output {
-                        Self::apply_gpu_finalised(
-                            &mut self.inner,
-                            idx,
-                            desc.specialisation,
-                            output,
-                        );
-                    }
-                    continue;
+            // SAFETY: GPU message types are `bytemuck::Pod`, so they have
+            // no padding bytes.
+            let cpu_raw_bytes = unsafe { raw.as_bytes() }.to_vec();
+            if let Some(GpuRoute::GpuFinalised(output)) =
+                Self::try_gpu_route(ctx, channel_id, desc, raw)?
+            {
+                if let Some(output) = output {
+                    Self::apply_gpu_finalised(&mut self.inner, idx, desc.specialisation, output);
                 }
-                Self::publish_gpu_cpu_raw(ctx, desc.gpu_resource_id, &cpu_raw_bytes);
+                continue;
             }
+            Self::publish_gpu_cpu_raw(ctx, desc.gpu_resource_id, &cpu_raw_bytes);
 
             let raw = &self.inner.raw[idx];
             match desc.specialisation {
@@ -392,7 +492,6 @@ impl MessageBufferSet {
                     if let Some(buf) = self.inner.brute_force[idx].as_mut() {
                         buf.data.clear();
                         buf.data.extend_from(raw);
-                        #[cfg(feature = "messaging_gpu")]
                         Self::publish_gpu_finalised(
                             ctx,
                             desc.gpu_resource_id,
@@ -406,53 +505,44 @@ impl MessageBufferSet {
                     if let Some(buf) = self.inner.bucket[idx].as_mut() {
                         // SAFETY: the erased accessors match this type.
                         unsafe { buf.finalise(raw, &desc.erased_fns)? };
-                        #[cfg(feature = "messaging_gpu")]
-                        if gpu_backed {
-                            Self::publish_gpu_finalised(
-                                ctx,
-                                desc.gpu_resource_id,
-                                // SAFETY: GPU-backed types are `Pod`.
-                                unsafe { buf.data.as_bytes() },
-                                &buf.bucket_starts,
-                            );
-                        }
+                        Self::publish_gpu_finalised(
+                            ctx,
+                            desc.gpu_resource_id,
+                            // SAFETY: GPU-backed types are `Pod`.
+                            unsafe { buf.data.as_bytes() },
+                            &buf.bucket_starts,
+                        );
                     }
                 }
                 Specialisation::Spatial(_) => {
                     if let Some(buf) = self.inner.spatial[idx].as_mut() {
                         // SAFETY: the erased accessors match this type.
                         unsafe { buf.finalise(raw, &desc.erased_fns)? };
-                        #[cfg(feature = "messaging_gpu")]
-                        if gpu_backed {
-                            Self::publish_gpu_finalised(
-                                ctx,
-                                desc.gpu_resource_id,
-                                // SAFETY: GPU-backed types are `Pod`.
-                                unsafe { buf.data.as_bytes() },
-                                &buf.cell_starts,
-                            );
-                        }
+                        Self::publish_gpu_finalised(
+                            ctx,
+                            desc.gpu_resource_id,
+                            // SAFETY: GPU-backed types are `Pod`.
+                            unsafe { buf.data.as_bytes() },
+                            &buf.cell_starts,
+                        );
                     }
                 }
                 Specialisation::Targeted => {
                     if let Some(buf) = self.inner.targeted[idx].as_mut() {
                         // SAFETY: the erased accessors match this type.
                         unsafe { buf.finalise(raw, &desc.erased_fns)? };
-                        #[cfg(feature = "messaging_gpu")]
-                        if gpu_backed {
-                            let mut index_words = Vec::with_capacity(buf.recipients.len() * 4);
-                            for (&raw_id, &(start, end)) in buf.recipients.iter().zip(&buf.ranges) {
-                                index_words
-                                    .extend_from_slice(&targeted_index_words(raw_id, start, end));
-                            }
-                            Self::publish_gpu_finalised(
-                                ctx,
-                                desc.gpu_resource_id,
-                                // SAFETY: GPU-backed types are `Pod`.
-                                unsafe { buf.data.as_bytes() },
-                                &index_words,
-                            );
+                        let mut index_words = Vec::with_capacity(buf.recipients.len() * 4);
+                        for (&raw_id, &(start, end)) in buf.recipients.iter().zip(&buf.ranges) {
+                            index_words
+                                .extend_from_slice(&targeted_index_words(raw_id, start, end));
                         }
+                        Self::publish_gpu_finalised(
+                            ctx,
+                            desc.gpu_resource_id,
+                            // SAFETY: GPU-backed types are `Pod`.
+                            unsafe { buf.data.as_bytes() },
+                            &index_words,
+                        );
                     }
                 }
             }
@@ -749,6 +839,69 @@ mod tests {
         got.sort_unstable();
         let expected: Vec<u32> = (0..64).collect();
         assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn channels_of_one_boundary_are_finalised_independently() {
+        let mut alloc = ChannelAllocator::new();
+        let mut registry = MessageRegistry::new();
+        let global = registry
+            .register_brute_force::<GlobalMsg>(&mut alloc, Capacity::unbounded(4))
+            .unwrap();
+        let bucket = registry
+            .register_bucket::<BucketMsg>(&mut alloc, 3, Capacity::bounded(4, 5_000))
+            .unwrap();
+        let direct = registry
+            .register_targeted::<DirectMsg>(&mut alloc, Capacity::bounded(4, 5_000))
+            .unwrap();
+        registry.freeze();
+        let mut buffers = MessageBufferSet::new(Arc::new(registry)).unwrap();
+        let channels = [
+            global.channel_id(),
+            bucket.channel_id(),
+            direct.channel_id(),
+        ];
+        let mut ctx = BoundaryContext::empty();
+        for (count, fails) in [(5_000u32, false), (5_001, true)] {
+            buffers.tick_begin(&mut ctx).unwrap();
+            for value in 0..count {
+                let to = Entity::from_raw(u64::from(value % 7));
+                buffers.emit(global, GlobalMsg(value)).unwrap();
+                let message = BucketMsg {
+                    bucket: value % 3,
+                    value,
+                };
+                buffers.emit(bucket, message).unwrap();
+                buffers.emit(direct, DirectMsg { to, value }).unwrap();
+            }
+            let result = buffers.tick_finalise(&mut ctx, &channels);
+            if fails {
+                let Err(ECSError::Messaging(error)) = result else {
+                    panic!("expected a messaging error");
+                };
+                assert!(matches!(
+                    *error,
+                    MessagingError::EmitCapacityExceeded { channel_id, .. }
+                        if channel_id == bucket.channel_id()
+                ));
+                continue;
+            }
+            result.unwrap();
+            assert_eq!(buffers.brute_force(global).unwrap().count(), 5_000);
+            let ones: Vec<u32> = buffers
+                .bucket(bucket, 1)
+                .unwrap()
+                .map(|m| m.value)
+                .collect();
+            assert_eq!(ones, (0..5_000).filter(|v| v % 3 == 1).collect::<Vec<_>>());
+            let sixth = Entity::from_raw(6);
+            let inbox: Vec<u32> = buffers
+                .inbox(direct, sixth)
+                .unwrap()
+                .map(|m| m.value)
+                .collect();
+            assert_eq!(inbox, (0..5_000).filter(|v| v % 7 == 6).collect::<Vec<_>>());
+        }
     }
 
     #[test]

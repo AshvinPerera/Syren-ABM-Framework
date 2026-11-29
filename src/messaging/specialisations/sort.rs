@@ -34,6 +34,61 @@ impl SendPtr {
 unsafe impl Send for SendPtr {}
 unsafe impl Sync for SendPtr {}
 
+/// Evaluates `key` for every item index into `keys`, in index order.
+pub(crate) fn fill_keys<K: Send>(
+    n: usize,
+    keys: &mut Vec<K>,
+    key: impl Fn(usize) -> K + Send + Sync,
+) {
+    if n <= PARALLEL_THRESHOLD {
+        keys.clear();
+        keys.extend((0..n).map(key));
+    } else {
+        (0..n)
+            .into_par_iter()
+            .with_min_len(SORT_BLOCK)
+            .map(key)
+            .collect_into_vec(keys);
+    }
+}
+
+/// Copies item `source(k)` of `raw` to position `k` of `out`, for every `k`
+/// in `0..raw.len()`. `out` is cleared first.
+pub(crate) fn gather(
+    raw: &AlignedBuffer,
+    out: &mut AlignedBuffer,
+    source: impl Fn(usize) -> usize + Send + Sync,
+) {
+    let n = raw.len();
+    out.clear();
+    out.reserve(n);
+    let item_size = raw.item_size();
+    let dst = SendPtr(out.as_mut_base_ptr());
+    let copy = |k: usize| {
+        let from = source(k);
+        assert!(from < n);
+        // SAFETY: `from < n` and `k < n <= capacity`; every `k` is a distinct
+        // destination; source and destination are distinct allocations.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                raw.as_ptr_at(from),
+                dst.get().add(k * item_size),
+                item_size,
+            );
+        }
+    };
+    if n <= PARALLEL_THRESHOLD {
+        (0..n).for_each(copy);
+    } else {
+        (0..n)
+            .into_par_iter()
+            .with_min_len(SORT_BLOCK)
+            .for_each(copy);
+    }
+    // SAFETY: every slot in `0..n` was written above.
+    unsafe { out.set_len(n) };
+}
+
 /// Stably sorts the items of `raw` into `out` by `keys[i] < buckets`, and
 /// writes `buckets + 1` exclusive prefix sums into `starts`.
 ///
@@ -141,24 +196,63 @@ pub(crate) fn radix_sort_by_key(pairs: &mut Vec<(u64, u32)>, scratch: &mut Vec<(
     let varying = or_all ^ and_all;
     scratch.clear();
     scratch.resize(n, (0, 0));
+    // One block covers small inputs, so they are sorted on this thread.
+    let block = if n <= PARALLEL_THRESHOLD {
+        n
+    } else {
+        SORT_BLOCK
+    };
+    let mut table: Vec<[u32; 256]> = vec![[0; 256]; n.div_ceil(block)];
     for byte in 0..8 {
         let shift = byte * 8;
         if (varying >> shift) & 0xff == 0 {
             continue;
         }
-        let mut counts = [0usize; 257];
-        for &(key, _) in pairs.iter() {
-            counts[((key >> shift) & 0xff) as usize + 1] += 1;
-        }
+        let digit = |key: u64| ((key >> shift) & 0xff) as usize;
+        // Per-block histograms, an exclusive scan in (digit, block) order,
+        // then a per-block scatter.
+        for_each_block(pairs, block, &mut table, |hist, items| {
+            hist.fill(0);
+            for &(key, _) in items {
+                hist[digit(key)] += 1;
+            }
+        });
+        let mut running = 0u32;
         for d in 0..256 {
-            counts[d + 1] += counts[d];
+            for hist in table.iter_mut() {
+                running += std::mem::replace(&mut hist[d], running);
+            }
         }
-        for &pair in pairs.iter() {
-            let d = ((pair.0 >> shift) & 0xff) as usize;
-            scratch[counts[d]] = pair;
-            counts[d] += 1;
-        }
+        let dst = SendPtr(scratch.as_mut_ptr().cast());
+        for_each_block(pairs, block, &mut table, |cursor, items| {
+            let dst = dst.get().cast::<(u64, u32)>();
+            for &pair in items {
+                let slot = &mut cursor[digit(pair.0)];
+                // SAFETY: the scan gives every (digit, block) pair a disjoint
+                // destination range inside `0..n`.
+                unsafe { dst.add(*slot as usize).write(pair) };
+                *slot += 1;
+            }
+        });
         std::mem::swap(pairs, scratch);
+    }
+}
+
+/// Runs `f` on each `block`-sized stretch of `pairs` with its table entry, in
+/// parallel when there is more than one.
+fn for_each_block(
+    pairs: &[(u64, u32)],
+    block: usize,
+    table: &mut [[u32; 256]],
+    f: impl Fn(&mut [u32; 256], &[(u64, u32)]) + Sync,
+) {
+    if let [entry] = table {
+        f(entry, pairs);
+    } else {
+        table
+            .par_iter_mut()
+            .zip(pairs.par_chunks(block))
+            .for_each(|(entry, items)| f(entry, items));
     }
 }
 
@@ -254,12 +348,26 @@ mod tests {
 
     #[test]
     fn radix_sort_is_stable() {
-        let mut pairs: Vec<(u64, u32)> = (0..10_000u32)
-            .map(|i| (((i as u64 * 7919) % 101) << 40 | (i as u64 % 3), i))
-            .collect();
-        let mut expected = pairs.clone();
-        expected.sort_by_key(|p| p.0);
-        radix_sort_by_key(&mut pairs, &mut Vec::new());
-        assert_eq!(pairs, expected);
+        for n in [10_000u32, 200_001] {
+            let mut pairs: Vec<(u64, u32)> = (0..n)
+                .map(|i| (((i as u64 * 7919) % 101) << 40 | (i as u64 % 3), i))
+                .collect();
+            let mut expected = pairs.clone();
+            expected.sort_by_key(|p| p.0);
+            radix_sort_by_key(&mut pairs, &mut Vec::new());
+            assert_eq!(pairs, expected);
+        }
+    }
+
+    #[test]
+    fn gather_copies_every_item_to_its_position() {
+        for n in [1_000u32, 100_000] {
+            let values: Vec<u32> = (0..n).collect();
+            let raw = buffer_of(&values);
+            let mut out = AlignedBuffer::new(4, 4);
+            gather(&raw, &mut out, |k| n as usize - 1 - k);
+            let expected: Vec<u32> = (0..n).rev().collect();
+            assert_eq!(unsafe { out.as_slice::<u32>() }, &expected[..]);
+        }
     }
 }

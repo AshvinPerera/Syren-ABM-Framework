@@ -16,14 +16,13 @@
 //! sorted by `(order key, user key)` and copied out in that order. Inside one
 //! work block a single thread emits in program order, so the delivered order
 //! is a function of the data and the schedule, not of which thread ran which
-//! block: it is identical at any thread count. Messages emitted outside any
-//! system, or from threads the caller spawned, share a key; their relative
-//! order follows the user key when one is given and is otherwise unspecified.
+//! block: it is identical at any thread count. Messages emitted from threads the
+//! caller spawned share a key; their relative order follows the user key when
+//! one is given and is otherwise unspecified.
 //!
 //! [`MessageBufferSet`]: crate::messaging::MessageBufferSet
 
 use crate::engine::activation::{current_order_key, OrderKey};
-use crate::engine::error::ECSResult;
 use crate::engine::worker_stage::WorkerSlots;
 
 use super::aligned_buffer::AlignedBuffer;
@@ -121,10 +120,37 @@ impl Staging {
         self.slots.local_ptr()
     }
 
+    /// Read-only view of every thread's staged messages, shared by the
+    /// channels one boundary finalises.
+    pub(crate) fn snapshot(&mut self) -> StagedMessages<'_> {
+        StagedMessages {
+            workers: self.slots.iter_mut().map(|w| w as &WorkerStaging).collect(),
+        }
+    }
+
+    /// Discards every staged message, keeping buffer capacity.
+    pub(crate) fn clear(&mut self) {
+        for worker in self.slots.iter_mut() {
+            for stage in &mut worker.types {
+                if let Some(buffer) = stage.buffer.as_mut() {
+                    buffer.clear();
+                }
+                stage.runs.clear();
+            }
+        }
+    }
+}
+
+/// Read-only view of a [`Staging`]; see [`Staging::snapshot`].
+pub(crate) struct StagedMessages<'a> {
+    workers: Vec<&'a WorkerStaging>,
+}
+
+impl StagedMessages<'_> {
     /// Number of messages of `mtid` staged by all threads.
-    pub(crate) fn pending(&mut self, mtid: MessageTypeID) -> usize {
-        self.slots
-            .iter_mut()
+    pub(crate) fn pending(&self, mtid: MessageTypeID) -> usize {
+        self.workers
+            .iter()
             .filter_map(|w| w.types.get(mtid.index()))
             .filter_map(|t| t.buffer.as_ref())
             .map(AlignedBuffer::len)
@@ -132,17 +158,12 @@ impl Staging {
     }
 
     /// Appends every staged message of `mtid` to `out` in delivery order.
-    pub(crate) fn drain_into(
-        &mut self,
-        mtid: MessageTypeID,
-        out: &mut AlignedBuffer,
-    ) -> ECSResult<()> {
+    pub(crate) fn drain_into(&self, mtid: MessageTypeID, out: &mut AlignedBuffer) {
         let stages: Vec<&TypeStage> = self
-            .slots
-            .iter_mut()
+            .workers
+            .iter()
             .filter_map(|w| w.types.get(mtid.index()))
             .filter(|t| t.buffer.as_ref().is_some_and(|b| !b.is_empty()))
-            .map(|t| t as &TypeStage)
             .collect();
 
         // (key, user, stage, start, end); the stable sort keeps each stage's
@@ -161,19 +182,6 @@ impl Staging {
         for (_, _, s, start, end) in segments {
             if let Some(buffer) = stages[s].buffer.as_ref() {
                 out.extend_from_range(buffer, start, end);
-            }
-        }
-        Ok(())
-    }
-
-    /// Discards every staged message, keeping buffer capacity.
-    pub(crate) fn clear(&mut self) {
-        for worker in self.slots.iter_mut() {
-            for stage in &mut worker.types {
-                if let Some(buffer) = stage.buffer.as_mut() {
-                    buffer.clear();
-                }
-                stage.runs.clear();
             }
         }
     }

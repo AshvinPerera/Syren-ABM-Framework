@@ -10,7 +10,7 @@ use crate::messaging::error::MessagingError;
 use crate::messaging::registry::ErasedFns;
 use crate::ECSResult;
 
-use super::sort::{counting_scatter, slice_iter};
+use super::sort::{counting_scatter, fill_keys, slice_iter};
 
 /// Stores all messages for a `Bucket`-specialised type, sorted by bucket key.
 pub(crate) struct BucketBuffer {
@@ -62,19 +62,14 @@ impl BucketBuffer {
                 specialisation: "Bucket",
                 function: "bucket_key",
             })?;
-        self.scratch_keys.clear();
-        self.scratch_keys.reserve(raw.len());
-        for i in 0..raw.len() {
+        fill_keys(raw.len(), &mut self.scratch_keys, |i| {
             // SAFETY: `i < raw.len()`, so the pointer addresses a valid item.
-            let key = unsafe { bucket_key_fn(raw.as_ptr_at(i)) };
-            if key >= self.max_buckets {
-                return Err(MessagingError::BucketKeyOutOfRange {
-                    key,
-                    max: self.max_buckets,
-                }
-                .into());
-            }
-            self.scratch_keys.push(key);
+            unsafe { bucket_key_fn(raw.as_ptr_at(i)) }
+        });
+        // The first offending message in delivery order is reported.
+        let max = self.max_buckets;
+        if let Some(&key) = self.scratch_keys.iter().find(|&&key| key >= max) {
+            return Err(MessagingError::BucketKeyOutOfRange { key, max }.into());
         }
         counting_scatter(
             raw,

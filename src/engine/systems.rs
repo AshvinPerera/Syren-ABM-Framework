@@ -462,9 +462,9 @@ where
     /// - `f`: The function or closure executed when the system runs.
     ///
     /// Prefer [`from_queries`](Self::from_queries) when the system's access is
-    /// fully determined by the queries it runs; hand-written `AccessSets` can
-    /// silently drift from what the system actually touches, which the borrow
-    /// tracker only catches at runtime.
+    /// fully determined by the queries it runs. With hand-written
+    /// `AccessSets`, a query that goes beyond the declaration fails at runtime
+    /// with `ExecutionError::UndeclaredAccess`.
     pub fn new(id: SystemID, name: &'static str, access: AccessSets, f: F) -> Self {
         Self {
             id,

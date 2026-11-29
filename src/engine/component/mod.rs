@@ -10,7 +10,7 @@
 //! behind `TypeErasedAttribute`.
 //!
 //! ## Design
-//! - Components are registered once and assigned a compact `ComponentID` in `[0, COMPONENT_CAP]`.
+//! - Components are registered once and assigned a compact `ComponentID` in `[0, COMPONENT_CAP)`.
 //! - A per-component factory function is stored for constructing empty column storage.
 //! - The registry can be `freeze()`d to prevent further registrations after world setup.
 //!
@@ -20,9 +20,8 @@
 //! component table, the factory table, and the next-ID counter together.  This
 //! enables multiple independent ECS worlds in the same process.
 //!
-//! A global `static REGISTRY` and `static COMPONENT_FACTORIES` is
-//! maintained behind convenience functions for simple, single-world use cases.
-//! These delegate to a shared global `ComponentRegistry` instance.
+//! Convenience functions for simple, single-world use cases delegate to one
+//! process-wide `ComponentRegistry` instance.
 //!
 //! ## Invariants
 //! - `ComponentID` values are unique and stable for the lifetime of the registry.

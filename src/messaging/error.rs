@@ -76,7 +76,8 @@ pub enum MessagingError {
     InvalidBucketConfig,
 
     /// The spatial configuration is invalid: a dimension or the cell size is
-    /// not finite and positive, or the grid has more than `u32::MAX` cells.
+    /// not finite and positive, or the grid is empty or has more than
+    /// `u32::MAX` cells.
     #[error("spatial config invalid: cell_size={cell_size}, width={width}, height={height}")]
     InvalidSpatialConfig {
         /// Size of a spatial cell in world units.

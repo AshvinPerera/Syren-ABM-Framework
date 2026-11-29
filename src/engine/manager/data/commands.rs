@@ -882,9 +882,8 @@ impl ECSData {
 
     /// Marks every chunk of each touched archetype dirty for GPU re-upload.
     ///
-    /// Replaces the previous blanket invalidation of *all* archetypes after
-    /// any structural change: only archetypes a command actually touched are
-    /// re-uploaded at the next GPU sync.
+    /// Only archetypes a command actually touched are re-uploaded at the next
+    /// GPU sync.
     #[cfg(feature = "gpu")]
     fn notify_touched_archetypes(&self, touched: &std::collections::BTreeSet<ArchetypeID>) {
         for &archetype_id in touched {

@@ -96,11 +96,9 @@ pub struct BoundaryContext<'a> {
 }
 
 impl<'a> BoundaryContext<'a> {
-    /// Empty context, used by callers that have no engine surfaces to
-    /// expose to a lifecycle hook.
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn empty() -> Self {
+    /// Context without GPU resources or channel profiles, for driving a
+    /// boundary resource directly (for example in tests and benchmarks).
+    pub fn empty() -> Self {
         Self {
             #[cfg(feature = "gpu")]
             gpu_resources: None,

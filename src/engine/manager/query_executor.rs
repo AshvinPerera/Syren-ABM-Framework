@@ -34,6 +34,7 @@ use parking_lot::RwLockWriteGuard;
 
 use smallvec::SmallVec;
 
+use super::phase::BlockPhase;
 use crate::engine::activation::{with_order_key, ActivationContext, ActivationOrder, OrderKey};
 use crate::engine::archetype::Archetype;
 use crate::engine::entity::Entity;
@@ -41,7 +42,6 @@ use crate::engine::error::{AccessKind, ECSError, ExecutionError};
 use crate::engine::query::{BuiltQuery, QueryComponent};
 use crate::engine::random::splitmix64;
 use crate::engine::storage::TypeErasedAttribute;
-use super::phase::BlockPhase;
 use crate::engine::types::{ArchetypeID, ChunkID, ComponentID, CHUNK_CAP};
 
 #[cfg(feature = "gpu")]

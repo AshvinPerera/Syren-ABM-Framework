@@ -35,9 +35,8 @@ pub(crate) struct AlignedBuffer {
 }
 
 // -----------------------------------------------------------------------------
-// Safety: AlignedBuffer owns its allocation.  No aliased access is created
-// internally; callers in the messaging subsystem ensure read/write phases are
-// exclusive (see `thread_local_emit` phase-discipline notes).
+// SAFETY: the buffer owns its allocation, and items are `Copy` values of a
+// `Message` type (`Send + Sync`), so it may move between threads.
 // -----------------------------------------------------------------------------
 unsafe impl Send for AlignedBuffer {}
 // SAFETY: shared references only read. Writers need `&mut`, which the owning
@@ -182,6 +181,7 @@ impl AlignedBuffer {
     ///
     /// Both buffers must have been created with the same `item_size` and
     /// `align`.
+    #[cfg(any(test, feature = "messaging_gpu"))]
     pub(crate) fn extend_from(&mut self, other: &AlignedBuffer) {
         debug_assert_eq!(self.item_size, other.item_size);
         debug_assert_eq!(self.align, other.align);

@@ -26,8 +26,8 @@ chain are placed first (ties by system id). The plan is deterministic: the same
 set of systems and constraints produces the same stages every run.
 
 If a system fails, the error of the lowest-id failing system in its stage is
-returned, the stage's deferred commands are discarded, and later stages do not
-run.
+returned, the commands deferred by the stage's systems are discarded (earlier
+ones stay queued), and later stages do not run.
 
 ## Channels
 

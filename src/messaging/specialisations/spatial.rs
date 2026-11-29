@@ -19,7 +19,7 @@ use crate::messaging::message::Message;
 use crate::messaging::registry::{ErasedFns, SpatialConfig};
 use crate::ECSResult;
 
-use super::sort::counting_scatter;
+use super::sort::{counting_scatter, fill_keys};
 
 /// Stores all messages for a `Spatial`-specialised type, sorted by grid cell.
 pub(crate) struct SpatialBuffer {
@@ -68,13 +68,12 @@ impl SpatialBuffer {
             specialisation: "Spatial",
             function: "position",
         })?;
-        self.scratch_cells.clear();
-        self.scratch_cells.reserve(raw.len());
-        for i in 0..raw.len() {
+        let config = self.config;
+        fill_keys(raw.len(), &mut self.scratch_cells, |i| {
             // SAFETY: `i < raw.len()`, so the pointer addresses a valid item.
             let (x, y) = unsafe { position_fn(raw.as_ptr_at(i)) };
-            self.scratch_cells.push(self.config.cell_id_of(x, y));
-        }
+            config.cell_id_of(x, y)
+        });
         counting_scatter(
             raw,
             &self.scratch_cells,

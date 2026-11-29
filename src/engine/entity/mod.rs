@@ -45,7 +45,7 @@
 //!
 //! ## Safety
 //! Correctness relies on:
-//! - Updating entity locations atomically with archetype row moves
+//! - Updating entity locations together with archetype row moves
 //! - Never mutating entity metadata while systems hold archetype borrows
 //! - Applying structural changes only at synchronization points
 

@@ -14,12 +14,14 @@ Given the same crate version, feature set, seed, shard count, and initial state:
 - **Deterministic reductions.** `reduce_read`, `reduce_read2` and
   `reduce_abstraction` fold each block into its own partial and combine the
   partials in block order, so a floating-point `Sum` is bit-identical at any
-  thread count.
+  thread count. They always visit storage order, whatever the activation order.
 - **Deterministic structural changes.** Deferred commands are applied in the
   order of where they were issued: by system id, then by query within the
   system's run, then by block, and within a block in program order. Spawned
   entities, their ids, and their storage order are therefore the same at any
-  thread count. When two commands conflict, the later one wins.
+  thread count. When two commands conflict, the later one wins. Commands of a
+  query issued inside another query's closure are ordered at that point of the
+  outer block, and commands issued outside any system keep program order.
 - **Deterministic message delivery.** Messages are delivered in the same order
   as commands are applied, and keyed specialisations keep that order inside
   each bucket, cell and inbox.
@@ -30,7 +32,7 @@ Given the same crate version, feature set, seed, shard count, and initial state:
 - **Deterministic scheduling.** The scheduler produces the same stages every
   run. Conflicting systems keep system-id order unless an explicit ordering says
   otherwise. When a stage fails, the error of the lowest system id is reported
-  and the stage's deferred commands are discarded.
+  and the commands its systems deferred are discarded.
 - **Deterministic activation order.** `ShuffleChunks` and `ShuffleFull` draw a
   new visit order every tick from `(seed, tick, system, archetype, chunk)`, the
   same for a given tick in every run.

@@ -69,9 +69,9 @@
 //!
 //! Handling execution-time safety violations:
 //! ```text
-//! match world.run_systems() {
+//! match world.run(&mut scheduler) {
 //!     Ok(()) => {}
-//!     Err(ExecutionError::BorrowConflict { component_id, .. }) => {
+//!     Err(ECSError::Execute(ExecutionError::BorrowConflict { component_id, .. })) => {
 //!         eprintln!("borrow conflict on component {}", component_id);
 //!     }
 //!     Err(e) => {

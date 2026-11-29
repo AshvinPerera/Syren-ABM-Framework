@@ -17,7 +17,7 @@ use crate::messaging::error::MessagingError;
 use crate::messaging::registry::ErasedFns;
 use crate::ECSResult;
 
-use super::sort::{radix_sort_by_key, slice_iter};
+use super::sort::{fill_keys, gather, radix_sort_by_key, slice_iter};
 
 /// Stores all messages for a `Targeted`-specialised type, sorted by recipient.
 pub(crate) struct TargetedBuffer {
@@ -63,22 +63,16 @@ impl TargetedBuffer {
             function: "recipient",
         })?;
         let n = raw.len();
-        self.pairs.clear();
-        self.pairs.reserve(n);
-        for i in 0..n {
+        fill_keys(n, &mut self.pairs, |i| {
             // SAFETY: `i < raw.len()`, so the pointer addresses a valid item.
             let recipient = unsafe { recipient_fn(raw.as_ptr_at(i)) };
-            self.pairs.push((recipient.to_raw(), i as u32));
-        }
+            (recipient.to_raw(), i as u32)
+        });
         radix_sort_by_key(&mut self.pairs, &mut self.pairs_scratch);
 
-        self.data.clear();
-        self.data.reserve(n);
         self.recipients.clear();
         self.ranges.clear();
-        let item_size = raw.item_size();
-        let dst = self.data.as_mut_base_ptr();
-        for (k, &(key, src)) in self.pairs.iter().enumerate() {
+        for (k, &(key, _)) in self.pairs.iter().enumerate() {
             if self.recipients.last() != Some(&key) {
                 if let Some(last) = self.ranges.last_mut() {
                     last.1 = k as u32;
@@ -86,17 +80,9 @@ impl TargetedBuffer {
                 self.recipients.push(key);
                 self.ranges.push((k as u32, n as u32));
             }
-            // SAFETY: `src < n` and `k < n <= capacity`; distinct buffers.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    raw.as_ptr_at(src as usize),
-                    dst.add(k * item_size),
-                    item_size,
-                );
-            }
         }
-        // SAFETY: every slot in `0..n` was written above.
-        unsafe { self.data.set_len(n) };
+        let pairs = &self.pairs;
+        gather(raw, &mut self.data, |k| pairs[k].1 as usize);
         Ok(())
     }
 

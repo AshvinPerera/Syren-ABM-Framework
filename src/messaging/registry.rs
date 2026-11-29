@@ -64,7 +64,7 @@ impl SpatialConfig {
     }
 
     /// Checks that every dimension is finite and positive and that the grid
-    /// has at most `u32::MAX` cells.
+    /// has between one and `u32::MAX` cells.
     pub fn validate(&self) -> Result<(), MessagingError> {
         let finite_positive = |v: f32| v.is_finite() && v > 0.0;
         let invalid = || MessagingError::InvalidSpatialConfig {
@@ -80,7 +80,9 @@ impl SpatialConfig {
         }
         let cols = (self.width / self.cell_size).ceil();
         let rows = (self.height / self.cell_size).ceil();
-        if cols * rows > u32::MAX as f32 {
+        // `f64` keeps the product of two `f32` cell counts exact.
+        let cells = f64::from(cols) * f64::from(rows);
+        if cols < 1.0 || rows < 1.0 || cells > f64::from(u32::MAX) {
             return Err(invalid());
         }
         Ok(())
@@ -291,19 +293,17 @@ impl MessageRegistry {
         if std::mem::size_of::<M>() == 0 {
             return Err(MessagingError::ZeroSizedMessage { type_name });
         }
-        for count in std::iter::once(capacity.initial).chain(capacity.max) {
-            if super::aligned_buffer::AlignedBuffer::layout_for(
-                count,
-                std::mem::size_of::<M>(),
-                std::mem::align_of::<M>(),
-            )
-            .is_none()
-            {
-                return Err(MessagingError::CapacityOverflow {
-                    type_name,
-                    capacity: count,
-                });
-            }
+        // Only `initial` is allocated up front; `max` is a limit, not a size.
+        let fits = super::aligned_buffer::AlignedBuffer::layout_for(
+            capacity.initial,
+            std::mem::size_of::<M>(),
+            std::mem::align_of::<M>(),
+        );
+        if fits.is_none() {
+            return Err(MessagingError::CapacityOverflow {
+                type_name,
+                capacity: capacity.initial,
+            });
         }
         Ok(())
     }
@@ -563,6 +563,7 @@ impl MessageRegistry {
     /// Panics if `mtid` was not produced by this registry (index
     /// out of bounds).
     #[inline]
+    #[cfg(feature = "messaging_gpu")]
     pub(crate) fn descriptor(&self, mtid: MessageTypeID) -> &MessageDescriptor {
         &self.descriptors[mtid.index()]
     }
@@ -595,6 +596,25 @@ mod tests {
             .register_bucket::<TestBucket>(&mut alloc, 0, Capacity::unbounded(1))
             .unwrap_err();
         assert!(matches!(err, MessagingError::InvalidBucketConfig));
+    }
+
+    #[test]
+    fn a_cap_is_a_limit_and_not_an_allocation() {
+        let mut alloc = ChannelAllocator::new();
+        let mut registry = MessageRegistry::new();
+        registry
+            .register_bucket::<TestBucket>(&mut alloc, 4, Capacity::bounded(8, usize::MAX))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_grid_without_cells_is_rejected() {
+        let config = SpatialConfig {
+            width: f32::MIN_POSITIVE,
+            height: 1.0,
+            cell_size: f32::MAX,
+        };
+        assert!(config.validate().is_err());
     }
 
     #[test]

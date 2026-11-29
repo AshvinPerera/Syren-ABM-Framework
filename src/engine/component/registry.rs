@@ -184,7 +184,14 @@ impl ComponentRegistry {
         let factory = self
             .get_factory(component_id)
             .ok_or(RegistryError::MissingFactory { component_id })?;
-        Ok(factory())
+        let column = factory();
+        debug_assert_eq!(
+            Some(column.element_type_id()),
+            self.description_by_component_id(component_id)
+                .map(|desc| desc.type_id),
+            "storage factory and descriptor disagree on the element type",
+        );
+        Ok(column)
     }
 
     /// Registers component type `T` and returns its assigned `ComponentID`.
@@ -273,7 +280,7 @@ impl ComponentRegistry {
 
     /// Marks the already-registered component `T` as GPU-safe.
     ///
-    /// Sets the `gpu_usage` flag on a component previously registered with
+    /// Sets the `gpu_usage` flag on a component registered with
     /// [`ComponentRegistry::register`], for when GPU use is decided after
     /// registration. The [`GPUPod`] bound guarantees that the GPU mirror may
     /// copy device bytes into the column; types such as `String` or `bool`

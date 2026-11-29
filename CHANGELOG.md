@@ -17,16 +17,17 @@ calibrated numbers after upgrading.
   in order, so a floating-point `Sum` differs in its low bits from earlier
   releases but is now identical at any thread count.
 - **Deferred commands** are applied in the order of where they were issued
-  (system id, query, data block, program order) instead of arrival order.
-  Spawn order, entity ids, and storage order change.
+  (system id, query, data block, program order) instead of arrival order;
+  commands of a query nested in another query's closure apply at that point
+  of the outer block. Spawn order, entity ids, and storage order change.
 - **Messages** are delivered in that same order instead of worker order.
 - **Default shard count.** `ModelBuilder` without `with_shards` uses the fixed
   `DEFAULT_SHARDS` (64) instead of the Rayon pool size, so entity ids (and any
   `DetRng` salted with `to_raw()`) no longer depend on the thread count. Fresh
   entity slots are allocated in ascending index order.
 - **Shuffled activation orders** (`ShuffleChunks`, `ShuffleFull`) draw a new
-  order every tick, mixing the tick into the seed; previously every tick
-  repeated the same order.
+  order every tick, mixing the tick into the seed, instead of repeating one
+  order for the whole run. Reductions always visit storage order.
 - **Scheduler packing.** Systems whose component access conflicts always run
   in system-id order (unless a channel or `add_ordering` orders them the other
   way), and ready systems on the longest dependency chain are packed first.
@@ -51,6 +52,8 @@ calibrated numbers after upgrading.
 - `advanced::DEFAULT_SHARDS`; `AccessKind`, `InvalidAccessReason`,
   `CommandEvents`, `SpawnEvent`, `DespawnEvent` and `StaleCommands` at the
   crate root; public `AccessSets::component_conflict`.
+- `BoundaryContext::empty`, for driving a boundary resource directly in tests
+  and benchmarks.
 - `SpatialConfig::validate`; `as_slice()` and an exact `len()` on every
   message iterator.
 - Errors: `ExecutionError::UndeclaredAccess`, `ExecutionError::RowOutOfRange`,
@@ -84,7 +87,8 @@ calibrated numbers after upgrading.
 - **Zero-sized message types are rejected** at registration
   (`ZeroSizedMessage`); use a one-byte payload. Capacities that cannot be
   allocated are rejected (`CapacityOverflow`), as are spatial grids with
-  non-finite or non-positive dimensions or more than `u32::MAX` cells.
+  non-finite or non-positive dimensions, no cells, or more than `u32::MAX`
+  cells.
 - **Reading a message type with the wrong specialisation** returns
   `WrongSpecialisation` instead of an empty iterator.
 - `TypeErasedAttribute` is sealed and gains `element_size` and `empty_like`;
@@ -105,12 +109,12 @@ calibrated numbers after upgrading.
   dead, and dead entities in `DespawnBatchTagged`, no longer abort the drain;
   they are counted in `CommandEvents::stale`.
 - **Removing an entity's last component** despawns it and reports a
-  `DespawnEvent`, per entity and in `RemoveComponentBatch` (which previously
-  rejected it).
+  `DespawnEvent`, per entity and in `RemoveComponentBatch` (where it used to be
+  an error).
 - **`RemoveComponentBatch` is atomic:** a dead or duplicate entity in any
   archetype group fails the command before anything changes.
 - **A failing stage** reports the error of the lowest system id and discards
-  the commands deferred during that stage.
+  the commands its systems deferred; commands deferred earlier stay queued.
 - Fallible queries report the error of the lowest failing data block, the
   same at any thread count.
 - Queries issued from threads a system spawns use the system's activation
@@ -146,7 +150,7 @@ calibrated numbers after upgrading.
 
 - Queries plan rows across all matched archetypes and run them in one
   parallel scope: 64 archetypes of 1,500 rows now scale 6.9× at 8 threads
-  (previously slower than 1 thread).
+  (0.75× in 0.6.0).
 - Entity-aware queries borrow entity slices instead of copying them
   (1M rows: 7.2× → 1.0× the cost of a plain query).
 - Per-entity `Spawn`/`Add`/`Remove` runs are applied as batches
@@ -154,7 +158,7 @@ calibrated numbers after upgrading.
 - Targeted message finalisation uses a radix sort and a sorted recipient
   list (1M messages to 100k recipients: 389 ms → 38 ms); bucket and spatial
   finalisation evaluate keys once and use a parallel counting sort above 64k
-  messages.
+  messages. Channels finalised at the same boundary are processed in parallel.
 - `emit` no longer looks up a global registry per message (20 → 5 ns).
 - `ShuffleFull` builds each chunk's permutation once per query.
 - Column storage starts small and grows to full chunks, and an emptied
