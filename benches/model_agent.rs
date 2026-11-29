@@ -1,217 +1,203 @@
+//! Agent populations through the model layer: spawning, despawning and nested
+//! models.
+
 use std::hint::black_box;
 use std::sync::{Arc, RwLock};
 
-use criterion::{criterion_group, criterion_main, BatchSize, Criterion};
+use criterion::{criterion_group, criterion_main, BatchSize, Criterion, Throughput};
 use syren::advanced::EntityShards;
 use syren::agents::AgentTemplate;
-use syren::model::ModelBuilder;
-use syren::Write;
-use syren::{AccessSets, ComponentRegistry, FnSystem};
+use syren::model::{Model, ModelBuilder, NestedModel};
+use syren::{AccessSets, Command, ComponentID, ComponentRegistry, Entity, FnSystem};
 
-const AGENTS: usize = 4096;
-const AGENTS_DESPAWN_LARGE: usize = 65_536;
-const AGENTS_LARGE: usize = 1_000_000;
+const SMALL: usize = 4_096;
+const LARGE: usize = 1_000_000;
+const DEATHS: usize = 1_000;
 
 #[derive(Clone, Copy, Default)]
-struct BenchAgent {
-    value: u32,
+struct Agent {
+    _value: u32,
 }
 
-fn make_registry() -> (Arc<RwLock<ComponentRegistry>>, syren::ComponentID) {
-    let registry = Arc::new(RwLock::new(ComponentRegistry::new()));
-    let agent_id = {
-        let mut reg = registry.write().unwrap();
-        let id = reg.register::<BenchAgent>().unwrap();
-        reg.freeze();
-        id
-    };
-    (registry, agent_id)
-}
+const TEMPLATE: &str = "agent";
 
-fn build_model(agent_id: syren::ComponentID) -> syren::model::Model {
-    let (registry, _) = make_registry();
-    let registered = AgentTemplate::builder("bench_agent")
-        .with_component::<BenchAgent>(agent_id)
+/// Builder with one agent template, and the id of its component.
+fn builder() -> (ModelBuilder, ComponentID) {
+    let mut registry = ComponentRegistry::new();
+    let component = registry.register::<Agent>().unwrap();
+    registry.freeze();
+    let template = AgentTemplate::builder(TEMPLATE)
+        .with_component::<Agent>(component)
         .unwrap()
         .build();
-    ModelBuilder::new()
-        .with_component_registry(registry)
+    let builder = ModelBuilder::new()
+        .with_component_registry(Arc::new(RwLock::new(registry)))
         .with_shards(EntityShards::new(4).unwrap())
-        .with_agent_template(registered)
-        .unwrap()
+        .with_agent_template(template)
+        .unwrap();
+    (builder, component)
+}
+
+fn empty_model() -> (Model, ComponentID) {
+    let (builder, component) = builder();
+    (builder.build().unwrap(), component)
+}
+
+fn populated_model(agents: usize) -> (Model, Vec<Entity>) {
+    let (mut model, component) = empty_model();
+    let entities = model
+        .spawn_agent_batch(TEMPLATE, component, values(agents))
+        .unwrap();
+    (model, entities)
+}
+
+fn values(count: usize) -> Vec<Agent> {
+    (0..count).map(|i| Agent { _value: i as u32 }).collect()
+}
+
+fn spawn_benchmarks(c: &mut Criterion) {
+    let mut group = c.benchmark_group("model_spawn");
+    group.sample_size(20);
+    group.throughput(Throughput::Elements(SMALL as u64));
+    group.bench_function("spawner_and_tick_4096", |b| {
+        b.iter_batched(
+            empty_model,
+            |(mut model, component)| {
+                let template = model.agents().get(TEMPLATE).unwrap();
+                for value in 0..SMALL as u32 {
+                    template
+                        .spawner()
+                        .set(component, Agent { _value: value })
+                        .unwrap()
+                        .spawn(model.ecs().world_ref())
+                        .unwrap();
+                }
+                model.tick().unwrap();
+                model
+            },
+            BatchSize::SmallInput,
+        );
+    });
+    for agents in [SMALL, LARGE] {
+        group.throughput(Throughput::Elements(agents as u64));
+        group.bench_function(format!("spawn_agent_batch/{agents}"), |b| {
+            b.iter_batched(
+                || (empty_model(), values(agents)),
+                |((mut model, component), values)| {
+                    let entities = model
+                        .spawn_agent_batch(TEMPLATE, component, values)
+                        .unwrap();
+                    (model, entities)
+                },
+                BatchSize::PerIteration,
+            );
+        });
+    }
+    group.bench_function("builder_population_1M", |b| {
+        b.iter_batched(
+            || (builder(), values(LARGE)),
+            |((builder, component), values)| {
+                builder
+                    .with_agent_population(TEMPLATE, component, values)
+                    .unwrap()
+                    .build()
+                    .unwrap()
+            },
+            BatchSize::PerIteration,
+        );
+    });
+    group.finish();
+}
+
+fn despawn_benchmarks(c: &mut Criterion) {
+    let mut group = c.benchmark_group("model_despawn");
+    group.sample_size(20);
+    for agents in [SMALL, 65_536] {
+        group.throughput(Throughput::Elements(agents as u64));
+        group.bench_function(format!("despawn_agent_batch/{agents}"), |b| {
+            b.iter_batched(
+                || populated_model(agents),
+                |(mut model, entities)| {
+                    model.despawn_agent_batch(TEMPLATE, entities).unwrap();
+                    model
+                },
+                BatchSize::PerIteration,
+            );
+        });
+    }
+
+    // A tick that applies 1,000 individual deaths, spread over the population.
+    group.throughput(Throughput::Elements(DEATHS as u64));
+    for agents in [50_000, 200_000] {
+        for tagged in [false, true] {
+            let name = if tagged { "template" } else { "untagged" };
+            group.bench_function(format!("{name}_1000_deaths_of/{agents}"), |b| {
+                b.iter_batched(
+                    || {
+                        let (model, entities) = populated_model(agents);
+                        let ecs = model.ecs().world_ref();
+                        let template = model.agents().get(TEMPLATE).unwrap();
+                        for &entity in entities.iter().step_by(agents / DEATHS) {
+                            if tagged {
+                                template.despawn(ecs, entity).unwrap();
+                            } else {
+                                ecs.defer(Command::Despawn { entity }).unwrap();
+                            }
+                        }
+                        model
+                    },
+                    |mut model| {
+                        model.tick().unwrap();
+                        model
+                    },
+                    BatchSize::PerIteration,
+                );
+            });
+        }
+    }
+    group.finish();
+}
+
+/// Model whose only system computes for a few milliseconds on one thread.
+fn busy_child(seed: u64) -> Model {
+    ModelBuilder::new()
+        .with_seed(seed)
+        .with_system(FnSystem::new(0, "busy", AccessSets::default(), |_| {
+            let sum = (0..4_000_000u64).fold(0u64, |acc, i| acc.rotate_left(5) ^ black_box(i));
+            black_box(sum);
+            Ok(())
+        }))
         .build()
         .unwrap()
 }
 
-fn spawn_agents(model: &mut syren::model::Model, agent_id: syren::ComponentID) {
-    let world = model.ecs().world_ref();
-    let template = model.agents().get("bench_agent").unwrap();
-    for i in 0..AGENTS {
-        template
-            .spawner()
-            .set(agent_id, BenchAgent { value: i as u32 })
-            .unwrap()
-            .spawn(world)
-            .unwrap();
+fn tick_benchmarks(c: &mut Criterion) {
+    let mut group = c.benchmark_group("model_tick");
+    group.bench_function("empty_model", |b| {
+        let mut model = ModelBuilder::new().build().unwrap();
+        model.tick().unwrap();
+        b.iter(|| model.tick().unwrap());
+    });
+    group.sample_size(20);
+    for children in [1u64, 8] {
+        group.bench_function(format!("nested_busy_children/{children}"), |b| {
+            let mut builder = ModelBuilder::new();
+            for child in 0..children {
+                let name = format!("child{child}");
+                builder = builder.with_nested_model(NestedModel::new(name, busy_child(child + 1)));
+            }
+            let mut model = builder.build().unwrap();
+            model.tick().unwrap();
+            b.iter(|| model.tick().unwrap());
+        });
     }
-    model.ecs().apply_deferred_commands().unwrap();
+    group.finish();
 }
 
-fn make_agents(count: usize) -> Vec<BenchAgent> {
-    (0..count).map(|i| BenchAgent { value: i as u32 }).collect()
-}
-
-fn model_agent_benchmarks(c: &mut Criterion) {
-    let (registry, agent_id) = make_registry();
-    drop(registry);
-
-    c.bench_function("model_agent/template_spawn_4096", |b| {
-        b.iter_batched(
-            || build_model(agent_id),
-            |mut model| {
-                spawn_agents(&mut model, agent_id);
-                black_box(model);
-            },
-            BatchSize::SmallInput,
-        );
-    });
-
-    c.bench_function("model_agent/bulk_spawn_4096", |b| {
-        b.iter_batched(
-            || build_model(agent_id),
-            |mut model| {
-                model
-                    .spawn_agent_batch("bench_agent", agent_id, make_agents(AGENTS))
-                    .unwrap();
-                black_box(model);
-            },
-            BatchSize::SmallInput,
-        );
-    });
-
-    c.bench_function("model_agent/builder_population_1M", |b| {
-        b.iter_batched(
-            || {
-                let (registry, agent_id) = make_registry();
-                (registry, agent_id, make_agents(AGENTS_LARGE))
-            },
-            |(registry, agent_id, agents)| {
-                let model = ModelBuilder::new()
-                    .with_component_registry(registry)
-                    .with_shards(EntityShards::new(4).unwrap())
-                    .with_agent_template(
-                        AgentTemplate::builder("bench_agent")
-                            .with_component::<BenchAgent>(agent_id)
-                            .unwrap()
-                            .with_capacity(AGENTS_LARGE)
-                            .build(),
-                    )
-                    .unwrap()
-                    .with_agent_population("bench_agent", agent_id, agents)
-                    .unwrap()
-                    .build()
-                    .unwrap();
-                black_box(model);
-            },
-            BatchSize::LargeInput,
-        );
-    });
-
-    c.bench_function("model_agent/bulk_despawn_4096", |b| {
-        b.iter_batched(
-            || {
-                let mut model = build_model(agent_id);
-                let entities = model
-                    .spawn_agent_batch("bench_agent", agent_id, make_agents(AGENTS))
-                    .unwrap();
-                (model, entities)
-            },
-            |(mut model, entities)| {
-                model.despawn_agent_batch("bench_agent", entities).unwrap();
-                black_box(model);
-            },
-            BatchSize::SmallInput,
-        );
-    });
-
-    c.bench_function("model_agent/bulk_despawn_65536", |b| {
-        b.iter_batched(
-            || {
-                let mut model = build_model(agent_id);
-                let entities = model
-                    .spawn_agent_batch("bench_agent", agent_id, make_agents(AGENTS_DESPAWN_LARGE))
-                    .unwrap();
-                (model, entities)
-            },
-            |(mut model, entities)| {
-                model.despawn_agent_batch("bench_agent", entities).unwrap();
-                black_box(model);
-            },
-            BatchSize::LargeInput,
-        );
-    });
-
-    c.bench_function("model_tick/empty_model", |b| {
-        b.iter_batched(
-            || ModelBuilder::new().build().unwrap(),
-            |mut model| {
-                model.tick().unwrap();
-                black_box(model.tick_count());
-            },
-            BatchSize::SmallInput,
-        );
-    });
-
-    c.bench_function("model_tick/two_systems_4096", |b| {
-        b.iter_batched(
-            || {
-                let (registry, agent_id) = make_registry();
-                let mut access1 = AccessSets::default();
-                access1.write.set(agent_id);
-                let mut access2 = AccessSets::default();
-                access2.read.set(agent_id);
-
-                let mut model = ModelBuilder::new()
-                    .with_component_registry(registry.clone())
-                    .with_shards(EntityShards::new(4).unwrap())
-                    .with_agent_template(
-                        AgentTemplate::builder("bench_agent")
-                            .with_component::<BenchAgent>(agent_id)
-                            .unwrap()
-                            .build(),
-                    )
-                    .unwrap()
-                    .with_system(FnSystem::new(1, "increment", access1, move |ecs| {
-                        let q = ecs.query()?.write::<BenchAgent>()?.build()?;
-                        ecs.for_each::<(Write<BenchAgent>,), _>(q, |agent| {
-                            agent.0.value = agent.0.value.wrapping_add(1);
-                        })?;
-                        Ok(())
-                    }))
-                    .with_system(FnSystem::new(2, "sum", access2, move |ecs| {
-                        let q = ecs.query()?.read::<BenchAgent>()?.build()?;
-                        let total = ecs.reduce_read::<BenchAgent, u64>(
-                            q,
-                            || 0,
-                            |acc, agent| *acc += agent.value as u64,
-                            |acc, other| *acc += other,
-                        )?;
-                        black_box(total);
-                        Ok(())
-                    }))
-                    .build()
-                    .unwrap();
-                spawn_agents(&mut model, agent_id);
-                model
-            },
-            |mut model| {
-                model.tick().unwrap();
-                black_box(model);
-            },
-            BatchSize::SmallInput,
-        );
-    });
-}
-
-criterion_group!(benches, model_agent_benchmarks);
+criterion_group!(
+    benches,
+    spawn_benchmarks,
+    despawn_benchmarks,
+    tick_benchmarks
+);
 criterion_main!(benches);

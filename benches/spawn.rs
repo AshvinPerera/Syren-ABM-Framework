@@ -1,94 +1,47 @@
-use criterion::*;
-use std::hint::black_box;
+//! Populating an empty world.
 
-use syren::advanced::EntityShards;
-use syren::{AgentTemplateId, Command, ECSManager, Signature};
-use syren::{BatchColumn, SpawnBatch};
+use criterion::{criterion_group, criterion_main, BatchSize, Criterion, Throughput};
+use syren::{Bundle, Command};
 
 mod common;
 use common::*;
 
 fn spawn_benchmark(c: &mut Criterion) {
-    let (registry, pos_id, wealth_id, prod_id) = make_registry();
-
+    let components = Components::new();
     let mut group = c.benchmark_group("spawn");
-    group.sample_size(10);
+    group.sample_size(15);
 
-    for &(label, n) in &[
-        ("spawn_100k", AGENTS_SMALL),
-        ("spawn_1M", AGENTS_MED),
-        // ("spawn_10M",  AGENTS_LARGE),
-    ] {
-        let registry = registry.clone();
-        group.bench_function(label, |b| {
+    for agents in [AGENTS_SMALL, AGENTS] {
+        group.throughput(Throughput::Elements(agents as u64));
+        group.bench_function(format!("one_command_per_agent/{agents}"), |b| {
             b.iter_batched(
-                || make_world(4, registry.clone()),
-                |ecs| {
-                    populate(&ecs, n, pos_id, wealth_id, prod_id).unwrap();
-                    black_box(ecs)
+                || components.empty_world(),
+                |world| {
+                    let ecs = world.world_ref();
+                    for _ in 0..agents {
+                        let mut bundle = Bundle::new();
+                        bundle.insert(components.position, Position { x: 0.0, y: 0.0 });
+                        bundle.insert(components.wealth, Wealth { value: 100.0 });
+                        bundle.insert(components.productivity, Productivity { rate: 1.0 });
+                        ecs.defer(Command::Spawn { bundle }).unwrap();
+                    }
+                    let events = world.apply_deferred_commands().unwrap();
+                    (world, events)
                 },
-                BatchSize::LargeInput,
+                BatchSize::PerIteration,
+            );
+        });
+        group.bench_function(format!("one_batch/{agents}"), |b| {
+            b.iter_batched(
+                || (components.empty_world(), components.columns(agents)),
+                |(world, columns)| {
+                    spawn_columns(&world, columns).unwrap();
+                    world
+                },
+                BatchSize::PerIteration,
             );
         });
     }
-
-    // Columnar batch path: one Vec per component for the whole population.
-    for &(label, n) in &[
-        ("spawn_batch_100k", AGENTS_SMALL),
-        ("spawn_batch_1M", AGENTS_MED),
-    ] {
-        let registry = registry.clone();
-        group.bench_function(label, |b| {
-            b.iter_batched(
-                || {
-                    let ecs: ECSManager =
-                        ECSManager::with_registry(EntityShards::new(4).unwrap(), registry.clone());
-                    let positions: Vec<Position> =
-                        (0..n).map(|_| Position { x: 0.0, y: 0.0 }).collect();
-                    let wealths: Vec<Wealth> = (0..n).map(|_| Wealth { value: 100.0 }).collect();
-                    let prods: Vec<Productivity> =
-                        (0..n).map(|_| Productivity { rate: 1.0 }).collect();
-                    (ecs, positions, wealths, prods)
-                },
-                |(ecs, positions, wealths, prods)| {
-                    let mut signature = Signature::default();
-                    signature.set(pos_id);
-                    signature.set(wealth_id);
-                    signature.set(prod_id);
-                    ecs.world_ref()
-                        .defer(Command::SpawnBatchTagged {
-                            batch: SpawnBatch {
-                                count: n,
-                                signature,
-                                columns: vec![
-                                    BatchColumn {
-                                        component_id: pos_id,
-                                        values: Box::new(positions),
-                                        len: n,
-                                    },
-                                    BatchColumn {
-                                        component_id: wealth_id,
-                                        values: Box::new(wealths),
-                                        len: n,
-                                    },
-                                    BatchColumn {
-                                        component_id: prod_id,
-                                        values: Box::new(prods),
-                                        len: n,
-                                    },
-                                ],
-                            },
-                            template_id: AgentTemplateId(0),
-                        })
-                        .unwrap();
-                    ecs.apply_deferred_commands().unwrap();
-                    black_box(ecs)
-                },
-                BatchSize::LargeInput,
-            );
-        });
-    }
-
     group.finish();
 }
 
