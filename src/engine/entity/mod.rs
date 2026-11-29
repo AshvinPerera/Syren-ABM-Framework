@@ -56,4 +56,6 @@ mod shards;
 
 pub use entity::Entity;
 pub use location::EntityLocation;
+#[cfg(feature = "messaging_gpu")]
+pub(crate) use shards::KeyBounds;
 pub use shards::{EntityShards, DEFAULT_SHARDS};

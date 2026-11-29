@@ -332,7 +332,8 @@ mod messages {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use syren::messaging::{
-        BruteForceMessage, Capacity, GpuMessage, GpuMessageHandle, Message, MessageBufferSet,
+        BruteForceMessage, BucketMessage, Capacity, GpuBucketMessage, GpuFinalisePolicy,
+        GpuMessage, GpuMessageHandle, GpuMessageOptions, Message, MessageBufferSet,
     };
     use syren::model::{Model, ModelBuilder};
     use syren::{FnSystem, GPUResourceUse};
@@ -349,15 +350,24 @@ mod messages {
     impl BruteForceMessage for Order {}
     // SAFETY: two u32 fields, no padding.
     unsafe impl GpuMessage for Order {}
+    impl BucketMessage for Order {
+        fn bucket_key(&self) -> u32 {
+            self.agent
+        }
+    }
+    // SAFETY: word 0 is `agent`.
+    unsafe impl GpuBucketMessage for Order {
+        const BUCKET_KEY_WORD_OFFSET: u32 = 0;
+    }
 
     const EMIT: &str = r#"
 struct Params { entity_len: u32, archetype_base: u32, pad0: u32, pad1: u32 };
 struct Order { agent: u32, quantity: u32 };
 @group(0) @binding(0) var<storage, read> energy: array<u32>;
 @group(0) @binding(1) var<uniform> params: Params;
-@group(1) @binding(1) var<storage, read_write> raw: array<Order>;
-@group(1) @binding(2) var<storage, read_write> flags: array<u32>;
-@group(1) @binding(5) var<storage, read_write> control: array<atomic<u32>>;
+@group(1) @binding(0) var<storage, read_write> raw: array<Order>;
+@group(1) @binding(1) var<storage, read_write> flags: array<u32>;
+@group(1) @binding(2) var<storage, read_write> control: array<atomic<u32>>;
 @compute @workgroup_size(128)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= params.entity_len) { return; }
@@ -371,13 +381,14 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 "#;
 
-    struct Producer {
+    /// System that uses one kind of messages.
+    struct Messaging {
         inner: Shader,
         resources: [GPUResourceUse; 1],
     }
 
-    impl Producer {
-        fn new(energy: ComponentID, orders: GpuMessageHandle<Order>) -> Self {
+    impl Messaging {
+        fn producer(energy: ComponentID, orders: GpuMessageHandle<Order>) -> Self {
             let mut access = access(&[energy], &[]);
             access.produces.insert(orders.channel_id());
             Self {
@@ -386,12 +397,12 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                     access,
                     source: EMIT,
                 },
-                resources: [GPUResourceUse::write(orders.resource_ids().resource)],
+                resources: [orders.producer()],
             }
         }
     }
 
-    impl System for Producer {
+    impl System for Messaging {
         fn id(&self) -> SystemID {
             self.inner.id
         }
@@ -409,7 +420,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         }
     }
 
-    impl GpuSystem for Producer {
+    impl GpuSystem for Messaging {
         fn shader(&self) -> &'static str {
             self.inner.source
         }
@@ -432,7 +443,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         let mut consume = AccessSets::default();
         consume.consumes.insert(orders.channel_id());
         let model = builder
-            .with_system(Producer::new(setup.energy, orders))
+            .with_system(Messaging::producer(setup.energy, orders))
             .with_system(FnSystem::new(2, "count", consume, move |ecs| {
                 let buffers = ecs.boundary::<MessageBufferSet>(boundary)?;
                 let count = buffers.brute_force(orders.cpu())?.count();
@@ -467,6 +478,92 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         });
         assert_eq!(black_box(seen.load(Ordering::Relaxed)), MESSAGES);
         group.finish();
+        finalise_routes(c, &setup);
+    }
+
+    /// Ticks in which a GPU system emits bucketed messages and a GPU or CPU system
+    /// consumes them, for both places of finalisation.
+    fn finalise_routes(c: &mut Criterion, setup: &Setup) {
+        let mut group = c.benchmark_group("message_finalise");
+        group.sample_size(20);
+        for n in [4_096, 65_536] {
+            group.throughput(Throughput::Elements(n as u64));
+            for gpu_consumer in [true, false] {
+                for (route, policy) in [
+                    ("on_cpu", GpuFinalisePolicy::AlwaysCpu),
+                    ("on_gpu", GpuFinalisePolicy::AlwaysGpu),
+                ] {
+                    let mut model = bucket_model(setup, n, gpu_consumer, policy);
+                    model.tick().unwrap();
+                    let consumer = if gpu_consumer { "gpu" } else { "cpu" };
+                    let name = format!("bucket_{n}_gpu_producer_{consumer}_consumer/{route}");
+                    group.bench_function(name, |b| b.iter(|| model.tick().unwrap()));
+                }
+            }
+        }
+        group.finish();
+    }
+
+    /// Shader that reads one order and one index word per row.
+    const READ: &str = r#"
+struct Params { entity_len: u32, archetype_base: u32, pad0: u32, pad1: u32 };
+struct Order { agent: u32, quantity: u32 };
+@group(0) @binding(0) var<storage, read_write> energy: array<u32>;
+@group(0) @binding(1) var<uniform> params: Params;
+@group(1) @binding(0) var<storage, read> orders: array<Order>;
+@group(1) @binding(1) var<storage, read> index: array<u32>;
+@compute @workgroup_size(128)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= params.entity_len) { return; }
+    energy[id.x] = orders[id.x].quantity + (index[id.x] & 1u);
+}
+"#;
+
+    fn bucket_model(
+        setup: &Setup,
+        n: usize,
+        gpu_consumer: bool,
+        finalise_policy: GpuFinalisePolicy,
+    ) -> Model {
+        let mut builder = ModelBuilder::new()
+            .with_component_registry(Arc::clone(&setup.registry))
+            .with_shards(EntityShards::new(4).unwrap());
+        let options = GpuMessageOptions {
+            finalise_policy,
+            ..GpuMessageOptions::default()
+        };
+        let orders = builder
+            .register_gpu_bucket_message_with_options::<Order>(
+                n as u32,
+                Capacity::unbounded(n),
+                options,
+            )
+            .unwrap();
+        builder = builder.with_system(Messaging::producer(setup.energy, orders));
+        if gpu_consumer {
+            let mut access = access(&[], &[setup.energy]);
+            access.consumes.insert(orders.channel_id());
+            builder = builder.with_system(Messaging {
+                inner: Shader {
+                    id: 2,
+                    access,
+                    source: READ,
+                },
+                resources: [orders.consumer()],
+            });
+        } else {
+            let mut access = AccessSets::default();
+            access.consumes.insert(orders.channel_id());
+            builder = builder.with_system(FnSystem::new(2, "read", access, |_| Ok(())));
+        }
+        let model = builder.build().unwrap();
+        for _ in 0..n {
+            let mut bundle = Bundle::new();
+            bundle.insert(setup.energy, Energy(1));
+            let ecs = model.ecs().world_ref();
+            ecs.defer(Command::Spawn { bundle }).unwrap();
+        }
+        model
     }
 }
 

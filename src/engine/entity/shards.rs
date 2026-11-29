@@ -75,6 +75,18 @@ impl Shard {
     }
 }
 
+/// Bounds on the parts of the entities of a world.
+#[cfg(feature = "messaging_gpu")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct KeyBounds {
+    /// Indices are below this.
+    pub(crate) index_count: u32,
+    /// Shards are below this.
+    pub(crate) shard_count: u32,
+    /// Versions are at most this.
+    pub(crate) max_version: u32,
+}
+
 /// Global sharded entity manager.
 ///
 /// ## Purpose
@@ -110,6 +122,21 @@ impl EntityShards {
     #[inline]
     pub fn shard_count(&self) -> usize {
         self.shards.len()
+    }
+
+    /// Bounds on the parts of the entities that exist or have existed.
+    #[cfg(feature = "messaging_gpu")]
+    pub(crate) fn key_bounds(&self) -> Result<KeyBounds, SpawnError> {
+        let mut bounds = KeyBounds {
+            shard_count: self.shards.len() as u32,
+            ..KeyBounds::default()
+        };
+        for shard in 0..self.shards.len() {
+            let (slots, version) = self.lock_entities(shard as ShardID)?.key_bounds();
+            bounds.index_count = bounds.index_count.max(slots);
+            bounds.max_version = bounds.max_version.max(version);
+        }
+        Ok(bounds)
     }
 
     /// Lock a shard's entity pool.

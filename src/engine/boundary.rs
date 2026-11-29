@@ -115,6 +115,14 @@ pub struct BoundaryChannelProfile {
     pub gpu_consumer: bool,
 }
 
+/// A device, the GPU resources of a world, and its entities.
+#[cfg(feature = "messaging_gpu")]
+type BoundaryDevice<'a> = (
+    std::sync::Arc<crate::gpu::DeviceRuntime>,
+    &'a mut crate::gpu::GPUResourceRegistry,
+    &'a crate::engine::entity::EntityShards,
+);
+
 /// Engine-side surfaces a [`BoundaryResource`] may interact with during a
 /// lifecycle hook.
 ///
@@ -125,6 +133,10 @@ pub struct BoundaryChannelProfile {
 pub struct BoundaryContext<'a> {
     #[cfg(feature = "gpu")]
     pub(crate) gpu_resources: Option<&'a mut crate::gpu::GPUResourceRegistry>,
+
+    /// Entities of the world, if it has GPU resources.
+    #[cfg(feature = "messaging_gpu")]
+    pub(crate) entities: Option<&'a crate::engine::entity::EntityShards>,
 
     pub(crate) channel_profiles: &'a [BoundaryChannelProfile],
 
@@ -140,6 +152,8 @@ impl<'a> BoundaryContext<'a> {
         Self {
             #[cfg(feature = "gpu")]
             gpu_resources: None,
+            #[cfg(feature = "messaging_gpu")]
+            entities: None,
             channel_profiles: &[],
             _marker: PhantomData,
         }
@@ -150,10 +164,13 @@ impl<'a> BoundaryContext<'a> {
     #[cfg(feature = "gpu")]
     pub(crate) fn with_gpu_resources_and_profiles(
         gpu_resources: &'a mut crate::gpu::GPUResourceRegistry,
+        #[cfg(feature = "messaging_gpu")] entities: &'a crate::engine::entity::EntityShards,
         channel_profiles: &'a [BoundaryChannelProfile],
     ) -> Self {
         Self {
             gpu_resources: Some(gpu_resources),
+            #[cfg(feature = "messaging_gpu")]
+            entities: Some(entities),
             channel_profiles,
             _marker: PhantomData,
         }
@@ -165,6 +182,8 @@ impl<'a> BoundaryContext<'a> {
         Self {
             #[cfg(feature = "gpu")]
             gpu_resources: None,
+            #[cfg(feature = "messaging_gpu")]
+            entities: None,
             channel_profiles,
             _marker: PhantomData,
         }
@@ -180,22 +199,23 @@ impl<'a> BoundaryContext<'a> {
         self.gpu_resources.as_deref_mut()
     }
 
-    /// Runs framework-owned GPU work through the centralized GPU runtime.
-    ///
-    /// Returns `Ok(None)` when no GPU resource registry is available for this
-    /// lifecycle call.
+    /// Whether the world can use the GPU.
     #[cfg(feature = "messaging_gpu")]
-    pub(crate) fn with_gpu_dispatch<R>(
-        &mut self,
-        f: impl FnOnce(
-            &mut crate::gpu::BoundaryGpuDispatch,
-            &mut crate::gpu::GPUResourceRegistry,
-        ) -> ECSResult<R>,
-    ) -> ECSResult<Option<R>> {
-        let Some(gpu_resources) = self.gpu_resources.as_deref_mut() else {
-            return Ok(None);
-        };
-        crate::gpu::with_boundary_dispatch(gpu_resources, f).map(Some)
+    pub(crate) fn has_gpu(&self) -> bool {
+        self.gpu_resources.is_some()
+    }
+
+    /// The device of the world, with its resources ready, and the entities of the
+    /// world. `None` without GPU resources.
+    #[cfg(feature = "messaging_gpu")]
+    pub(crate) fn device(&mut self) -> Option<ECSResult<BoundaryDevice<'_>>> {
+        let resources = self.gpu_resources.as_deref_mut()?;
+        let entities = self.entities?;
+        let ready = resources.runtime().and_then(|runtime| {
+            resources.prepare(&runtime)?;
+            Ok(runtime)
+        });
+        Some(ready.map(|runtime| (runtime, resources, entities)))
     }
 
     /// Returns the backend profile for `channel_id` at this boundary.

@@ -57,7 +57,8 @@ pub(crate) struct SystemPipelineDesc<'a> {
     pub(crate) resources: &'a [GPUBindingDesc],
 }
 
-/// Pipeline of an engine kernel with one bind group.
+/// Pipeline of an engine kernel. Its bind group starts with the parameters, which
+/// have a dynamic offset.
 #[cfg(feature = "messaging_gpu")]
 #[derive(Debug)]
 pub(crate) struct KernelPipeline {
@@ -119,7 +120,7 @@ impl PipelineCache {
             return Ok(Arc::clone(pipeline));
         }
         let pipeline = runtime.scope(entry_point, || {
-            let layout = bind_group_layout(runtime, entry_point, bindings, None);
+            let layout = bind_group_layout(runtime, entry_point, bindings, Some(0));
             KernelPipeline {
                 pipeline: compute_pipeline(runtime, shader, entry_point, &[Some(&layout)]),
                 bindings: layout,

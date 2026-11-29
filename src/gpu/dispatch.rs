@@ -19,8 +19,6 @@ use crate::engine::types::{ArchetypeID, ComponentID, GPUAccessMode, SystemID};
 
 use crate::gpu::mirror::Mirror;
 use crate::gpu::pipeline::{SystemPipeline, SystemPipelineDesc};
-#[cfg(feature = "messaging_gpu")]
-use crate::gpu::resource::GPUBindingDesc;
 use crate::gpu::resource::{GPUResourceRegistry, GPUResourceUse};
 use crate::gpu::runtime::{check_limit, DeviceRuntime};
 
@@ -212,8 +210,15 @@ pub(crate) fn execute_gpu_system(
                 &registry,
             )?;
         }
+        let mut rows = 0u64;
+        for &archetype in &matched {
+            rows += archetypes[archetype as usize].length()? as u64;
+        }
+        let uses = gpu.uses_resources();
+        let first_slot = resources.reserve_slots(&runtime, system.id(), uses, rows)?;
         let dispatch = Dispatch {
             runtime: &runtime,
+            first_slot,
             system_id: system.id(),
             gpu,
             run_context,
@@ -228,7 +233,7 @@ pub(crate) fn execute_gpu_system(
                 world.mirror.set_written(archetype, component, rows);
             }
         }
-        for used in gpu.uses_resources().iter().filter(|used| used.write) {
+        for used in uses.iter().filter(|used| used.write) {
             resources.mark_pending_download(used.id)?;
         }
         Ok(())
@@ -250,6 +255,8 @@ fn matching(archetypes: &[Archetype], columns: &Columns) -> ECSResult<SmallVec<[
 /// One run of a GPU system.
 struct Dispatch<'a> {
     runtime: &'a DeviceRuntime,
+    /// `archetype_base` of the first part.
+    first_slot: u32,
     system_id: SystemID,
     gpu: &'a dyn GpuSystem,
     run_context: RunContext,
@@ -366,7 +373,7 @@ impl Dispatch<'_> {
         let alignment = self.runtime.limits.min_uniform_buffer_offset_alignment;
         let stride = (PARAMS_SIZE as u32).next_multiple_of(alignment);
         let mut bytes = vec![0u8; stride as usize * parts.len()];
-        let mut archetype_base = 0u32;
+        let mut archetype_base = self.first_slot;
         for (slot, part) in bytes.chunks_exact_mut(stride as usize).zip(parts) {
             let params = Params {
                 entity_len: part.rows,
@@ -533,80 +540,6 @@ fn gcd(a: u64, b: u64) -> u64 {
 
 fn lcm(a: u64, b: u64) -> u64 {
     a / gcd(a, b) * b
-}
-
-/// Description of one framework-owned compute dispatch.
-#[cfg(feature = "messaging_gpu")]
-pub(crate) struct BoundaryKernelDesc<'a> {
-    /// WGSL shader source.
-    pub shader: &'static str,
-    /// Compute entry point.
-    pub entry_point: &'static str,
-    /// Binding layout of group 0.
-    pub bindings: &'a [GPUBindingDesc],
-    /// Bind group entries of group 0.
-    pub entries: &'a [wgpu::BindGroupEntry<'a>],
-    /// Number of workgroups in x.
-    pub workgroups_x: u32,
-}
-
-/// Access of boundary work to the device.
-#[cfg(feature = "messaging_gpu")]
-pub(crate) struct BoundaryGpuDispatch {
-    runtime: Arc<DeviceRuntime>,
-}
-
-#[cfg(feature = "messaging_gpu")]
-impl BoundaryGpuDispatch {
-    /// The device and queue.
-    #[inline]
-    pub(crate) fn context(&self) -> &crate::gpu::GPUContext {
-        &self.runtime.context
-    }
-
-    /// Runs an engine kernel and waits for it.
-    pub(crate) fn dispatch(&self, desc: BoundaryKernelDesc<'_>) -> ECSResult<()> {
-        let runtime = &self.runtime;
-        check_limit(
-            "workgroups of one dispatch",
-            u64::from(desc.workgroups_x),
-            u64::from(runtime.limits.max_compute_workgroups_per_dimension),
-        )?;
-        let pipeline = runtime.pipelines.lock().kernel(
-            runtime,
-            desc.shader,
-            desc.entry_point,
-            desc.bindings,
-        )?;
-        let device = &runtime.context.device;
-        runtime.scope(desc.entry_point, || {
-            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(desc.entry_point),
-                layout: &pipeline.bindings,
-                entries: desc.entries,
-            });
-            let mut encoder = device.create_command_encoder(&Default::default());
-            {
-                let mut pass = encoder.begin_compute_pass(&Default::default());
-                pass.set_pipeline(&pipeline.pipeline);
-                pass.set_bind_group(0, &group, &[]);
-                pass.dispatch_workgroups(desc.workgroups_x.max(1), 1, 1);
-            }
-            runtime.context.queue.submit(Some(encoder.finish()));
-        })?;
-        runtime.wait()
-    }
-}
-
-/// Runs framework-owned boundary GPU work.
-#[cfg(feature = "messaging_gpu")]
-pub(crate) fn with_boundary_dispatch<R>(
-    gpu_resources: &mut GPUResourceRegistry,
-    f: impl FnOnce(&mut BoundaryGpuDispatch, &mut GPUResourceRegistry) -> ECSResult<R>,
-) -> ECSResult<R> {
-    let runtime = gpu_resources.runtime()?;
-    gpu_resources.prepare(&runtime)?;
-    f(&mut BoundaryGpuDispatch { runtime }, gpu_resources)
 }
 
 #[cfg(test)]

@@ -5,7 +5,7 @@
 //! [`Mirror::sync`] copies it back; meanwhile the CPU neither reads nor writes it
 //! and its rows do not move.
 
-use std::collections::BTreeMap;
+use std::collections::btree_map::{BTreeMap, Entry};
 
 use rayon::prelude::*;
 use smallvec::SmallVec;
@@ -16,6 +16,7 @@ use crate::engine::dirty::{DirtyChunks, DirtyUpload};
 use crate::engine::error::{ECSError, ECSResult, ExecutionError};
 use crate::engine::types::{ArchetypeID, ChunkID, ComponentID, CHUNK_CAP};
 
+use crate::gpu::buffer::{create_storage, grow_storage};
 use crate::gpu::readback::{Readback, Source};
 use crate::gpu::runtime::DeviceRuntime;
 
@@ -116,8 +117,8 @@ impl Mirror {
         Ok(())
     }
 
-    /// Returns the buffer of a column, replacing it by a larger one with the same
-    /// contents if it cannot hold `rows` rows.
+    /// Returns the buffer of a column, which can hold `rows` rows and keeps its
+    /// contents if it is replaced by a larger one.
     fn reserve(
         &mut self,
         runtime: &DeviceRuntime,
@@ -126,41 +127,25 @@ impl Mirror {
         row_size: usize,
     ) -> ECSResult<&wgpu::Buffer> {
         let needed = copy_size(rows, row_size);
-        let old = self.columns.get(&key);
-        if old.is_none_or(|column| column.buffer.size() < needed) {
-            runtime.check_storage_size(needed)?;
-            let size = match old {
-                Some(column) => grown_size(column.buffer.size(), needed, runtime),
-                None => needed,
-            };
-            let device = &runtime.context.device;
-            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("syren_column"),
-                size,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_DST
-                    | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            });
-            let mut device_rows = None;
-            if let Some(column) = old {
-                let mut encoder = device.create_command_encoder(&Default::default());
-                encoder.copy_buffer_to_buffer(&column.buffer, 0, &buffer, 0, column.buffer.size());
-                // Submitted now, so that it precedes the writes of new rows.
-                runtime.context.queue.submit(Some(encoder.finish()));
-                device_rows = column.device_rows;
+        let column = match self.columns.entry(key) {
+            Entry::Occupied(entry) => {
+                let column = entry.into_mut();
+                let kept = column.buffer.size();
+                if grow_storage(runtime, &mut column.buffer, needed, kept)? {
+                    self.generation += 1;
+                }
+                column
             }
-            self.generation += 1;
-            self.columns.insert(
-                key,
-                DeviceColumn {
-                    buffer,
+            Entry::Vacant(entry) => {
+                self.generation += 1;
+                entry.insert(DeviceColumn {
+                    buffer: create_storage(runtime, "syren_column", needed)?,
                     row_size,
-                    device_rows,
-                },
-            );
-        }
-        Ok(&self.columns[&key].buffer)
+                    device_rows: None,
+                })
+            }
+        };
+        Ok(&column.buffer)
     }
 
     /// Size of one row of a column, if it is on the device.
@@ -273,13 +258,6 @@ impl Mirror {
         }
         self.is_pending = false;
     }
-}
-
-/// Size of the buffer that replaces one of `old` bytes to hold `needed` bytes:
-/// half as large again, as far as the device can bind it.
-fn grown_size(old: u64, needed: u64, runtime: &DeviceRuntime) -> u64 {
-    let max = runtime.max_storage_size() / COPY_UNIT * COPY_UNIT;
-    needed.max((old + old / 2).next_multiple_of(COPY_UNIT).min(max))
 }
 
 /// Writes `bytes` followed by zeros up to a multiple of the copy unit.

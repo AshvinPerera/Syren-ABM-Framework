@@ -5,7 +5,7 @@ use crate::agents::AgentTemplate;
 use crate::engine::component::ComponentRegistry;
 use crate::engine::systems::{AccessSets, FnSystem};
 #[cfg(feature = "messaging_gpu")]
-use crate::gpu::{GPUBindingKind, GPUResourceUse};
+use crate::gpu::GPUBindingKind;
 use crate::model::ModelError;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -625,30 +625,20 @@ fn gpu_message_handles_expose_stable_resource_bindings() {
         .register_gpu_brute_force_message::<GpuMsgB>(Capacity::bounded(4, 8))
         .unwrap();
 
-    assert_eq!(a.resource_ids().resource, 0);
-    assert_eq!(b.resource_ids().resource, 1);
-    assert_eq!(a.bindings().raw_cpu_stream, 0);
-    assert_eq!(a.bindings().raw_gpu_stream, 1);
-    assert_eq!(a.bindings().fixed_valid_flags, 2);
-    assert_eq!(a.bindings().final_messages, 3);
-    assert_eq!(a.bindings().index_metadata, 4);
-    assert_eq!(a.bindings().control, 5);
-    assert_eq!(a.bindings().params, 5);
-    assert_eq!(a.bindings().append_counter, 5);
-    assert_eq!(a.bindings().overflow_status, 5);
+    assert_eq!((a.producer().id, b.consumer().id), (0, 1));
 
     let model = builder.build().unwrap();
     model
         .ecs()
         .world_ref()
         .with_exclusive(|data| {
-            let uses =
-                [b.resource_ids(), a.resource_ids()].map(|ids| GPUResourceUse::write(ids.resource));
-            let layout = data.gpu_resources().binding_descs(&uses)?;
-            assert_eq!(layout.len(), 12);
-            assert_eq!(layout[1].kind, GPUBindingKind::StorageReadWrite);
-            assert_eq!(layout[6].kind, GPUBindingKind::StorageRead);
-            assert_eq!(layout[11].kind, GPUBindingKind::StorageReadWrite);
+            let layout = data
+                .gpu_resources()
+                .binding_descs(&[b.consumer(), a.producer()])?;
+            let kinds: Vec<_> = layout.iter().map(|desc| desc.kind).collect();
+            let read = GPUBindingKind::StorageRead;
+            let write = GPUBindingKind::StorageReadWrite;
+            assert_eq!(kinds, [read, read, read, write, write, write]);
             Ok(())
         })
         .unwrap();
@@ -662,18 +652,18 @@ fn gpu_message_with_options_validates_key_metadata() {
         .register_gpu_bucket_message_with_options::<GpuBucketMsg>(
             4,
             Capacity::bounded(4, 8),
-            crate::messaging::GpuMessageOptions::deterministic(8),
+            crate::messaging::GpuMessageOptions::default(),
         )
         .unwrap();
 
-    assert_eq!(handle.resource_ids().resource, 0);
+    assert_eq!(handle.producer().id, 0);
 
     let mut bad = ModelBuilder::new();
     let err = bad
         .register_gpu_bucket_message_with_options::<BadGpuBucketMsg>(
             4,
             Capacity::bounded(4, 8),
-            crate::messaging::GpuMessageOptions::deterministic(8),
+            crate::messaging::GpuMessageOptions::default(),
         )
         .unwrap_err();
     assert!(matches!(err, ModelError::Messaging(_)));

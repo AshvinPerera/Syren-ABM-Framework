@@ -75,6 +75,29 @@ impl CellAxis {
         self.extent
     }
 
+    /// Bits of the smallest coordinate of every cell, where those of cell 0 are 0.
+    ///
+    /// The coordinates above 0 are ordered like their bits, so a coordinate is in
+    /// the last cell whose entry its bits reach.
+    #[cfg(feature = "messaging_gpu")]
+    pub(crate) fn edges(self) -> Vec<u32> {
+        let first_of = |cell: u32| {
+            // Smallest bits in `0..=infinity` whose cell is not below `cell`. The
+            // mapping is monotone and infinity is in the last cell.
+            let (mut low, mut high) = (0, f32::INFINITY.to_bits());
+            while low < high {
+                let middle = low + (high - low) / 2;
+                if self.cell_of(f32::from_bits(middle)) < cell {
+                    low = middle + 1;
+                } else {
+                    high = middle;
+                }
+            }
+            low
+        };
+        (0..self.count).map(first_of).collect()
+    }
+
     /// Cell of a coordinate.
     #[inline]
     pub(crate) fn cell_of(self, x: f32) -> u32 {
@@ -117,6 +140,26 @@ mod tests {
         assert_eq!(axis.cell_of(94.0), 9);
         assert_eq!(axis.cell_of(1e30), 9);
         assert_eq!(axis.cell_of(f32::INFINITY), 9);
+    }
+
+    #[cfg(feature = "messaging_gpu")]
+    #[test]
+    fn edges_separate_the_cells() {
+        for (extent, cell) in [
+            (30.0, 0.1),
+            (90.0, 0.3),
+            (7.0, 0.7),
+            (30.0, 3.0),
+            (1e-39, 1e-41),
+        ] {
+            let axis = CellAxis::bounded(extent, cell).unwrap();
+            let edges = axis.edges();
+            assert_eq!(edges[0], 0);
+            for (cell, &edge) in (0..).zip(&edges).skip(1) {
+                assert_eq!(axis.cell_of(f32::from_bits(edge)), cell);
+                assert_eq!(axis.cell_of(f32::from_bits(edge - 1)), cell - 1);
+            }
+        }
     }
 
     #[cfg(feature = "environment")]

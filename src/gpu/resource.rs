@@ -13,9 +13,9 @@ use std::sync::Arc;
 use smallvec::SmallVec;
 
 use crate::engine::error::{ECSError, ECSResult, ExecutionError};
-use crate::engine::types::GPUResourceID;
+use crate::engine::types::{GPUResourceID, SystemID};
 
-use crate::gpu::runtime::{shared_runtime, DeviceRuntime};
+use crate::gpu::runtime::{check_limit, shared_runtime, DeviceRuntime};
 use crate::gpu::GPUContext;
 
 /// How a shader accesses a buffer.
@@ -242,6 +242,48 @@ impl GPUResourceRegistry {
             entry.cpu_dirty = false;
         }
         Ok(())
+    }
+
+    /// Reserves slots for the messages of a dispatch of `rows` rows in every
+    /// message type it produces, and returns the first one, which is the same in
+    /// all types.
+    #[cfg(feature = "messaging_gpu")]
+    pub(crate) fn reserve_slots(
+        &mut self,
+        runtime: &DeviceRuntime,
+        system_id: SystemID,
+        uses: &[GPUResourceUse],
+        rows: u64,
+    ) -> ECSResult<u32> {
+        use crate::messaging::gpu::{GpuMessageResource, PRODUCER};
+
+        let mut produced: SmallVec<[GPUResourceID; 4]> = SmallVec::new();
+        let mut base = 0;
+        for used in uses.iter().filter(|used| used.set == PRODUCER) {
+            if let Some(messages) = self.get_typed::<GpuMessageResource>(used.id) {
+                base = base.max(messages.next_slot());
+                produced.push(used.id);
+            }
+        }
+        let max = u64::from(u32::MAX);
+        check_limit("rows and message slots", u64::from(base) + rows, max)?;
+        for id in produced {
+            if let Some(messages) = self.get_mut_typed::<GpuMessageResource>(id) {
+                messages.reserve(runtime, system_id, base, rows as u32)?;
+            }
+        }
+        Ok(base)
+    }
+
+    #[cfg(not(feature = "messaging_gpu"))]
+    pub(crate) fn reserve_slots(
+        &mut self,
+        _runtime: &DeviceRuntime,
+        _system_id: SystemID,
+        _uses: &[GPUResourceUse],
+        rows: u64,
+    ) -> ECSResult<u32> {
+        check_limit("rows", rows, u64::from(u32::MAX)).map(|()| 0)
     }
 
     /// Downloads those of `ids` that a dispatch wrote.

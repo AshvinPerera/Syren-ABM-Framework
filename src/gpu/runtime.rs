@@ -161,6 +161,12 @@ impl DeviceRuntime {
         }
     }
 
+    /// Whether the adapter is a discrete GPU.
+    #[cfg(feature = "messaging_gpu")]
+    pub(crate) fn is_discrete(&self) -> bool {
+        self.info.device_type == wgpu::DeviceType::DiscreteGpu
+    }
+
     fn is_lost(&self) -> bool {
         self.lost.get().is_some()
     }
@@ -196,6 +202,8 @@ impl DeviceRuntime {
 
     /// Waits until every submission has finished.
     pub(crate) fn wait(&self) -> ECSResult<()> {
+        #[cfg(test)]
+        WAITS.set(WAITS.get() + 1);
         self.context
             .device
             .poll(wgpu::PollType::Wait {
@@ -272,6 +280,12 @@ pub(crate) fn dispatch_failed(what: &str, error: &dyn std::fmt::Display) -> ECSE
     ECSError::from(ExecutionError::GpuDispatchFailed {
         message: format!("{what}: {error}").into(),
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Number of calls of [`DeviceRuntime::wait`] on this thread.
+    pub(crate) static WAITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Device for unit tests, or `None` if there is no adapter. With the environment

@@ -177,34 +177,6 @@ impl AlignedBuffer {
         }
     }
 
-    /// Appends all bytes from `other` into `self`, item by item.
-    ///
-    /// Both buffers must have been created with the same `item_size` and
-    /// `align`.
-    #[cfg(any(test, feature = "messaging_gpu"))]
-    pub(crate) fn extend_from(&mut self, other: &AlignedBuffer) {
-        debug_assert_eq!(self.item_size, other.item_size);
-        debug_assert_eq!(self.align, other.align);
-        if other.len == 0 {
-            return;
-        }
-        let needed = self
-            .len
-            .checked_add(other.len)
-            .expect("AlignedBuffer: capacity overflow");
-        if needed > self.cap {
-            self.grow_to(needed);
-        }
-        // SAFETY: both pointers are valid; destination range does not overlap
-        // source (different allocations or disjoint regions within the same one).
-        unsafe {
-            let dst = self.ptr.as_ptr().add(self.len * self.item_size);
-            let src = other.ptr.as_ptr();
-            std::ptr::copy_nonoverlapping(src, dst, other.len * other.item_size);
-        }
-        self.len += other.len;
-    }
-
     /// Appends items `start..end` of `other`.
     pub(crate) fn extend_from_range(&mut self, other: &AlignedBuffer, start: usize, end: usize) {
         debug_assert_eq!(self.item_size, other.item_size);
@@ -247,6 +219,43 @@ impl AlignedBuffer {
         }
         // SAFETY: the first `len * item_size` bytes are initialized items.
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len * self.item_size) }
+    }
+
+    /// Appends the items of `bytes` whose numbers are in `items`.
+    ///
+    /// # Panics
+    /// If `bytes` does not contain one of them.
+    #[cfg(feature = "messaging_gpu")]
+    pub(crate) fn extend_gathered(&mut self, bytes: &[u8], items: &[u32]) {
+        use std::mem::MaybeUninit;
+
+        use rayon::prelude::*;
+
+        self.reserve(self.len + items.len());
+        let size = self.item_size;
+        // SAFETY: the buffer has room for the items, and the part behind `len` is
+        // not otherwise referenced while `self` is borrowed.
+        let spare: &mut [MaybeUninit<u8>] = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.ptr.as_ptr().add(self.len * size).cast(),
+                items.len() * size,
+            )
+        };
+        let copy = |(target, &item): (&mut [MaybeUninit<u8>], &u32)| {
+            let source = &bytes[item as usize * size..][..size];
+            // SAFETY: both slices have `size` bytes and belong to different
+            // allocations.
+            unsafe {
+                std::ptr::copy_nonoverlapping(source.as_ptr(), target.as_mut_ptr().cast(), size);
+            }
+        };
+        if items.len() < (1 << 16) {
+            spare.chunks_exact_mut(size).zip(items).for_each(copy);
+        } else {
+            spare.par_chunks_exact_mut(size).zip(items).for_each(copy);
+        }
+        // SAFETY: every byte of the new items was written.
+        unsafe { self.set_len(self.len + items.len()) };
     }
 
     /// Appends initialized item bytes.
@@ -362,7 +371,7 @@ mod tests {
     }
 
     #[test]
-    fn extend_from() {
+    fn extend_from_range() {
         let mut a = AlignedBuffer::new(4, 4);
         let mut b = AlignedBuffer::new(4, 4);
         for i in 0u32..4 {
@@ -371,10 +380,24 @@ mod tests {
         for i in 4u32..8 {
             unsafe { b.push(i) }
         }
-        a.extend_from(&b);
-        assert_eq!(a.len(), 8);
+        a.extend_from_range(&b, 1, 3);
         let slice: &[u32] = unsafe { a.as_slice() };
-        assert_eq!(slice, &[0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(slice, &[0, 1, 2, 3, 5, 6]);
+    }
+
+    #[cfg(feature = "messaging_gpu")]
+    #[test]
+    fn extend_gathered() {
+        for n in [10u32, 100_000] {
+            let values: Vec<u32> = (0..2 * n).collect();
+            let items: Vec<u32> = (0..n).map(|i| 2 * n - 1 - i).collect();
+            let mut buffer = AlignedBuffer::new(4, 4);
+            unsafe { buffer.push(7u32) };
+            buffer.extend_gathered(bytemuck::cast_slice(&values), &items);
+            let slice: &[u32] = unsafe { buffer.as_slice() };
+            assert_eq!(slice[0], 7);
+            assert_eq!(slice[1..], items);
+        }
     }
 
     #[test]

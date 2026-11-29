@@ -24,6 +24,11 @@ impl ECSData {
         }
     }
 
+    /// The GPU resources and the entities.
+    pub(crate) fn boundary_parts(&mut self) -> (&mut GPUResourceRegistry, &EntityShards) {
+        (&mut self.gpu_resources, &self.shards)
+    }
+
     /// Whether some column is newer on the device.
     pub(crate) fn has_pending_columns(&self) -> bool {
         self.gpu_world_state.mirror.is_pending()

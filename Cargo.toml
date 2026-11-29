@@ -17,6 +17,7 @@ categories = ["science", "simulation"]
 # settings are never included.
 include = [
     "src/**/*.rs",
+    "src/**/*.wgsl",
     "examples/**/*.rs",
     "examples/**/*.yaml",
     "examples/**/*.md",

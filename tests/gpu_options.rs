@@ -27,6 +27,9 @@ fn a_failed_selection_is_not_remembered() {
         assert!(gpu::adapter_info().is_err());
     }
 
+    #[cfg(all(feature = "messaging_gpu", feature = "model"))]
+    messages_without_gpu_systems_need_no_device();
+
     gpu::configure(GpuOptions::default()).unwrap();
     let Ok(info) = gpu::adapter_info() else {
         eprintln!("skipping: no adapter");
@@ -54,4 +57,65 @@ fn a_failed_selection_is_not_remembered() {
         .unwrap();
     assert_eq!(other.read_a(&agents), [8]);
     assert_eq!(gpu::adapter_info().unwrap().name, info.name);
+}
+
+/// Whatever the policy, the CPU finalises the messages.
+#[cfg(all(feature = "messaging_gpu", feature = "model"))]
+fn messages_without_gpu_systems_need_no_device() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
+
+    use syren::messaging::{
+        BruteForceMessage, Capacity, GpuFinalisePolicy, GpuMessage, GpuMessageOptions, Message,
+        MessageBufferSet,
+    };
+    use syren::model::ModelBuilder;
+    use syren::{AccessSets, FnSystem};
+
+    #[repr(C)]
+    #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+    struct Number(u32);
+    impl Message for Number {}
+    impl BruteForceMessage for Number {}
+    // SAFETY: one `u32`.
+    unsafe impl GpuMessage for Number {}
+
+    for finalise_policy in [
+        GpuFinalisePolicy::AlwaysCpu,
+        GpuFinalisePolicy::AlwaysGpu,
+        GpuFinalisePolicy::default(),
+    ] {
+        let mut builder = ModelBuilder::new();
+        let boundary = builder.message_boundary_id();
+        let options = GpuMessageOptions {
+            finalise_policy,
+            ..GpuMessageOptions::default()
+        };
+        let handle = builder
+            .register_gpu_brute_force_message_with_options::<Number>(
+                Capacity::unbounded(1),
+                options,
+            )
+            .unwrap();
+        let (mut emits, mut reads) = (AccessSets::default(), AccessSets::default());
+        emits.produces.insert(handle.channel_id());
+        reads.consumes.insert(handle.channel_id());
+        let sum = Arc::new(AtomicU32::new(0));
+        let total = Arc::clone(&sum);
+        let mut model = builder
+            .with_system(FnSystem::new(1, "emit", emits, move |ecs| {
+                let messages = ecs.boundary::<MessageBufferSet>(boundary)?;
+                (0..5_000).try_for_each(|i| messages.emit(handle.cpu(), Number(i)))
+            }))
+            .with_system(FnSystem::new(2, "read", reads, move |ecs| {
+                let messages = ecs.boundary::<MessageBufferSet>(boundary)?;
+                let read = messages.brute_force(handle.cpu())?.map(|n| n.0).sum();
+                total.store(read, Ordering::Relaxed);
+                Ok(())
+            }))
+            .build()
+            .unwrap();
+        model.tick().unwrap();
+        assert_eq!(sum.load(Ordering::Relaxed), (0..5_000).sum());
+    }
 }

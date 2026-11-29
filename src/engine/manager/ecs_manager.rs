@@ -689,8 +689,13 @@ impl ECSManager {
         let phase = self.try_phase_write()?;
         // SAFETY: We hold the exclusive phase lock.
         let data = unsafe { self.data_mut_unchecked(&phase) };
-        let mut ctx =
-            BoundaryContext::with_gpu_resources_and_profiles(data.gpu_resources_mut(), profiles);
+        let parts = data.boundary_parts();
+        let mut ctx = BoundaryContext::with_gpu_resources_and_profiles(
+            parts.0,
+            #[cfg(feature = "messaging_gpu")]
+            parts.1,
+            profiles,
+        );
         f(&mut ctx)
     }
 

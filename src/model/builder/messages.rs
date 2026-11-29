@@ -4,15 +4,17 @@ use crate::engine::types::BoundaryID;
 #[cfg(feature = "messaging_gpu")]
 use crate::engine::types::GPUResourceID;
 #[cfg(feature = "messaging_gpu")]
-use crate::messaging::gpu::GpuKeyMetadata;
+use crate::messaging::gpu::{GpuKeyMetadata, GpuMessageResource};
+#[cfg(feature = "messaging_gpu")]
+use crate::messaging::registry::GpuMessageDescriptor;
 use crate::messaging::{
     BruteForceMessage, BucketMessage, Capacity, MessageHandle, SpatialConfig, SpatialMessage,
     TargetedMessage,
 };
 #[cfg(feature = "messaging_gpu")]
 use crate::messaging::{
-    GpuBucketMessage, GpuMessage, GpuMessageHandle, GpuMessageOptions, GpuMessageResource,
-    GpuSpatialMessage, GpuTargetedMessage, Specialisation,
+    GpuBucketMessage, GpuMessage, GpuMessageHandle, GpuMessageOptions, GpuSpatialMessage,
+    GpuTargetedMessage, Specialisation,
 };
 
 use super::super::error::ModelError;
@@ -76,7 +78,7 @@ impl ModelBuilder {
             .register_targeted::<M>(&mut self.channel_allocator, capacity)?)
     }
 
-    /// Registers a GPU-backed brute-force message.
+    /// Registers a brute-force message that GPU systems can use.
     #[cfg(feature = "messaging_gpu")]
     pub fn register_gpu_brute_force_message<M>(
         &mut self,
@@ -85,17 +87,16 @@ impl ModelBuilder {
     where
         M: GpuMessage + BruteForceMessage,
     {
-        let cpu = self.register_brute_force_message::<M>(capacity)?;
-        self.attach_gpu_message::<M>(
-            cpu,
+        self.register_gpu_message(
             Specialisation::BruteForce,
             capacity,
-            GpuMessageOptions::deterministic(capacity.max.unwrap_or(capacity.initial).max(1)),
+            GpuMessageOptions::default(),
             GpuKeyMetadata::None,
+            |builder| builder.register_brute_force_message::<M>(capacity),
         )
     }
 
-    /// Registers a GPU-backed brute-force message with explicit GPU options.
+    /// Registers a brute-force message that GPU systems can use, with options.
     #[cfg(feature = "messaging_gpu")]
     pub fn register_gpu_brute_force_message_with_options<M>(
         &mut self,
@@ -105,17 +106,17 @@ impl ModelBuilder {
     where
         M: GpuMessage + BruteForceMessage,
     {
-        let cpu = self.register_brute_force_message::<M>(capacity)?;
-        self.attach_gpu_message::<M>(
-            cpu,
+        self.register_gpu_message(
             Specialisation::BruteForce,
             capacity,
             options,
             GpuKeyMetadata::None,
+            |builder| builder.register_brute_force_message::<M>(capacity),
         )
     }
 
-    /// Registers a GPU-backed bucketed message.
+    /// Registers a bucketed message that GPU systems can use, finalised on the
+    /// CPU.
     #[cfg(feature = "messaging_gpu")]
     pub fn register_gpu_bucket_message<M>(
         &mut self,
@@ -125,18 +126,17 @@ impl ModelBuilder {
     where
         M: GpuMessage + BucketMessage,
     {
-        let cpu = self.register_bucket_message::<M>(max_buckets, capacity)?;
-        self.attach_gpu_message::<M>(
-            cpu,
+        self.register_gpu_message(
             Specialisation::Bucket { max_buckets },
             capacity,
-            GpuMessageOptions::deterministic(capacity.max.unwrap_or(capacity.initial).max(1)),
+            GpuMessageOptions::default(),
             GpuKeyMetadata::None,
+            |builder| builder.register_bucket_message::<M>(max_buckets, capacity),
         )
     }
 
-    /// Registers a GPU-backed bucketed message with explicit GPU options and
-    /// GPU key metadata.
+    /// Registers a bucketed message that GPU systems can use, with options and the place of
+    /// its key, which finalising on the GPU needs.
     #[cfg(feature = "messaging_gpu")]
     pub fn register_gpu_bucket_message_with_options<M>(
         &mut self,
@@ -147,19 +147,19 @@ impl ModelBuilder {
     where
         M: GpuMessage + BucketMessage + GpuBucketMessage,
     {
-        let cpu = self.register_bucket_message::<M>(max_buckets, capacity)?;
-        self.attach_gpu_message::<M>(
-            cpu,
+        self.register_gpu_message(
             Specialisation::Bucket { max_buckets },
             capacity,
             options,
             GpuKeyMetadata::Bucket {
                 key_word_offset: M::BUCKET_KEY_WORD_OFFSET,
             },
+            |builder| builder.register_bucket_message::<M>(max_buckets, capacity),
         )
     }
 
-    /// Registers a GPU-backed spatial message.
+    /// Registers a spatial message that GPU systems can use, finalised on the
+    /// CPU.
     #[cfg(feature = "messaging_gpu")]
     pub fn register_gpu_spatial_message<M>(
         &mut self,
@@ -169,18 +169,17 @@ impl ModelBuilder {
     where
         M: GpuMessage + SpatialMessage,
     {
-        let cpu = self.register_spatial_message::<M>(config, capacity)?;
-        self.attach_gpu_message::<M>(
-            cpu,
+        self.register_gpu_message(
             Specialisation::Spatial(config),
             capacity,
-            GpuMessageOptions::deterministic(capacity.max.unwrap_or(capacity.initial).max(1)),
+            GpuMessageOptions::default(),
             GpuKeyMetadata::None,
+            |builder| builder.register_spatial_message::<M>(config, capacity),
         )
     }
 
-    /// Registers a GPU-backed spatial message with explicit GPU options and
-    /// GPU key metadata.
+    /// Registers a spatial message that GPU systems can use, with options and the place of
+    /// its key, which finalising on the GPU needs.
     #[cfg(feature = "messaging_gpu")]
     pub fn register_gpu_spatial_message_with_options<M>(
         &mut self,
@@ -191,9 +190,7 @@ impl ModelBuilder {
     where
         M: GpuMessage + SpatialMessage + GpuSpatialMessage,
     {
-        let cpu = self.register_spatial_message::<M>(config, capacity)?;
-        self.attach_gpu_message::<M>(
-            cpu,
+        self.register_gpu_message(
             Specialisation::Spatial(config),
             capacity,
             options,
@@ -201,10 +198,12 @@ impl ModelBuilder {
                 x_word_offset: M::X_WORD_OFFSET,
                 y_word_offset: M::Y_WORD_OFFSET,
             },
+            |builder| builder.register_spatial_message::<M>(config, capacity),
         )
     }
 
-    /// Registers a GPU-backed targeted message.
+    /// Registers a targeted message that GPU systems can use, finalised on the
+    /// CPU.
     #[cfg(feature = "messaging_gpu")]
     pub fn register_gpu_targeted_message<M>(
         &mut self,
@@ -213,18 +212,17 @@ impl ModelBuilder {
     where
         M: GpuMessage + TargetedMessage,
     {
-        let cpu = self.register_targeted_message::<M>(capacity)?;
-        self.attach_gpu_message::<M>(
-            cpu,
+        self.register_gpu_message(
             Specialisation::Targeted,
             capacity,
-            GpuMessageOptions::deterministic(capacity.max.unwrap_or(capacity.initial).max(1)),
+            GpuMessageOptions::default(),
             GpuKeyMetadata::None,
+            |builder| builder.register_targeted_message::<M>(capacity),
         )
     }
 
-    /// Registers a GPU-backed targeted message with explicit GPU options and
-    /// GPU key metadata.
+    /// Registers a targeted message that GPU systems can use, with options and the place of
+    /// its key, which finalising on the GPU needs.
     #[cfg(feature = "messaging_gpu")]
     pub fn register_gpu_targeted_message_with_options<M>(
         &mut self,
@@ -234,37 +232,43 @@ impl ModelBuilder {
     where
         M: GpuMessage + TargetedMessage + GpuTargetedMessage,
     {
-        let cpu = self.register_targeted_message::<M>(capacity)?;
-        self.attach_gpu_message::<M>(
-            cpu,
+        self.register_gpu_message(
             Specialisation::Targeted,
             capacity,
             options,
             GpuKeyMetadata::Targeted {
                 layout: M::TARGET_KEY_LAYOUT,
             },
+            |builder| builder.register_targeted_message::<M>(capacity),
         )
     }
 
+    /// Registers the device side of a message type, then its CPU side with
+    /// `register_cpu`. If either fails, nothing is registered.
     #[cfg(feature = "messaging_gpu")]
-    fn attach_gpu_message<M: GpuMessage>(
+    fn register_gpu_message<M: GpuMessage>(
         &mut self,
-        cpu: MessageHandle<M>,
         specialisation: Specialisation,
         capacity: Capacity,
         options: GpuMessageOptions,
-        key_metadata: GpuKeyMetadata,
+        key: GpuKeyMetadata,
+        register_cpu: impl FnOnce(&mut Self) -> Result<MessageHandle<M>, ModelError>,
     ) -> Result<GpuMessageHandle<M>, ModelError> {
-        let resource_id = self.gpu_message_resources.len() as GPUResourceID;
-        self.message_registry.attach_gpu_resource(cpu, resource_id);
         let resource = GpuMessageResource::new(
             std::any::type_name::<M>(),
             std::mem::size_of::<M>(),
             capacity,
             specialisation,
             options,
-            key_metadata,
+            key,
         )?;
+        let cpu = register_cpu(self)?;
+        let resource_id = self.gpu_message_resources.len() as GPUResourceID;
+        let gpu = GpuMessageDescriptor {
+            resource: resource_id,
+            policy: resource.policy(),
+        };
+        self.message_registry.attach_gpu_resource(cpu, gpu);
         self.gpu_message_resources.push(PendingGpuMessageResource {
             resource_id,
             resource,

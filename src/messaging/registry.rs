@@ -35,7 +35,7 @@ use super::message::{
 
 /// Configuration for a spatial message type: defines the 2-D grid used to
 /// bucket messages by position.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SpatialConfig {
     /// World width in world-space units.
     pub width: f32,
@@ -186,7 +186,7 @@ impl Capacity {
 // -----------------------------------------------------------------------------
 
 /// Which specialisation a message type was registered under.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Specialisation {
     /// Linear-scan; every consumer sees every message.
     BruteForce,
@@ -243,6 +243,14 @@ pub(crate) struct ErasedFns {
 // Descriptor
 // -----------------------------------------------------------------------------
 
+/// GPU side of a message type.
+#[cfg(feature = "messaging_gpu")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GpuMessageDescriptor {
+    pub(crate) resource: GPUResourceID,
+    pub(crate) policy: super::gpu::GpuFinalisePolicy,
+}
+
 /// Metadata for a registered message type.
 pub struct MessageDescriptor {
     /// Rust `TypeId` of the concrete message type.
@@ -259,9 +267,9 @@ pub struct MessageDescriptor {
     pub capacity: Capacity,
     /// Whether the message layout is GPU-safe.
     pub gpu_safe: bool,
-    /// GPU resource backing this message type, when registered for GPU use.
+    /// How the GPU takes part, if the type was registered for GPU use.
     #[cfg(feature = "messaging_gpu")]
-    pub gpu_resource_id: Option<GPUResourceID>,
+    pub(crate) gpu: Option<GpuMessageDescriptor>,
     /// The [`ChannelID`] allocated for this message type's read/write
     /// channel.
     pub channel_id: ChannelID,
@@ -377,7 +385,7 @@ impl MessageRegistry {
             capacity,
             gpu_safe: M::GPU_SAFE,
             #[cfg(feature = "messaging_gpu")]
-            gpu_resource_id: None,
+            gpu: None,
             channel_id,
             message_type_id: mtid,
             erased_fns: ErasedFns {
@@ -419,7 +427,7 @@ impl MessageRegistry {
             capacity,
             gpu_safe: M::GPU_SAFE,
             #[cfg(feature = "messaging_gpu")]
-            gpu_resource_id: None,
+            gpu: None,
             channel_id,
             message_type_id: mtid,
             erased_fns: ErasedFns {
@@ -464,7 +472,7 @@ impl MessageRegistry {
             capacity,
             gpu_safe: M::GPU_SAFE,
             #[cfg(feature = "messaging_gpu")]
-            gpu_resource_id: None,
+            gpu: None,
             channel_id,
             message_type_id: mtid,
             erased_fns: ErasedFns {
@@ -500,7 +508,7 @@ impl MessageRegistry {
             capacity,
             gpu_safe: M::GPU_SAFE,
             #[cfg(feature = "messaging_gpu")]
-            gpu_resource_id: None,
+            gpu: None,
             channel_id,
             message_type_id: mtid,
             erased_fns: ErasedFns {
@@ -530,11 +538,11 @@ impl MessageRegistry {
     pub(crate) fn attach_gpu_resource<M: Message>(
         &mut self,
         handle: MessageHandle<M>,
-        resource_id: GPUResourceID,
+        gpu: GpuMessageDescriptor,
     ) {
         let desc = &mut self.descriptors[handle.message_type_id.index()];
         desc.gpu_safe = true;
-        desc.gpu_resource_id = Some(resource_id);
+        desc.gpu = Some(gpu);
     }
 
     /// Returns `true` if the registry has been frozen.
@@ -572,18 +580,6 @@ impl MessageRegistry {
     #[inline]
     pub(crate) fn registry_id(&self) -> u64 {
         self.registry_id
-    }
-
-    /// Returns the descriptor for the given [`MessageTypeID`].
-    ///
-    /// # Panics
-    ///
-    /// Panics if `mtid` was not produced by this registry (index
-    /// out of bounds).
-    #[inline]
-    #[cfg(feature = "messaging_gpu")]
-    pub(crate) fn descriptor(&self, mtid: MessageTypeID) -> &MessageDescriptor {
-        &self.descriptors[mtid.index()]
     }
 }
 
