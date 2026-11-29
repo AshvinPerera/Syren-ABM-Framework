@@ -38,8 +38,12 @@ calibrated numbers after upgrading.
 ### Added
 
 - `ECSReference::defer_keyed` and `MessageBufferSet::emit_keyed` /
-  `MessageEmitter::emit_keyed`: order commands or messages issued at one
-  position (for example from threads a system spawns) by a caller-chosen key.
+  `MessageEmitter::emit_keyed`: order commands or messages by a caller-chosen
+  key, identically at any thread count, also when they come from tasks a system
+  spawns or from queries it issues concurrently. The keyed commands of a system
+  apply after its other commands; the keyed messages of a type are delivered
+  after its other messages. The order of unkeyed commands and messages from
+  such tasks and queries is unspecified.
 - `ECSReference::for_each_fallible::<P, _>`, the fallible form of `for_each`.
 - `Scheduler::allow_undeclared_access(bool)` (see *Breaking changes*).
 - `Scheduler::set_seed` (replacing `seed`) and
@@ -91,13 +95,33 @@ calibrated numbers after upgrading.
   cells.
 - **Reading a message type with the wrong specialisation** returns
   `WrongSpecialisation` instead of an empty iterator.
-- `TypeErasedAttribute` is sealed and gains `element_size` and `empty_like`;
-  `extend_from_rows_dyn` and `swap_remove_forgotten_dyn` are `unsafe`.
+- `TypeErasedAttribute` is sealed and gains `element_size`, `empty_like`,
+  `swap_remove_held_dyn` and `drop_held_dyn`; `extend_from_rows_dyn` and
+  `swap_remove_forgotten_dyn` are `unsafe`; `extend_permuted_from_vec_any` takes
+  the values by mutable reference with their count, and leaves values the order
+  does not name in place.
   `advanced::ChunkBorrow::writes` holds `(ptr, len)` pairs.
   `LockedAttribute::try_read` returns an `Option`.
   `Archetype::update_entity_on_row_move` is removed.
-- `SpawnError::InvalidShardCount::requested` is a `usize`.
-  `MoveError::BatchWouldEmptyEntity` is removed (see *Changed*).
+- **Error payloads are boxed**, so results stay small. Code that constructs
+  them, or destructures a payload by value, needs a dereference:
+  - `ECSError::{Environment, Messaging, Agent}` hold a `Box` of the layer's
+    error;
+  - `AttributeError::{Position, TypeMismatch}`,
+    `SpawnError::{Registry, StoragePushFailedWith, StorageSwapRemoveFailed}` and
+    the `source_error` of `MoveError::{PushFailed, PushFromFailed,
+    SwapRemoveError}` hold a `Box`;
+  - `ExecutionError::SystemRuntime` and the `message` of
+    `ExecutionError::{GpuInitFailed, GpuDispatchFailed}` are `Box<str>`;
+  - `ExecutionError::QueryTypeMismatch` is a tuple variant holding a
+    `Box<QueryTypeMismatchError>` with the former fields.
+- `AttributeError` is no longer `Copy`; clone it.
+- `SpawnError::InvalidShardCount::requested` is a `usize`, and
+  `SpawnError::MissingComponent` has no `type_id`.
+- `MoveError::BatchWouldEmptyEntity` (see *Changed*) and
+  `MoveError::MetadataFailure` are removed.
+- `Archetype` is no longer `UnwindSafe`; wrap it in `AssertUnwindSafe` to move
+  it through `catch_unwind`.
 - `CommandEvents` has a new public field; construct it with
   `..Default::default()`.
 - `Scheduler::seed` is deprecated in favour of `set_seed`.
@@ -133,7 +157,12 @@ calibrated numbers after upgrading.
 - `WorkerStage` (and every per-worker staging buffer) is sound when threads
   from several Rayon pools push concurrently.
 - A component whose `Drop` panics is never dropped twice by removal,
-  truncation, clearing, `Set`, despawn or batch migration.
+  truncation, clearing, `Set`, despawn or batch migration, and a despawn leaves
+  columns, metadata and entity locations consistent when it does.
+- Commands deferred by tasks a system spawns belong to that system, whichever
+  thread executes the task: they are ordered and discarded with it.
+- A value of the wrong type supplied to a component move is reported with its
+  real type.
 - Impure `bucket_key`/`position` implementations can no longer write outside
   the message buffer; keys are evaluated once.
 - Message buffer arithmetic is overflow-checked; zero-sized message types can
