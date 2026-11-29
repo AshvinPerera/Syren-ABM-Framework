@@ -102,15 +102,13 @@ production AR(1) is seeded for exactly the same reason.
 
 ## What remains synthetic
 
-- Sector count is 18 rather than the paper's 64 NACE-2 industries.
 - The input-output, capital-compensation and net-fixed-asset matrices are banded
   synthetic matrices, not OECD ICIO tables.
 - Household heterogeneity is generated parametrically (the table above), not
   drawn from HFCS microdata. The marginal shapes are HFCS/ESA-like but the
   joint distribution — the correlation between income, wealth, debt and tenure —
   is only what the ranking and the shared income scale induce, not an empirical
-  copula. Consumption weights are not differentiated by income quintile as in
-  Wiese A.7.5.1.
+  copula.
 - The A.105 saving-rate and A.106 investment-rate coefficients are synthetic
   priors with the intercept solved to the SAM, not a linear model estimated on
   HFCS — see `deviations.md`.

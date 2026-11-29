@@ -84,6 +84,13 @@ pub struct Firm {
     pub target_labour_gap_history: [f64; 8],
     pub sales_quantity: f64,
     pub sales_revenue: f64,
+    /// Sales revenue from `BUYER_ROW` this quarter.
+    ///
+    /// A.98 levies `tau^EXP EXP(t)` and A.15 books exports as
+    /// `(1 + tau^EXP) EXP(t)`, so the tax is remitted by the exporting firm out
+    /// of the sale. Charging it needs the export share of each firm's turnover,
+    /// which only the goods market sees.
+    pub export_sales_revenue: f64,
     pub excess_demand: f64,
     pub bankrupt: bool,
 }
@@ -288,6 +295,7 @@ impl Default for Firm {
             target_labour_gap_history: [0.0; 8],
             sales_quantity: 0.0,
             sales_revenue: 0.0,
+            export_sales_revenue: 0.0,
             excess_demand: 0.0,
             bankrupt: false,
         }
@@ -455,13 +463,25 @@ impl Default for Bank {
             // it to 0.0 meant any bank not explicitly given a value lent
             // nothing at all, silently.
             credit_supply_max: f64::INFINITY,
-            short_firm_rate: [0.02; SECTORS],
-            long_firm_rate: [0.03; SECTORS],
-            household_rate: 0.04,
-            mortgage_rate: 0.035,
-            deposit_rate: 0.01,
-            household_overdraft_rate: 0.04,
-            firm_overdraft_rate: 0.02,
+            // Opening lending rates, **per quarter**.
+            //
+            // A.24 estimates these from ECB/BIS series at initialisation; with
+            // no real data they are stated here. They used to carry 2%, 3%, 4%,
+            // 3.5% and 1% -- plausible *annual* euro-area rates for firms,
+            // households and deposits -- charged once per quarter, i.e. 8% to
+            // 17% a year. Against a capital structure carrying any realistic
+            // leverage that makes debt service unpayable: interest plus the
+            // A.3.2 one-quarter short-loan maturity ate the whole operating
+            // surplus, A.61 turned predicted profits negative, and the A.27
+            // screen then refused every application, which is what kept the
+            // credit block switched off. Divided by four.
+            short_firm_rate: [0.005; SECTORS],
+            long_firm_rate: [0.0075; SECTORS],
+            household_rate: 0.01,
+            mortgage_rate: 0.00875,
+            deposit_rate: 0.0025,
+            household_overdraft_rate: 0.01,
+            firm_overdraft_rate: 0.005,
             npl_firm_by_sector: [0.0; SECTORS],
             npl_consumption: 0.0,
             npl_mortgage: 0.0,
@@ -477,6 +497,12 @@ pub struct GovernmentEntity {
     pub sector: u8,
     /// A.95 **nominal** sectoral consumption budget for the quarter.
     pub target_consumption: f64,
+    /// The same budget expressed as a real quantity -- the entity's fiscal
+    /// *plan*, which is what A.95's AR(1) extrapolates.
+    ///
+    /// Fitting on realised purchases instead makes the plan shrink whenever the
+    /// goods market rations the government, and the loop is self-reinforcing.
+    pub target_consumption_real: f64,
     /// Realised government consumption this quarter: the nominal payments made
     /// (for the A.15 identity) and the real quantities bought (for the A.95
     /// AR(1), which must be fitted on a real series or it compounds the price
@@ -558,10 +584,19 @@ impl Default for CentralBank {
             id: 0,
             country: 0,
             equity: 0.0,
-            policy_rate: 0.01,
-            predicted_policy_rate: 0.01,
+            // Opening policy and natural rates, **per quarter**. A.24 takes the
+            // policy rate from the BIS series at initialisation, so there is no
+            // paper value to reproduce; what the model does fix is that every
+            // rate is charged once per tick, and a tick is a quarter (A.3.2's
+            // maturities are in quarters and years).
+            policy_rate: 0.0025,
+            predicted_policy_rate: 0.0025,
+            natural_rate: 0.0025,
+            // A.4.1 verbatim: "We assume target CPI inflation to be pi* = 0.02."
+            // Kept at the paper's number and converted where it is used, rather
+            // than storing a converted value that no longer matches the text --
+            // see `quarterly_inflation_target` in `systems.rs`.
             inflation_target: 0.02,
-            natural_rate: 0.01,
             rho: 0.8,
             xi_pi: 1.5,
             xi_gamma: 0.5,

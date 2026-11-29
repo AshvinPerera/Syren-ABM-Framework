@@ -75,11 +75,47 @@ const BENEFIT_NET_REPLACEMENT_RATE: f64 = 0.55;
 /// verified against the paper p. 13. A.54 sets `S_f(0)` to exactly this
 /// fraction of initial output, so it must match `CalibrationParameters`.
 const CALIBRATION_PHI_ST_Y: f64 = 0.10;
-/// Ceiling on firm debt as a share of the capital stock's value. Poledna C.1
-/// takes `L^I` from national accounts and apportions it by capital share; with
-/// no national accounts the actual ratio is *solved* from A.26 (see the balance
-/// sheet section below) and this only caps it.
-const FIRM_DEBT_TO_CAPITAL: f64 = 0.45;
+/// Opening firm debt as a multiple of quarterly gross output.
+///
+/// Set from what A.92 makes serviceable rather than as a share of the capital
+/// stock. A.3.2 gives long-term firm loans a two-year maturity and A.92
+/// amortises straight-line, so a stock of `L` costs `L/8 + r L` a quarter --
+/// about 13% of principal. Against an operating surplus near 27% of quarterly
+/// output, debt service stays under ~40% of the surplus at `L = 0.8 Y_q`, which
+/// leaves A.27 clearing with roughly 2.5x headroom so firms can roll.
+///
+/// Apportioned across firms by capital share, as Poledna C.1 apportions `L^I`.
+/// A share of the capital stock is the wrong anchor here: once the capital
+/// stock is set from a capital-output ratio (step 2b) rather than from the
+/// credit screen, 0.45 of it is 3.6 quarters of output, whose 45%-of-output
+/// quarterly instalment no firm can fund. Firms then went overdrawn, A.61
+/// turned predicted profits negative, A.27 refused the rollover, and the
+/// population spiralled.
+const FIRM_DEBT_TO_QUARTERLY_OUTPUT: f64 = 0.8;
+/// `NFA / capital compensation`: the firm capital stock expressed in years of
+/// the capital-compensation flow.
+///
+/// A.5.1 builds all three technology matrices the *same* way -- "dividing each
+/// column ... by the corresponding sectoral gross output":
+///
+///   m_{s's} = intermediate use / gross output
+///   d_{s's} = capital compensation / gross output
+///   k_{s's} = net fixed assets  / gross output
+///
+/// Because `k` and `d` share that denominator, their ratio is a pure
+/// data quantity -- net fixed assets over capital compensation -- and is the
+/// one relationship the paper's construction actually pins. Anchoring `k` to
+/// `d` this way rather than to output directly also removes a units trap: `m`
+/// and `d` are flow/flow and so period-invariant, while `k` is stock/flow and
+/// is not. A.56 applies `k` to a *quarterly* `Y_f(0)`, so a `k` taken from the
+/// annual OECD fixed-asset tables the paper cites has to be multiplied by four.
+///
+/// UNPINNED (docs/synthetic-data.md): the paper reads this off the OECD annual
+/// fixed-assets table and the ICIO capital-compensation row. There is no such
+/// table here, so the ratio is stated. It is the single number the firm capital
+/// structure rests on and it has not been checked against a source in-tree.
+const CAPITAL_STOCK_TO_ANNUAL_CAPITAL_COMPENSATION: f64 = 7.5;
+const QUARTERS_PER_YEAR: f64 = 4.0;
 /// How far above A.26's own boundary the initial firms are placed.
 const ROE_HEADROOM: f64 = 1.3;
 /// How far above `rho^RoA` the initial firms are placed, so the A.27 screen has
@@ -87,13 +123,23 @@ const ROE_HEADROOM: f64 = 1.3;
 const ROA_HEADROOM: f64 = 1.6;
 /// Representative quarterly loan rate used when sizing the initial balance
 /// sheet. Only affects the interest term of the A.27 solve below.
-const INITIAL_LOAN_RATE: f64 = 0.025;
+const INITIAL_LOAN_RATE: f64 = 0.00625;
 /// Bank equity as a share of the loans it has granted (Poledna: "initial bank
 /// equity is proportional to total loans granted").
 const BANK_EQUITY_TO_LOANS: f64 = 0.12;
 /// Dwelling value as a multiple of annual household income, and the gross
 /// rental yield on it.
-const HOUSE_PRICE_TO_INCOME: f64 = 4.5;
+/// Dwelling value as a multiple of annual household income.
+///
+/// Must not coincide with `rho^LTI-M`. It used to be 4.5, exactly the ESRB
+/// mortgage loan-to-income multiple in `CountryParameters::mortgage_lti`, which
+/// put the median buyer's requested mortgage within a few per cent of its own
+/// A.30 cap by construction -- measured mean cap 50.3 against mean requested
+/// 51.8, with the LTI bound binding 3,289 times. In the paper the two come from
+/// unrelated sources (HFCS property values and an ESRB regulatory multiple) and
+/// their ratio is an empirical fact, not an identity. Austrian dwelling prices
+/// ran about 4x gross annual household income over the estimation window.
+const HOUSE_PRICE_TO_INCOME: f64 = 4.0;
 const GROSS_RENTAL_YIELD: f64 = 0.045;
 /// Share of households that own their residence, and of owners who let out an
 /// additional property.
@@ -485,27 +531,39 @@ pub fn synthetic_population(
     }
     let sam = solve_sam(&environment.params, sector_output, &entities_per_sector);
 
-    // ---- 2b. Scale the capital stock from the A.27 credit screen -------
+    // ---- 2b. Capital stock, from a capital-output ratio ----------------
     //
-    // A.27 refuses *all* firm credit unless `Pi_f/(L_f + E_f) >= rho^RoA`, and
-    // by A.93 the debt cancels out of that denominator: `L_f + E_f` is just
-    // total assets, `D + P*S + P*M + P*K`. The thesis (Eq. 6.30) confirms Pi is
-    // *quarterly*, so 0.05 is a 20% annual return on assets -- unreachable at
-    // any realistic capital-output ratio. Measured: 36 of 38 applications
-    // failed the screen in quarter 1, and credit granted fell to exactly zero
-    // by quarter 3.
+    // `k_{s's}` used to be solved *backwards from the A.27 credit screen*: pick
+    // whatever capital stock makes `Pi_f/(L_f + E_f) >= rho^RoA` pass. That is
+    // the tail wagging the dog, and it had a measurable cost. It left the stock
+    // about two quarters deep against a depreciation flow of `d_{s's} Y_f` a
+    // quarter, so A.79 with the paper's `phi^K = 1` (A.5.1: "we assume
+    // phi^M = phi^K = 1") drained it faster than the `T^KD = 1` lag refilled
+    // it, A.64 bound economy-wide, and output fell ~55% at t5. `phi^K` was held
+    // at 0.25 to work around that -- a declared deviation whose stated cause
+    // was this calibration.
     //
-    // The resolution is not to touch A.27. It is that `k_{s's}` is *not a
-    // real-side parameter in this model*: substituting A.56 into A.64 gives
-    // `K_f(0) = Y_f(0)/omega^K` regardless of `k`, so its magnitude affects
-    // only the balance sheet. With no OECD net-fixed-assets table to pin it,
-    // the synthetic economy pins it from the screen the model itself imposes --
-    // the same derivation the earlier fixture described as "solved backwards
-    // from the credit screen".
+    // Two changes, together:
     //
-    // Per unit of output, with `A0` the non-capital assets:
-    //     margin - r*lambda*K = target * (A0 + K)
-    //  => K = (margin - target*A0) / (target + r*lambda)
+    //  1. `k` is set from a capital-output ratio. Austria's net capital stock of
+    //     non-financial corporations runs about 2.2x annual GDP; gross output
+    //     here is value added over `1 - io_row`, so per unit of *quarterly gross
+    //     output* that is `2.2 * 4 * (1 - io_row) ~ 8`. A.56 holds
+    //     `K_fs'(0) = k_{s's} Y_f(0)/omega^K`, so the row sum of `k` delivering
+    //     it is `CAPITAL_TO_QUARTERLY_OUTPUT * omega^K`.
+    //
+    //  2. A.27's `rho^RoA` is read as an **annual** ratio -- see
+    //     `docs/errata.md`. A.3.2 lists it beside `rho^CAR = 0.08` (Basel III)
+    //     and `rho^LTI-C = 0.36`, which are annual regulatory ratios, and the
+    //     thesis confirms `Pi_f` is quarterly. Compared against quarterly profit
+    //     as printed, 0.05 demands a 20% annual return on assets, which no
+    //     realistic capital structure clears -- which is exactly why the stock
+    //     had to be shrunk to pass it. The screen divides by four.
+    //
+    // A.64 is unaffected either way: substituting A.56 gives
+    // `K_f(0) = Y_f(0)/omega^K` whatever the magnitude of `k`. What changes is
+    // the balance sheet, the A.25/A.26 caps, and how many quarters of
+    // depreciation the stock covers.
     let io_row_mean: f64 = (0..SECTORS)
         .map(|s| environment.params.io_matrix[s].iter().sum::<f64>())
         .sum::<f64>()
@@ -520,39 +578,29 @@ pub fn synthetic_population(
         / SECTORS as f64;
     let production_tax_rate = GovernmentAccount::default().production_tax_by_sector[0];
     let margin = 1.0 - LABOUR_SHARE - io_row_mean - capital_row_mean - production_tax_rate;
-    let target_roa = environment.params.return_on_assets * ROA_HEADROOM;
-    // Deposits are one quarter of operating surplus; inventory is A.54; the
-    // intermediate stock is A.55.
-    let non_capital_assets = margin + CALIBRATION_PHI_ST_Y + io_row_mean / OMEGA_INTERMEDIATE;
-    let capital_per_output = ((margin - target_roa * non_capital_assets)
-        / (target_roa + INITIAL_LOAN_RATE * FIRM_DEBT_TO_CAPITAL))
-        .max(0.05);
-    // A.26 has to hold at t=0 as well, and it pulls the opposite way to A.27.
+    // k_row(quarterly) = 4 * d_row * (NFA / annual capital compensation).
+    // `capital_row_mean` is `d`, a flow ratio and therefore period-invariant;
+    // the factor of four converts the stock/flow ratio from the annual basis
+    // the source tables are on to the quarterly output A.56 multiplies.
+    let capital_per_output = QUARTERS_PER_YEAR
+        * capital_row_mean
+        * CAPITAL_STOCK_TO_ANNUAL_CAPITAL_COMPENSATION;
+    // A.26 pulls the opposite way to A.27 and still has to hold at t=0:
     //
-    //   A.27:  D + S + M + K <= Pi / rho^RoA        (assets small vs profit)
     //   A.26:  K - L + D     >= Pi / rho^RoE        (capital large vs profit)
     //   A.25:  L <= rho^DtE * K                     (rho^DtE = 1, so L <= K)
     //
-    // Solving A.27 alone leaves firms sitting on A.26's boundary: at tick 1
-    // A.25 allows six times what A.26 does. Hoarded deposits keep `D_f`
-    // climbing so it does not bite immediately, but the moment `D_f` stops
-    // growing every firm's cap goes to exactly zero and the credit market shuts
-    // with its supply envelope untouched. Both are solved here.
-    //
     // With `L = lambda * K`, A.26 rearranges to
     //     lambda <= 1 - (headroom * Pi / rho^RoE - D) / K
-    // which is what sets the debt ratio. `FIRM_DEBT_TO_CAPITAL` becomes the
-    // ceiling rather than the value. A.25 is then slack for any `lambda <= 1`.
+    // which is what sets the debt ratio. `FIRM_DEBT_TO_CAPITAL` is the ceiling.
+    // A.25 is then slack for any `lambda <= 1`.
     let deposits_per_output = margin;
     let roe_requirement = ROE_HEADROOM * margin / environment.params.return_on_equity.max(1e-9);
-    let debt_to_capital = if capital_per_output > 1e-9 {
-        (1.0 - (roe_requirement - deposits_per_output) / capital_per_output)
-            .clamp(0.0, FIRM_DEBT_TO_CAPITAL)
-    } else {
-        0.0
-    };
-    // A.56 holds `K_fs'(0) = k_{s's} Y_f(0)/omega^K`, so the row sum of `k` that
-    // delivers this capital-to-output ratio is `capital_per_output * omega^K`.
+    // A.26 is slack by a wide margin at these levels
+    // (`K + D - L - Pi/rho^RoE` is positive for any `L` this small), so the
+    // debt level is set by serviceability, not by A.26's boundary. Recorded so
+    // a change to either side shows up in the audit rather than silently.
+    let _roe_slack = capital_per_output + deposits_per_output - roe_requirement;
     let target_k_row = capital_per_output * OMEGA_CAPITAL;
     let current_k_row: f64 = (0..SECTORS)
         .map(|s| {
@@ -695,7 +743,7 @@ pub fn synthetic_population(
         .map(|stocks| stocks.capital_stock.iter().sum::<f64>())
         .collect();
     let total_capital: f64 = capital_value.iter().sum();
-    let total_firm_debt = debt_to_capital * total_capital;
+    let total_firm_debt = FIRM_DEBT_TO_QUARTERLY_OUTPUT * total_output;
     let operating_margin = (1.0
         - LABOUR_SHARE
         - firms
@@ -730,13 +778,20 @@ pub fn synthetic_population(
             1.0 / firm_count as f64
         };
         let debt = total_firm_debt * capital_share;
-        firm.short_debt = 0.35 * debt;
-        firm.long_debt = 0.65 * debt;
+        // A.5.2 draws initial firm debt from Compustat `dlttq`, which is
+        // *long-term* debt; A.3.2's short-term loans mature in one quarter and
+        // are the working capital A.81 raises within the quarter. Opening the
+        // population with 35% of the stock in one-quarter paper forced the
+        // whole of it to be repaid at t1, which no firm could fund.
+        firm.short_debt = 0.0;
+        firm.long_debt = debt;
         firm.deposits = total_firm_deposits * surplus_share;
         firm.opening_deposits = firm.deposits;
         // A.58: profits are output less A.57 costs, not a chosen fraction.
         firm.profits = firm.price * firm.production
-            - (firm.unit_cost * firm.production + 0.02 * firm.short_debt + 0.03 * firm.long_debt);
+            - (firm.unit_cost * firm.production
+                + 0.005 * firm.short_debt
+                + 0.0075 * firm.long_debt);
         firm.predicted_profits = firm.profits;
         // A.93 at P = 1.
         firm.equity = firm.deposits
@@ -886,11 +941,60 @@ pub fn synthetic_population(
 
     // ===== SD.7 Other social benefits by composition ===================
     //
-    // Total `sb^O` is (21 - 1.5)/47 = 0.415 of the wage bill (ESA D.62 for
-    // Austria, less the |I^U| w^U term). Distributed across households by a base
-    // plus an inactive-member weight, then rescaled to the total.
-    const SOCIAL_BENEFITS_TO_WAGE_BILL: f64 = 0.415;
-    let social_benefits_total = SOCIAL_BENEFITS_TO_WAGE_BILL * total_wage_bill;
+    // `sb^O` is **solved** against the A.99 budget identity, not chosen.
+    //
+    // It used to be 0.415 of the wage bill (ESA D.62 for Austria, less the
+    // |I^U| w^U term). That is a defensible number on its own, but the revenue
+    // side is Austria's statutory rates (Poledna Table 1) applied to *synthetic*
+    // bases, and the two were never reconciled: revenue landed at ~48% of GDP
+    // against spending of ~27%, so the government ran a permanent surplus of
+    // ~6% of GDP and A.100 drove debt to -6.3x GDP over 40 quarters.
+    //
+    // The generator already solves `phi^SR` and `phi^IR` (A.101/A.102) so that
+    // household demand reproduces the input-output final-demand columns rather
+    // than being picked. The same method applies here: hold government
+    // consumption at the SAM's share and solve the benefit level so the opening
+    // fiscal balance matches Austria's actual average. Austrian general
+    // government net lending averaged about -2.4% of GDP over 2000-Q1..2013-Q1,
+    // the paper's own estimation window; -2.5% is used.
+    //
+    // A.99: Pi^CG = P^CPI(sb^O + |I^U| w^U) + C^CG + r L^CG(t-1) - Y^G, and at
+    // t = 0 every price is 1 (A.52), so
+    //     sb^O = Y^G(0) + target_deficit - C^CG(0) - r(0) L^CG(0) - |I^U| w^U.
+    const TARGET_DEFICIT_TO_GDP: f64 = 0.025;
+    let sam_consumption_total: f64 = sam.consumption.iter().sum();
+    let sam_investment_total: f64 = sam.investment.iter().sum();
+    let sam_government_total: f64 = sam.government.iter().sum();
+    let sam_export_total: f64 = sam.exports.iter().sum();
+    let sam_intermediate_total: f64 = sam.intermediate_demand.iter().sum();
+    // A.98 at t = 0. Rental income tax is left out: properties are generated
+    // after this point, and at the synthetic yield it is ~2% of revenue.
+    let labour_tax_base = account_template.social_insurance_firm_rate
+        + account_template.social_insurance_worker_rate
+        + account_template.income_tax_rate
+            * (1.0 - account_template.social_insurance_worker_rate);
+    let firm_positive_profits: f64 = firms.iter().map(|firm| firm.profits.max(0.0)).sum();
+    let opening_revenue = labour_tax_base * total_wage_bill
+        + account_template.vat_rate * sam_consumption_total
+        + account_template.capital_tax_rate * sam_investment_total
+        + production_tax * total_output
+        + account_template.corporate_tax_rate * firm_positive_profits
+        + account_template.export_tax_rate * sam_export_total;
+    // A.15's output leg at t = 0: value added plus taxes on products.
+    let opening_gdp = (total_output - sam_intermediate_total)
+        + production_tax * total_output
+        + account_template.vat_rate * sam_consumption_total
+        + account_template.capital_tax_rate * sam_investment_total
+        + account_template.export_tax_rate * sam_export_total;
+    let opening_debt = 0.8 * total_output;
+    let opening_policy_rate = CentralBank::default().policy_rate;
+    let unemployment_benefit_total = unemployed_total as f64 * benefit;
+    let social_benefits_total = (opening_revenue
+        + TARGET_DEFICIT_TO_GDP * opening_gdp
+        - sam_government_total
+        - opening_policy_rate * opening_debt
+        - unemployment_benefit_total)
+        .max(0.0);
     let mut sb_raw = vec![0.0f64; household_count as usize];
     for h in 0..household_count as usize {
         sb_raw[h] = 1.0 + 2.0 * household_inactive[h] as f64 + 0.3 * household_members[h] as f64;
@@ -1184,6 +1288,9 @@ pub fn synthetic_population(
             country: 0,
             sector: sector as u8,
             target_consumption: per_entity,
+            // Initial prices are 1 (A.52), so the real plan equals the nominal
+            // budget at t=0.
+            target_consumption_real: per_entity,
             realised_consumption: 0.0,
             realised_consumption_real: 0.0,
         });
@@ -1208,8 +1315,9 @@ pub fn synthetic_population(
                 firm.sector,
                 LOAN_FIRM_SHORT,
                 firm.short_debt,
-                0.02,
+                0.005,
                 environment.params.firm_short_maturity_quarters,
+                NOT_LINKED,
             ));
         }
         if firm.long_debt > 0.0 {
@@ -1220,8 +1328,9 @@ pub fn synthetic_population(
                 firm.sector,
                 LOAN_FIRM_LONG,
                 firm.long_debt,
-                0.03,
+                0.0075,
                 environment.params.firm_long_maturity_quarters,
+                NOT_LINKED,
             ));
         }
     }
@@ -1234,8 +1343,9 @@ pub fn synthetic_population(
                 0,
                 LOAN_HOUSEHOLD_CONSUMPTION,
                 household.consumption_debt,
-                0.04,
+                0.01,
                 environment.params.consumption_loan_maturity_quarters,
+                NOT_LINKED,
             ));
         }
         if household.mortgage_debt > 0.0 {
@@ -1246,14 +1356,21 @@ pub fn synthetic_population(
                 0,
                 LOAN_MORTGAGE,
                 household.mortgage_debt,
-                0.035,
+                0.00875,
                 environment.params.mortgage_maturity_quarters,
+                // The opening mortgage is secured on the household's own
+                // residence where it owns one, so a sale discharges it.
+                if household.owns_residence {
+                    household.residence_property_id
+                } else {
+                    NOT_LINKED
+                },
             ));
         }
     }
     for loan in &environment_loans {
         environment.loan_book.add(
-            loan.0, loan.1, loan.2, loan.3, loan.4, loan.5, loan.6, loan.7, 0,
+            loan.0, loan.1, loan.2, loan.3, loan.4, loan.8, loan.5, loan.6, loan.7, 0,
         );
     }
 
@@ -1408,6 +1525,8 @@ pub fn synthetic_population(
     // real and nominal levels coincide.
     environment.aggregates.government_consumption_real = government_total;
     environment.previous_aggregates.government_consumption_real = government_total;
+    environment.aggregates.government_target_real = government_total;
+    environment.previous_aggregates.government_target_real = government_total;
 
     InitialData {
         environment,

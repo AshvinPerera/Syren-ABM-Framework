@@ -83,6 +83,9 @@ pub struct CreditApplication {
     pub borrower_id: u32,
     pub loan_class: u8,
     pub sector: u8,
+    /// The property a mortgage application is secured on; `NOT_LINKED` for
+    /// every other loan class.
+    pub property_id: u32,
     pub amount: f64,
     pub collateral: f64,
     pub income: f64,

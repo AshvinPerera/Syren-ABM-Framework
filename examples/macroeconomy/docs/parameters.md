@@ -51,7 +51,7 @@ consumption 1 quarter, mortgages 25 years (100 quarters).
 | `φ^WN` | `wage_markup_phi` | 0.0 | A.70 labour-shortfall markup — wired (C13), zero by default |
 | `ω^M`, `ω^K` | utilisation rates | 0.85 | |
 | `φ^M` | `firm_input_adjustment` | 1.0 | A.5.1 "we assume `φ^M = φ^K = 1`" — restored |
-| `φ^K` | `firm_capital_adjustment` | 0.25 | Held below 1; `φ^K = 1` collapses this synthetic capital structure — see [deviations.md](deviations.md) |
+| `φ^K` | `firm_capital_adjustment` | 1.0 | A.5.1 value; usable once the capital stock follows A.5.1's own `k`/`d` construction |
 | `φ^FM`, `φ^FK` | financial friction on targets | 0.0 | Left to future research by the authors |
 | `T^KD` | capital acquisition delay | 1 | Short horizons |
 | `δ_s` | inventory depreciation | 0.0 | Short horizons |
@@ -75,7 +75,7 @@ consumption 1 quarter, mortgages 25 years (100 quarters).
 |---|---|---|
 | `θ^DIV` | 0.7953 | Poledna Table 1. A [deviation](deviations.md) — Wiese omits the term |
 | `θ^UB` | 0.3586 | Unemployment benefit replacement rate |
-| `π*` | 0.02 | CB inflation target (A.4.1) |
+| `π*` | 0.02 | CB inflation target (A.4.1). Stored at the paper's annual figure; converted to a quarterly basis where A.45 uses it — see [errata.md](errata.md) |
 | `d^RA` | 0.05 | Depreciation of other real assets |
 | `T^CO` | 12 | Consumption smoothing window |
 | `sb^O` | 0.415 × wage bill | Austria ESA D.62 ~21% of GDP against compensation ~47%, less the ~1.5 points A.99 handles as `\|I^U\| w^U` |

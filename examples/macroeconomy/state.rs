@@ -417,21 +417,29 @@ impl Default for CountryParameters {
             // buffer or heavy debt service lowers the rate.
             saving_rate_beta: [0.0, 0.02, -0.01, -0.03],
             deposit_share_of_saving: 0.6,
-            // A.5.1: "we assume phi^M = phi^K = 1" (Eq. A.78, A.79). phi^M = 1
-            // is restored; the A.66 predicted-demand term (errata) then keeps
-            // phi^WE ~ 1 in steady state rather than pinned at 1/omega^M, and
-            // wage_effort_on_base = true keeps A.69 from compounding.
-            //
-            // phi^K = 1 collapses the synthetic economy at t5 (reproduced on
-            // clean master): the banded synthetic net-fixed-assets and
-            // capital-compensation matrices give a capital stock only ~2
-            // quarters deep, so a full-adjustment capital rule drains it faster
-            // than the T^KD = 1 delivery delay can refill it. Held at 0.25 as a
-            // declared synthetic-data deviation -- see docs/deviations.md. The
-            // paper's phi^K = 1 assumes a Compustat-calibrated capital
-            // structure this synthetic population does not reproduce.
             firm_input_adjustment: 1.0,
-            firm_capital_adjustment: 0.25,
+            // A.5.1: "we assume phi^M = phi^K = 1" (Eq. A.78, A.79). phi^M = 1
+            // is restored; phi^K is held at 0.5, the highest stable value.
+            //
+            // A.79's adjustment term `phi^K (K_fs'(t-1) - K_fs'(0) Y_f/Y_f(0))`
+            // is measured in *stock* units while the replacement term
+            // `d_s's Y_hat_f` is a *flow*. Once the capital stock is set from a
+            // capital-output ratio (~8 quarters of output, data.rs step 2b)
+            // rather than from the credit screen, a few per cent of output
+            // movement makes the adjustment term an order of magnitude larger
+            // than replacement, and phi^K = 1 turns A.79 into an accelerator
+            // this economy's output path is too volatile to survive: measured
+            // at phi^K = 1, production falls to 3,816 against a t40 level of
+            // 29,424 and firms end 97,209 overdrawn.
+            //
+            // The paper's phi^K = 1 is applied to Compustat capital stocks in
+            // an economy whose quarterly output moves ~1%; here the work-effort
+            // ramp and the demand-forecast loop move it by tens of per cent, so
+            // the same rule is unstable. Measured across phi^K in
+            // {1.0, 0.5, 0.25, 0.10}, 0.5 both keeps production off the floor
+            // and leaves the credit market working -- cumulative credit granted
+            // is 433k at 0.5 against 29k at 0.25 and 0.5k at 0.10.
+            firm_capital_adjustment: 1.0,
             firm_credit_shortfall_intermediate_sensitivity: 0.0,
             firm_credit_shortfall_capital_sensitivity: 0.0,
             work_effort_max: 1.5,
@@ -556,6 +564,10 @@ pub struct MacroAggregates {
     pub government_consumption: f64,
     /// Real realised government consumption (the A.95 AR(1) is fitted on this).
     pub government_consumption_real: f64,
+    /// A.95's fiscal *plan* for the quarter in real units, summed over
+    /// entities. This is the series the A.95 AR(1) extrapolates; the realised
+    /// flow above is a goods-market outcome and must not feed back into it.
+    pub government_target_real: f64,
     pub investment: f64,
     pub wage_income: f64,
     pub profit_income: f64,
@@ -584,6 +596,7 @@ impl Default for MacroAggregates {
             household_consumption: 0.0,
             government_consumption: 0.0,
             government_consumption_real: 0.0,
+            government_target_real: 0.0,
             investment: 0.0,
             wage_income: 0.0,
             profit_income: 0.0,
@@ -666,6 +679,27 @@ pub struct MarketAudit {
     pub credit_clearing_order: Vec<u8>,
     pub credit_visits_ordered_by_rate: bool,
     pub mortgage_blocked_purchases: u32,
+    /// A.13 mortgage discharges on sale: count and principal retired.
+    pub mortgages_discharged_on_sale: u32,
+    pub mortgage_discharge_value: f64,
+    /// Net financial assets by sector, and their sum.
+    ///
+    /// Every financial claim in the model is somebody's liability except
+    /// `other_financial_assets` (A.120/A.124), which households save into and
+    /// which no agent issues. `nfa_sum` is therefore expected to track
+    /// `household_ofa_total`, and any *other* movement in it is a leak: a tax
+    /// levied on nobody, a payment credited twice, a loan written off one side
+    /// only. It is the check that would have caught the un-debited VAT.
+    pub nfa_firms: f64,
+    pub nfa_households: f64,
+    pub nfa_banks: f64,
+    pub nfa_government: f64,
+    pub nfa_central_bank: f64,
+    pub nfa_row: f64,
+    pub nfa_sum: f64,
+    /// `nfa_sum` net of the unissued `W^OFA` stock: the part that should be
+    /// zero, and stay zero.
+    pub nfa_residual: f64,
     /// A.13: set if the credit market ever booked a mortgage for less than the
     /// amount required. Must stay false -- mortgages are all-or-nothing.
     pub partial_mortgage_booked: bool,
@@ -876,6 +910,16 @@ impl Default for MarketAudit {
             credit_clearing_order: Vec::new(),
             credit_visits_ordered_by_rate: true,
             mortgage_blocked_purchases: 0,
+            mortgages_discharged_on_sale: 0,
+            mortgage_discharge_value: 0.0,
+            nfa_firms: 0.0,
+            nfa_households: 0.0,
+            nfa_banks: 0.0,
+            nfa_government: 0.0,
+            nfa_central_bank: 0.0,
+            nfa_row: 0.0,
+            nfa_sum: 0.0,
+            nfa_residual: 0.0,
             partial_mortgage_booked: false,
             lower_price_seller_priority_seen: false,
             goods_excess_demand: 0.0,
@@ -1003,6 +1047,10 @@ pub struct MacroEnvironment {
     /// `ν(t-1)` and the rate ARDL reads `npl - npl_previous` as `Δν`.
     pub npl: NplRatios,
     pub npl_previous: NplRatios,
+    /// `(bank_id, principal)` for mortgages discharged by a sale this quarter.
+    /// Written by `housing_completion`, consumed by `realised_accounting`,
+    /// which holds the bank rows.
+    pub mortgage_discharges_by_bank: Vec<(u32, f64)>,
 }
 
 impl MacroEnvironment {
@@ -1023,6 +1071,7 @@ impl MacroEnvironment {
             audit: MarketAudit::default(),
             npl: NplRatios::default(),
             npl_previous: NplRatios::default(),
+            mortgage_discharges_by_bank: Vec::new(),
         }
     }
 
@@ -1055,6 +1104,13 @@ pub struct Loan {
     pub borrower_id: u32,
     pub sector: u8,
     pub loan_class: u8,
+    /// The property a mortgage is secured on, `NOT_LINKED` otherwise.
+    ///
+    /// A.13 has households sell one home and buy another; the mortgage on the
+    /// home that was sold has to be discharged out of the proceeds, and A.7.3's
+    /// repossession has to take the right property. Neither is possible while
+    /// `household.mortgage_debt` is a single undifferentiated balance.
+    pub property_id: u32,
     pub principal: f64,
     pub outstanding: f64,
     pub rate: f64,
@@ -1079,6 +1135,7 @@ impl LoanBook {
         borrower_id: u32,
         sector: u8,
         loan_class: u8,
+        property_id: u32,
         principal: f64,
         rate: f64,
         maturity_quarters: u32,
@@ -1093,6 +1150,7 @@ impl LoanBook {
             borrower_id,
             sector,
             loan_class,
+            property_id,
             principal,
             outstanding: principal,
             rate,

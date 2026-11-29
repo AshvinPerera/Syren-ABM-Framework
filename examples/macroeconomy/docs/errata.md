@@ -10,6 +10,34 @@ data-substitution gaps in [limitations.md](limitations.md).
 
 Referenced from `equations.rs` and `systems.rs`.
 
+## A.59 — the idiosyncratic growth term is a ratio, not a growth rate
+
+**Printed:** `γ̄_f(t) = Q_f(t−1) / (Y_f(t−1) + S_f(t−2))`.
+
+**Applied:** `γ̄_f(t) = Q_f(t−1) / (Y_f(t−1) + S_f(t−2)) − 1`.
+
+A.60 consumes this as `(1 + φ^Q_F γ̄_f)`, so the printed ratio — which sits near
+1 in any balanced state — would roughly double predicted demand every quarter.
+A.74 prints the *identical* ratio for demand-pull inflation **with** the `− 1`,
+and consumes it the same way in A.73. The `− 1` is missing from A.59 only.
+
+Inert under Table 4's calibration (`φ^Q_F = φ^DP = 0`), but live the moment
+either is switched on. See `equations.rs::idiosyncratic_growth_a59`.
+
+## A.59 — the case condition contradicts its own prose
+
+**Printed:** the term applies "if there is either (real) excess demand
+(`Y_f(t−1) + S_f(t−2) ≤ Q_f(t−1)`) and the firms' price is above the market
+average (`P_f(t−1) ≥ P_s(t−1)`) or if there is (real) excess supply
+(`Y_f(t−1) + S_f(t−2) ≥ Q_f(t−1)`) and the firms' price is **below** the market
+average (`P_f(t−1) ≥ P_s(t−1)`)".
+
+**Applied:** the second branch tests `P_f(t−1) ≤ P_s(t−1)`.
+
+The prose says "below" and the symbol says `≥`. Taking the symbol literally
+makes the two branches differ only in the demand test, which makes the price
+test redundant. A.74/A.75 inherit the same condition and the same defect.
+
 ## A.66 — missing predicted-demand term in the work-effort ratio
 
 **Printed:** `φ^WE = min(h^max, min(M_f, K_f) / (h_f(0) Σ_i H_i))`.
@@ -101,6 +129,41 @@ output).
 does not close the identity. The same misprint appears in both A.15 legs. See
 `systems.rs::realised_accounting`.
 
+## A.113 / A.115 — the random reduction is a percentage, not a fraction
+
+**Printed:** `P_p(t) = (1 − exp ε) P_p(t−1)`, with `ε ~ N(μ^PM, σ^PM)` and
+A.7.2 giving `μ^PM = 1.4531`.
+
+**Applied:** `P_p(t) = (1 − exp(ε)/100) P_p(t−1)`, with the reduction clamped to
+`[0, 0.95]`.
+
+Taken literally the median draw is `exp(1.4531) = 4.28`, so the multiplier is
+`1 − 4.28 = −3.28` and every unsold property flips to a negative price on its
+first markdown. Read as a *percentage* the median haircut is 4.28%, which is
+what the underlying Carro et al. (2023) estimates describe. The same applies to
+A.115 with `μ^RM = 1.6559` (5.24%). The clamp guards the far tail: `exp ε ≥ 100`
+needs `ε ≥ 4.6`, about 6.4σ out, but one such draw would poison every downstream
+index. See `equations.rs::price_or_rent_reduction_a113_a115`.
+
+## A.4.1 / A.45 — the inflation target is annual, the inflation rate is quarterly
+
+**Printed (A.4.1):** "We assume target CPI inflation to be `π* = 0.02`."
+
+**Applied:** `π*/4` wherever A.45 compares it against `π^CPI(t)`.
+
+A.19 forms `π^CPI(t) = log(P^CPI(t)/P^CPI(t−1))` — a quarterly log-change — and
+A.45 compares `π^CPI(t)` directly with `π*`. 0.02 is the ECB's *annual* target;
+charged per quarter it aims the Taylor rule at 8.2% a year. The stored parameter
+keeps the paper's printed 0.02 so the two can be compared side by side; the
+conversion happens at the point of use in
+`systems.rs::quarterly_inflation_target`.
+
+The same units question arises for the opening interest rates, but there is no
+erratum there: A.24 estimates every rate from ECB/BIS series at initialisation,
+so the paper states no numeric value to be faithful to. Those are synthetic-data
+choices ([deviations.md](deviations.md) §5) and are quarterly because a tick is
+a quarter.
+
 ## A.98 — `τ^SIF` omitted from the revenue equation
 
 **Printed:** revenue's labour term is
@@ -126,6 +189,15 @@ here so a reader is not surprised by the behaviour.
   `p^B_h = 1/(1 + exp(φ^B(C^R − C^B)))` makes a household *less* likely to buy
   when renting is expensive relative to buying. Reproduced verbatim
   (`equations.rs::buy_probability_a110`).
+
+- **`ρ^RoA = 0.05` is applied to quarterly profit as printed.** A.3.2 states no
+  period for it, and 0.05 against a quarterly `Π_f` is a 20% annual return on
+  assets. An earlier pass reinterpreted it as annual and divided by four; that
+  was reverted. A.28 applies `ρ^LTI-C = 0.36` to a quarterly income base, so the
+  paper demonstrably does use quarterly bases for these ratios, and once the
+  capital stock follows A.5.1's own construction the screen is no longer the
+  binding constraint (measured: 408 vs 510 of credit granted across the two
+  readings). The printed value stands.
 
 - **CPI asymmetry between A.89 and A.133.** A.89's firm wage cost uses `w_f`
   (unindexed beyond A.69), while A.133's household wage income uses

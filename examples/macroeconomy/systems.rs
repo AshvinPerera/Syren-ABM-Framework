@@ -29,6 +29,14 @@ use super::state::{
 /// applied to a quarterly income series.
 const QUARTERS_PER_YEAR: f64 = 4.0;
 
+/// A mortgage retired early because the property securing it was sold (A.13).
+#[derive(Clone, Copy, Debug)]
+struct MortgageDischarge {
+    borrower_id: u32,
+    property_id: u32,
+    amount: f64,
+}
+
 /// A loan the lending bank loses when its borrower fails (A.41).
 #[derive(Clone, Copy, Debug)]
 struct BadDebt {
@@ -283,12 +291,13 @@ fn refit_expectations_system(
         state.forecast.predicted_rpi_inflation =
             log_growth(rpi_fit.forecast_level, state.aggregates.rpi);
         // A.95: total target *real* government consumption from an AR(1) on the
-        // realised real series, which `realised_accounting` records. Fitting on
-        // the nominal series compounds the price level into the forecast every
-        // quarter.
+        // government's own planned real series. Fitting on the nominal series
+        // compounds the price level into the forecast every quarter; fitting on
+        // the *realised* series lets goods-market rationing shrink the fiscal
+        // plan (see the history push in `realised_accounting`).
         let government_fit = fit_ar1_log_level_forecast(
             &state.history.government_consumption,
-            state.aggregates.government_consumption_real.max(1e-9),
+            state.aggregates.government_target_real.max(1e-9),
         );
         state.forecast.predicted_government_consumption = government_fit.forecast_level;
         state.forecast.ar1_observations = y_fit.observations;
@@ -518,6 +527,7 @@ fn target_setting_system(
             };
             firm.sales_quantity = 0.0;
             firm.sales_revenue = 0.0;
+            firm.export_sales_revenue = 0.0;
             firm.excess_demand = 0.0;
         })?;
 
@@ -871,7 +881,7 @@ fn planning_and_production_system(
             // production, so the two are always equal here and realised growth
             // would read a constant zero.
             //
-            // DEVIATION (docs/deviations.md item 6): A.45 as printed uses
+            // DEVIATION (docs/deviations.md 1.4): A.45 as printed uses
             // *contemporaneous* pi^CPI(t) and gamma(t). The central bank sets
             // the rate before this quarter's production exists, so the freshest
             // realised values are t-1 over t-2 -- which is also what A.46's
@@ -882,9 +892,10 @@ fn planning_and_production_system(
                 central_bank.rho * central_bank.policy_rate
                     + (1.0 - central_bank.rho)
                         * (central_bank.natural_rate
-                            + central_bank.inflation_target
+                            + quarterly_inflation_target(central_bank.inflation_target)
                             + central_bank.xi_pi
-                                * (realised_cpi_inflation - central_bank.inflation_target)
+                                * (realised_cpi_inflation
+                                    - quarterly_inflation_target(central_bank.inflation_target))
                             + central_bank.xi_gamma * realised_growth),
             );
             central_bank.policy_rate = central_bank.predicted_policy_rate;
@@ -1129,6 +1140,7 @@ fn planning_and_production_system(
                         borrower_id: firm.id,
                         loan_class: LOAN_FIRM_SHORT,
                         sector: firm.sector,
+                        property_id: NOT_LINKED,
                         amount: firm.target_short_loan,
                         collateral: firm.equity,
                         income: firm.predicted_profits,
@@ -1143,6 +1155,7 @@ fn planning_and_production_system(
                         borrower_id: firm.id,
                         loan_class: LOAN_FIRM_LONG,
                         sector: firm.sector,
+                        property_id: NOT_LINKED,
                         amount: firm.target_long_loan,
                         collateral: stocks.capital_stock.iter().sum(),
                         income: firm.predicted_profits,
@@ -1189,6 +1202,7 @@ fn planning_and_production_system(
             let real_quantity = state.params.government_consumption_weights[sector]
                 * state.forecast.predicted_government_consumption
                 / entities;
+            government.target_consumption_real = real_quantity.max(0.0);
             buffers.emit(
                 messages.goods_demand,
                 GoodsDemand {
@@ -1391,8 +1405,13 @@ fn planning_and_production_system(
             // `4(1+mu^PS) r`. The tenant was paying a quarter of it while the
             // landlord received all of it (A.103/A.104 sum `r_p` undivided), so
             // rent created money at four times the rate it destroyed it.
+            // A.98 levies `tau^INC` on rental income. Like the VAT, it was
+            // collected into revenue and taken from nobody: the landlord booked
+            // the whole rent as income (A.104) and the tax existed only as a
+            // government receipt.
+            let rental_income_tax = account.income_tax_rate * rent_income;
             household.disposable_income_after_rent =
-                positive_part(household.income - quarterly_rent);
+                positive_part(household.income - quarterly_rent - rental_income_tax);
             // A.117: L^C_h = [C_hat_h - Y^-r_h - W^FA_h(t-1)]^+ , where A.120
             // makes `W^FA` the *whole* of financial wealth -- deposits plus
             // other financial assets. Netting only the latter overstated the
@@ -1416,6 +1435,7 @@ fn planning_and_production_system(
                         borrower_id: household.id,
                         loan_class: LOAN_HOUSEHOLD_CONSUMPTION,
                         sector: 0,
+                        property_id: NOT_LINKED,
                         amount: household.desired_consumption_loan,
                         collateral: household.net_wealth.max(0.0),
                         income: household.predicted_income,
@@ -1871,6 +1891,7 @@ fn credit_market_system(
                 borrower_id: need.household_id,
                 loan_class: LOAN_MORTGAGE,
                 sector: 0,
+                property_id: need.property_id,
                 amount: need.amount,
                 collateral: need.desired_price,
                 income: household_income,
@@ -2089,6 +2110,7 @@ fn credit_market_system(
                             app.borrower_id,
                             app.sector,
                             app.loan_class,
+                            app.property_id,
                             amount,
                             rate,
                             loan_maturity_quarters(&state, app.loan_class),
@@ -2258,6 +2280,9 @@ fn housing_completion_system(
 
         let property_index = RowIndex::build(&properties, |property| property.id);
         let household_index = RowIndex::build(&households, |household| household.id);
+        // Mortgages retired by a sale this quarter, applied to the loan book
+        // and the lending banks once every purchase has settled.
+        let mut mortgage_discharges: Vec<MortgageDischarge> = Vec::new();
         for purchase in purchases {
             // A.13: mortgages are all-or-nothing in the credit market, so a
             // grant existing is a grant for the full amount required.
@@ -2318,6 +2343,39 @@ fn housing_completion_system(
             }
             if let Some(idx) = seller_idx {
                 households[idx].deposits += purchase.price;
+                // A sale discharges the mortgage secured on the property out of
+                // the proceeds.
+                //
+                // Nothing did this. `household.mortgage_debt` fell only through
+                // A.126 amortisation, so a seller kept the debt on a home it no
+                // longer owned, the bank kept the loan on its books, and A.28 /
+                // A.30 -- which net *total* household debt off the income cap --
+                // permanently lost that headroom. Measured before the fix: 2,049
+                // blocked mortgages against 1,293 completed sales, with the A.30
+                // cap binding 1,952 times.
+                let outstanding: f64 = state
+                    .loan_book
+                    .loans
+                    .iter()
+                    .filter(|loan| {
+                        loan.loan_class == LOAN_MORTGAGE
+                            && loan.borrower_kind == BUYER_HOUSEHOLD
+                            && loan.borrower_id == purchase.seller_household_id
+                            && loan.property_id == purchase.property_id
+                    })
+                    .map(|loan| loan.outstanding)
+                    .sum();
+                let repaid = outstanding.min(positive_part(households[idx].deposits));
+                if repaid > 1e-9 {
+                    households[idx].deposits -= repaid;
+                    households[idx].mortgage_debt =
+                        positive_part(households[idx].mortgage_debt - repaid);
+                    mortgage_discharges.push(MortgageDischarge {
+                        borrower_id: purchase.seller_household_id,
+                        property_id: purchase.property_id,
+                        amount: repaid,
+                    });
+                }
                 // A.13: the seller of its own home no longer has a residence and
                 // re-enters the market next quarter.
                 if households[idx].residence_property_id == purchase.property_id {
@@ -2383,6 +2441,36 @@ fn housing_completion_system(
             properties[property_idx].market_status = PROPERTY_RENTAL;
             state.audit.rentals_completed += 1;
         }
+
+        // Retire the discharged principal from the loan book and record the
+        // per-bank totals for `realised_accounting`, which holds the bank rows.
+        state.mortgage_discharges_by_bank.clear();
+        for discharge in &mortgage_discharges {
+            let mut remaining = discharge.amount;
+            for loan in state.loan_book.loans.iter_mut().filter(|loan| {
+                loan.loan_class == LOAN_MORTGAGE
+                    && loan.borrower_kind == BUYER_HOUSEHOLD
+                    && loan.borrower_id == discharge.borrower_id
+                    && loan.property_id == discharge.property_id
+            }) {
+                if remaining <= 1e-9 {
+                    break;
+                }
+                let repaid = remaining.min(loan.outstanding);
+                loan.outstanding -= repaid;
+                remaining -= repaid;
+                state
+                    .mortgage_discharges_by_bank
+                    .push((loan.bank_id, repaid));
+            }
+        }
+        state
+            .loan_book
+            .loans
+            .retain(|loan| loan.outstanding > 1e-9);
+        state.audit.mortgages_discharged_on_sale += mortgage_discharges.len() as u32;
+        state.audit.mortgage_discharge_value +=
+            mortgage_discharges.iter().map(|d| d.amount).sum::<f64>();
 
         write_rows(ecs, households, |household: &Household| household.id)?;
         write_rows(ecs, properties, |property: &Property| property.id)?;
@@ -2731,6 +2819,9 @@ fn goods_market_system(
                 // every sale hit deposits twice.
                 firms[firm_idx].sales_quantity += quantity;
                 firms[firm_idx].sales_revenue += payment;
+                if demand.buyer_kind == BUYER_ROW {
+                    firms[firm_idx].export_sales_revenue += payment;
+                }
                 let sellable_left = positive_part(
                     firms[firm_idx].production + firms[firm_idx].inventory
                         - firms[firm_idx].sales_quantity,
@@ -3082,10 +3173,16 @@ fn realised_accounting_system(
             // from nobody.
             let employer_social_contribution =
                 account.social_insurance_firm_rate * firm_wage_bill(firm);
+            // A.98 levies `tau^EXP EXP(t)` and A.15 books exports as
+            // `(1 + tau^EXP) EXP(t)`, so the exporting firm remits the tax out
+            // of the sale. It was collected into revenue and charged to nobody,
+            // the same leak as the VAT on the household side.
+            let export_tax_cost = account.export_tax_rate * firm.export_sales_revenue;
             firm.costs = firm_wage_bill(firm)
                 + employer_social_contribution
                 + intermediate_purchases
                 + production_tax
+                + export_tax_cost
                 + capital_purchases
                 + loan_interest_cost
                 + deposit_interest_cost;
@@ -3302,8 +3399,22 @@ fn realised_accounting_system(
                 .unwrap_or_default();
             let deposit_interest = policy_rate * positive_part(household.deposits)
                 - overdraft_rate * negative_abs(household.deposits);
+            // A.15 books household expenditure as `(1 + tau^VAT) C_h(t)`: the
+            // household pays `C_h` to firms and `tau^VAT C_h` to the
+            // government. A.105 sizes the budget as
+            // `c_s^CPI/(1 + tau^VAT) * max(...)` precisely so the gross-of-VAT
+            // budget covers both legs.
+            //
+            // Only the firm leg was ever debited. A.98 collected
+            // `tau^VAT * C_h` into revenue all the same, so the tax was levied
+            // on nobody: cumulative VAT of ~97,000 over 40 quarters piled up in
+            // household deposits (measured +105,300 over the same run) while
+            // government revenue counted it as received. Both sides of the
+            // circuit now move.
+            let value_added_tax = account.vat_rate * consumed;
             let surplus = household.disposable_income_after_rent
                 - consumed
+                - value_added_tax
                 - capital_formation
                 - account.capital_tax_rate * capital_formation
                 + deposit_interest;
@@ -3602,6 +3713,15 @@ fn realised_accounting_system(
             }
         };
 
+        // A.13: mortgages discharged by a sale leave the lending bank's stock,
+        // the same way A.41 write-offs do.
+        for (bank_id, amount) in state.mortgage_discharges_by_bank.clone() {
+            if let Some(bank) = banks.iter_mut().find(|bank| bank.id == bank_id) {
+                bank.mortgage_volume = positive_part(bank.mortgage_volume - amount);
+            }
+        }
+        state.mortgage_discharges_by_bank.clear();
+
         let previous_policy_rate = central_banks
             .first()
             .map(|central_bank| central_bank.predicted_policy_rate)
@@ -3819,6 +3939,44 @@ fn realised_accounting_system(
         state.audit.household_income_total = households.iter().map(|h| h.income).sum();
         state.audit.household_net_wealth_total = households.iter().map(|h| h.net_wealth).sum();
         state.audit.households_bankrupt = households.iter().filter(|h| h.bankrupt).count() as u32;
+        // Sector net financial assets. Every claim here is somebody's liability
+        // except household `W^OFA` (A.120/A.124), which no agent issues, so the
+        // sum is expected to equal the OFA stock and `nfa_residual` is expected
+        // to be flat. A drift in the residual is a leak.
+        state.audit.nfa_firms = firms
+            .iter()
+            .map(|f| f.deposits - f.short_debt - f.long_debt)
+            .sum();
+        state.audit.nfa_households = households
+            .iter()
+            .map(|h| h.deposits + h.other_financial_assets - h.consumption_debt - h.mortgage_debt)
+            .sum();
+        state.audit.nfa_banks = banks
+            .iter()
+            .map(|b| {
+                b.reserves + b.firm_loan_volume_by_sector.iter().sum::<f64>()
+                    + b.consumption_loan_volume
+                    + b.mortgage_volume
+                    - b.deposits
+            })
+            .sum();
+        state.audit.nfa_government = -accounts.iter().map(|a| a.debt).sum::<f64>();
+        state.audit.nfa_central_bank = accounts.iter().map(|a| a.debt).sum::<f64>()
+            - banks.iter().map(|b| b.reserves).sum::<f64>();
+        // `net_exports` accumulates the *domestic* current-account surplus, so
+        // the rest of the world's net financial position is its negative.
+        state.audit.nfa_row = -rows.iter().map(|r| r.net_exports).sum::<f64>();
+        state.audit.nfa_sum = state.audit.nfa_firms
+            + state.audit.nfa_households
+            + state.audit.nfa_banks
+            + state.audit.nfa_government
+            + state.audit.nfa_central_bank
+            + state.audit.nfa_row;
+        state.audit.nfa_residual = state.audit.nfa_sum
+            - households
+                .iter()
+                .map(|h| h.other_financial_assets)
+                .sum::<f64>();
         state.audit.bank_equity_total = banks.iter().map(|b| b.equity).sum();
         state.audit.bank_reserves_total = banks.iter().map(|b| b.reserves).sum();
         state.audit.bank_deposits_total = banks.iter().map(|b| b.deposits).sum();
@@ -4046,11 +4204,23 @@ fn realised_accounting_system(
             .history
             .production
             .push(state.aggregates.production.max(1e-9));
-        // A.95's AR(1) needs the realised series to fit against.
+        // A.95's AR(1) extrapolates the government's *plan*, not what the
+        // goods market happened to deliver.
+        //
+        // A.95 sets target consumption "based on an AR(1) model on historical
+        // data" -- contrast A.2, which explicitly refits "using a mix of
+        // real-world data and simulation output". Feeding realised (rationed)
+        // purchases back into the fit made the budget shrink whenever the
+        // government was outbid, and the loop is self-reinforcing: three
+        // quarters of ~14% rationing at t2-t4 pushed the series off the seed
+        // trend, the refit then acquired an explosive root (rho ~ 1.15), and
+        // government consumption fell to zero by t29 even though the goods
+        // market was clearing to within 0.24% by t20. Rationing is a market
+        // outcome; the fiscal plan is not a function of it.
         state
             .history
             .government_consumption
-            .push(state.aggregates.government_consumption_real.max(1e-9));
+            .push(state.aggregates.government_target_real.max(1e-9));
         state.history.ppi.push(state.aggregates.ppi.max(1e-9));
         state.history.cpi.push(state.aggregates.cpi.max(1e-9));
         state.history.hpi.push(state.aggregates.hpi.max(1e-9));
@@ -4589,6 +4759,10 @@ fn compute_aggregates(
         .iter()
         .map(|gov| gov.realised_consumption_real)
         .sum();
+    aggregate.government_target_real = governments
+        .iter()
+        .map(|gov| gov.target_consumption_real)
+        .sum();
     aggregate.wage_income = firms.iter().map(firm_wage_bill).sum();
     aggregate.profit_income = firms.iter().map(|firm| firm.profits).sum();
     aggregate.gdp = GdpIdentity {
@@ -4744,6 +4918,17 @@ fn loan_maturity_quarters(state: &MacroEnvironment, loan_class: u8) -> u32 {
         LOAN_MORTGAGE => state.params.mortgage_maturity_quarters,
         _ => 1,
     }
+}
+
+/// A.4.1's `pi* = 0.02` on the per-quarter basis A.45 compares it against.
+///
+/// PAPER ERRATUM (docs/errata.md (A.4.1 / A.45)). A.45 compares `pi*` with
+/// `pi^CPI(t)`, which A.19 forms as `log(P^CPI(t)/P^CPI(t-1))` -- a quarterly
+/// log-change. 0.02 is the ECB's annual target; charged per quarter it aims the
+/// Taylor rule at 8.2% a year. The stored parameter keeps the paper's printed
+/// value so the two can be compared; the conversion happens here.
+fn quarterly_inflation_target(annual: f64) -> f64 {
+    annual / QUARTERS_PER_YEAR
 }
 
 fn account_production_tax(accounts: &[GovernmentAccount], sector: usize) -> f64 {
