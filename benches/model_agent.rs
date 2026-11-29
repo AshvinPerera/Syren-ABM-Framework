@@ -8,7 +8,10 @@ use criterion::{criterion_group, criterion_main, BatchSize, Criterion, Throughpu
 use syren::advanced::EntityShards;
 use syren::agents::AgentTemplate;
 use syren::model::{Model, ModelBuilder, NestedModel};
-use syren::{AccessSets, Command, ComponentID, ComponentRegistry, Entity, FnSystem};
+use syren::{AccessSets, Command, ComponentID, ComponentRegistry, ECSManager, Entity, FnSystem};
+
+mod common;
+use common::{column, spawn_columns};
 
 const SMALL: usize = 4_096;
 const LARGE: usize = 1_000_000;
@@ -21,17 +24,22 @@ struct Agent {
 
 const TEMPLATE: &str = "agent";
 
-/// Builder with one agent template, and the id of its component.
-fn builder() -> (ModelBuilder, ComponentID) {
+fn registry() -> (Arc<RwLock<ComponentRegistry>>, ComponentID) {
     let mut registry = ComponentRegistry::new();
     let component = registry.register::<Agent>().unwrap();
     registry.freeze();
+    (Arc::new(RwLock::new(registry)), component)
+}
+
+/// Builder with one agent template, and the id of its component.
+fn builder() -> (ModelBuilder, ComponentID) {
+    let (registry, component) = registry();
     let template = AgentTemplate::builder(TEMPLATE)
         .with_component::<Agent>(component)
         .unwrap()
         .build();
     let builder = ModelBuilder::new()
-        .with_component_registry(Arc::new(RwLock::new(registry)))
+        .with_component_registry(registry)
         .with_shards(EntityShards::new(4).unwrap())
         .with_agent_template(template)
         .unwrap();
@@ -93,6 +101,18 @@ fn spawn_benchmarks(c: &mut Criterion) {
             );
         });
     }
+    // The same batch without a model: no agent registry and no hooks.
+    group.bench_function(format!("spawn_batch_without_model/{LARGE}"), |b| {
+        b.iter_batched(
+            || (registry(), values(LARGE)),
+            |((registry, component), values)| {
+                let world = ECSManager::with_registry(EntityShards::new(4).unwrap(), registry);
+                spawn_columns(&world, vec![column(component, values)]).unwrap();
+                world
+            },
+            BatchSize::PerIteration,
+        );
+    });
     group.bench_function("builder_population_1M", |b| {
         b.iter_batched(
             || (builder(), values(LARGE)),
@@ -179,9 +199,10 @@ fn tick_benchmarks(c: &mut Criterion) {
         b.iter(|| model.tick().unwrap());
     });
     group.sample_size(20);
-    for children in [1u64, 8] {
-        group.bench_function(format!("nested_busy_children/{children}"), |b| {
-            let mut builder = ModelBuilder::new();
+    for (children, parallel) in [(1u64, false), (8, false), (8, true)] {
+        let order = if parallel { "parallel" } else { "serial" };
+        group.bench_function(format!("nested_busy_children/{children}_{order}"), |b| {
+            let mut builder = ModelBuilder::new().with_parallel_nested_models(parallel);
             for child in 0..children {
                 let name = format!("child{child}");
                 builder = builder.with_nested_model(NestedModel::new(name, busy_child(child + 1)));

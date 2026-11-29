@@ -27,14 +27,14 @@ use crate::engine::commands::CommandEvents;
 use crate::engine::dot_export::DotExport;
 use crate::engine::error::{ECSError, ExecutionError};
 use crate::engine::manager::ECSManager;
-use crate::engine::manager::ECSReference;
 use crate::engine::plan_display::PlanDisplay;
 use crate::engine::scheduler::Scheduler;
 use crate::engine::types::BoundaryID;
 use crate::environment::Environment;
 use crate::ECSResult;
-use crate::{AgentTemplateId, Entity};
+use crate::Entity;
 
+use super::lifecycle;
 use super::nested::NestedModel;
 use super::sub_scheduler::SubScheduler;
 
@@ -116,14 +116,17 @@ impl Model {
 
     /// Sub-schedulers, nested models and the root scheduler, in this order.
     fn run_scopes(&mut self) -> ECSResult<()> {
+        let tick = self.tick_count;
+        let ecs = self.ecs.world_ref();
+        let agents = &mut self.agents;
+        let mut deliver =
+            |events: &CommandEvents| lifecycle::deliver(agents, &self.ecs, self.seed, tick, events);
         for sub in &mut self.sub_schedulers {
-            let ecs = self.ecs.world_ref();
-            let agents = &mut self.agents;
             sub.scheduler_mut().run_with_context_and_lifecycle_events(
                 ecs,
                 self.seed,
-                self.tick_count,
-                |events| Self::flush_agent_hooks(agents, ecs, events),
+                tick,
+                &mut deliver,
             )?;
         }
 
@@ -131,19 +134,68 @@ impl Model {
 
         let ecs = self.ecs.world_ref();
         let agents = &mut self.agents;
-        self.scheduler.run_with_context_and_lifecycle_events(
-            ecs,
-            self.seed,
-            self.tick_count,
-            |events| Self::flush_agent_hooks(agents, ecs, events),
-        )?;
+        self.scheduler
+            .run_with_context_and_lifecycle_events(ecs, self.seed, tick, |events| {
+                lifecycle::deliver(agents, &self.ecs, self.seed, tick, events)
+            })?;
+        self.drain_and_deliver()?;
+        Ok(())
+    }
+
+    /// Applies the queued commands and delivers their events to the agent
+    /// registry and the hooks.
+    fn drain_and_deliver(&mut self) -> ECSResult<CommandEvents> {
         match self.ecs.apply_deferred_commands_with_events() {
-            Ok(events) => Self::flush_agent_hooks(&mut self.agents, ecs, &events),
+            Ok(events) => {
+                self.deliver(&events)?;
+                Ok(events)
+            }
             Err(failure) => {
-                Self::flush_agent_hooks(&mut self.agents, ecs, &failure.events)?;
+                self.deliver(&failure.events)?;
                 Err(failure.error)
             }
         }
+    }
+
+    fn deliver(&mut self, events: &CommandEvents) -> ECSResult<()> {
+        lifecycle::deliver(
+            &mut self.agents,
+            &self.ecs,
+            self.seed,
+            self.tick_count,
+            events,
+        )
+    }
+
+    /// Applies the commands deferred so far, registers spawned and removed
+    /// agents, and calls their hooks.
+    ///
+    /// Ticks do this at every boundary. Call it between ticks to make commands
+    /// deferred through [`ecs`](Self::ecs) take effect at once.
+    ///
+    /// # Errors
+    /// The error of the first command that fails. The events of the commands
+    /// before it are delivered, and those after it stay queued.
+    pub fn apply_deferred_commands(&mut self) -> ECSResult<CommandEvents> {
+        with_outside_context(|| self.drain_and_deliver())
+    }
+
+    /// Applies one command at once, after the commands queued before it, and
+    /// delivers its events. A command that fails is not queued.
+    fn apply_now(&mut self, command: Command) -> ECSResult<CommandEvents> {
+        with_outside_context(|| {
+            self.drain_and_deliver()?;
+            match self.ecs.apply_now(command) {
+                Ok(events) => {
+                    self.deliver(&events)?;
+                    Ok(events)
+                }
+                Err(failure) => {
+                    self.deliver(&failure.events)?;
+                    Err(failure.error)
+                }
+            }
+        })
     }
 
     fn tick_nested_models(&mut self) -> ECSResult<()> {
@@ -169,41 +221,6 @@ impl Model {
         Ok(())
     }
 
-    fn flush_agent_hooks(
-        agents: &mut AgentRegistry,
-        ecs: ECSReference<'_>,
-        events: &CommandEvents,
-    ) -> ECSResult<()> {
-        for batch in &events.spawned_batches {
-            agents.enqueue_spawn_batch_hook(batch.template_id, batch.entities.clone())?;
-            agents.enqueue_spawn_hooks_by_id(batch.template_id, &batch.entities)?;
-        }
-        for batch in &events.despawned_batches {
-            agents.enqueue_despawn_batch_hook(batch.template_id, batch.entities.clone())?;
-            agents.enqueue_despawn_hooks_by_id(batch.template_id, &batch.entities)?;
-        }
-        for event in &events.spawned {
-            if event.template_id.is_some() {
-                continue;
-            }
-            if let Some(tag) = &event.tag {
-                agents.enqueue_spawn_hook(tag.clone(), event.entity);
-            }
-        }
-        for event in &events.despawned {
-            if event.template_id.is_some() {
-                continue;
-            }
-            if let Some(tag) = &event.tag {
-                agents.enqueue_despawn_hook(tag.clone(), event.entity);
-            }
-        }
-        let _span = crate::span!("Agents::hooks");
-        agents.flush_spawn_hooks(ecs);
-        agents.flush_despawn_hooks(ecs);
-        Ok(())
-    }
-
     /// Runs `n` ticks, stopping on the first error.
     pub fn run(&mut self, n: u64) -> ECSResult<()> {
         for _ in 0..n {
@@ -213,6 +230,10 @@ impl Model {
     }
 
     /// Returns the ECS manager.
+    ///
+    /// [`ECSManager::apply_deferred_commands`] on it does not call agent hooks
+    /// at once: the model delivers the events at its next drain. Use
+    /// [`Model::apply_deferred_commands`] instead.
     pub fn ecs(&self) -> &ECSManager {
         &self.ecs
     }
@@ -227,10 +248,17 @@ impl Model {
         &self.agents
     }
 
-    /// Spawns a single-column batch of agents and returns the created entities.
+    /// Spawns a single-column batch of agents at once and returns the created
+    /// entities.
+    ///
+    /// Commands queued before the call are applied first.
     ///
     /// The column is carried as one `Vec<T>` end to end - no per-value boxing
     /// - and applied through the columnar bulk-spawn path.
+    ///
+    /// # Errors
+    /// An error means that no agent of the batch was spawned; it is returned
+    /// for the batch itself and for commands queued before it.
     pub fn spawn_agent_batch<T>(
         &mut self,
         template_name: &str,
@@ -264,28 +292,27 @@ impl Model {
             builder = builder.set_erased_column(component_id, values, len)?;
         }
         let batch = builder.into_spawn_batch();
-        self.ecs
-            .world_ref()
-            .defer(Command::SpawnBatchTagged { batch, template_id })?;
-        let events = self.ecs.apply_deferred_commands()?;
-        let spawned = entities_for_template(&events.spawned_batches, template_id);
-        Self::flush_agent_hooks(&mut self.agents, self.ecs.world_ref(), &events)?;
-        Ok(spawned)
+        let mut events = self.apply_now(Command::SpawnBatchTagged { batch, template_id })?;
+        // Exactly one batch command was applied.
+        let batch = events.spawned_batches.pop();
+        Ok(batch.map(|batch| batch.entities).unwrap_or_default())
     }
 
-    /// Despawns a batch of agents associated with one template.
+    /// Despawns a batch of agents at once.
+    ///
+    /// Commands queued before the call are applied first. Agents of any
+    /// template are removed and their hooks called; entities that are already
+    /// dead are skipped.
+    ///
+    /// # Errors
+    /// An error means that no entity of the batch was despawned.
     pub fn despawn_agent_batch(
         &mut self,
         template_name: &str,
         entities: Vec<Entity>,
     ) -> Result<(), super::error::ModelError> {
-        let template_id = self.agents.id(template_name)?;
-        self.ecs.world_ref().defer(Command::DespawnBatchTagged {
-            entities,
-            template_id,
-        })?;
-        let events = self.ecs.apply_deferred_commands()?;
-        Self::flush_agent_hooks(&mut self.agents, self.ecs.world_ref(), &events)?;
+        self.agents.id(template_name)?;
+        self.apply_now(Command::DespawnBatch { entities })?;
         Ok(())
     }
 
@@ -406,17 +433,6 @@ impl Drop for TakenNestedModels<'_> {
     fn drop(&mut self) {
         self.parent.nested_models = std::mem::take(&mut self.models);
     }
-}
-
-fn entities_for_template(
-    batches: &[crate::engine::commands::TemplateLifecycleBatch],
-    template_id: AgentTemplateId,
-) -> Vec<Entity> {
-    batches
-        .iter()
-        .filter(|batch| batch.template_id == template_id)
-        .flat_map(|batch| batch.entities.iter().copied())
-        .collect()
 }
 
 fn dot_escape(input: &str) -> String {

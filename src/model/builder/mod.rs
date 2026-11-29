@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 
-use crate::agents::{AgentRegistry, AgentTemplate};
+use crate::agents::{AgentRegistry, AgentTemplate, AgentTemplateHandle};
 use crate::engine::activation::ActivationOrder;
 use crate::engine::channel_allocator::ChannelAllocator;
 use crate::engine::component::ComponentRegistry;
@@ -238,9 +238,52 @@ impl ModelBuilder {
         self
     }
 
-    /// Registers an agent template.
+    /// Registers an agent template and returns its handle, through which
+    /// systems spawn and despawn agents.
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # use std::sync::{Arc, RwLock};
+    /// use syren::agents::AgentTemplate;
+    /// use syren::model::ModelBuilder;
+    /// use syren::{AccessSets, ComponentRegistry, FnSystem};
+    ///
+    /// let mut registry = ComponentRegistry::new();
+    /// let age = registry.register::<u32>()?;
+    /// let mut builder =
+    ///     ModelBuilder::new().with_component_registry(Arc::new(RwLock::new(registry)));
+    /// let person = builder.register_agent_template(
+    ///     AgentTemplate::builder("person").with_component::<u32>(age)?.build(),
+    /// )?;
+    /// let id = person.id();
+    /// let mut model = builder
+    ///     .with_system(FnSystem::new(1, "births", AccessSets::default(), move |ecs| {
+    ///         person.batch(100)?.set_column(age, vec![0u32; 100])?.spawn(ecs)
+    ///     }))
+    ///     .build()?;
+    /// model.run(2)?;
+    /// assert_eq!(model.agents().entities(id).len(), 200);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    /// [`ModelError::Agent`] if the name is taken. The components of the
+    /// template are checked by [`build`](Self::build).
+    pub fn register_agent_template(
+        &mut self,
+        template: AgentTemplate,
+    ) -> Result<AgentTemplateHandle, ModelError> {
+        Ok(self.agents.register(template)?)
+    }
+
+    /// Registers an agent template; see
+    /// [`register_agent_template`](Self::register_agent_template).
+    ///
+    /// # Errors
+    /// [`ModelError::Agent`] if the name is taken.
     pub fn with_agent_template(mut self, template: AgentTemplate) -> Result<Self, ModelError> {
-        self.agents.register(template)?;
+        self.register_agent_template(template)?;
         Ok(self)
     }
 
@@ -253,6 +296,7 @@ impl ModelBuilder {
             .write()
             .map_err(|_| ModelError::LockPoisoned("component registry"))?
             .freeze();
+        validate::validate_templates(&self.agents, &registry)?;
 
         let shards = match self.shards {
             Some(shards) => shards,
@@ -296,6 +340,17 @@ impl ModelBuilder {
 
         let ecs = ECSManager::with_registry(shards, registry);
         ecs.attach_environment(Arc::clone(&environment))?;
+        ecs.collect_undelivered_events();
+        ecs.world_ref().with_exclusive(|data| {
+            let capacity = |(_, template): (_, &AgentTemplateHandle)| template.capacity();
+            data.set_expected_rows(
+                self.agents
+                    .iter()
+                    .map(|t| capacity(t).unwrap_or(0))
+                    .collect(),
+            );
+            Ok(())
+        })?;
 
         #[cfg(feature = "messaging_gpu")]
         {

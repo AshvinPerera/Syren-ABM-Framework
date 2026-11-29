@@ -36,7 +36,10 @@ let walker = AgentTemplate::builder("walker")
     .build();
 ```
 
-Register templates on the builder with `with_agent_template`. A template with
+Register templates on the builder with `with_agent_template`, or with
+`register_agent_template` to receive a handle for use in systems. `build` rejects a
+template without components, and one whose component id is not registered or is
+registered with another type. A template with
 several components lists each `with_component` before `build`; the population is
 then supplied one column per component (see [initialise and mutate
 populations](populations.md)).
@@ -53,5 +56,5 @@ AgentTemplate::builder("firm")
     .build()
 ```
 
-The capacity should be the expected population so the columns are allocated once
-rather than grown incrementally.
+The capacity should be the expected population: storage for it is reserved when the
+first agent is spawned.

@@ -123,6 +123,7 @@ pub use engine::error::{AccessKind, BoundaryAccessFailure, InvalidAccessReason};
 
 pub use engine::types::{
     AgentTemplateId, ArchetypeID, ChunkID, ComponentID, EntityID, SystemID, CHUNK_CAP,
+    DESPAWN_HOOK_SYSTEM_ID, FIRST_RESERVED_SYSTEM_ID, SPAWN_HOOK_SYSTEM_ID,
 };
 
 // Opaque scheduling identifiers.

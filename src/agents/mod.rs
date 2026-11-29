@@ -8,9 +8,10 @@
 //! |------|------|
 //! | [`AgentTemplate`] | Named, typed agent class definition |
 //! | [`AgentTemplateBuilder`] | Fluent builder for templates |
+//! | [`AgentTemplateHandle`] | Shared handle of a registered template, usable in systems |
 //! | [`AgentSpawner`] | Deferred spawn builder with per-field overrides |
 //! | [`AgentHandle`] | Single-entity typed component access (CPU lookups only) |
-//! | [`AgentRegistry`] | World-scoped template store owned by the model |
+//! | [`AgentRegistry`] | Templates of a model and the agents spawned from them |
 //! | [`AgentError`] / [`AgentResult`] | Module error type and result alias |
 //!
 //! ## Error boundary
@@ -30,6 +31,9 @@ pub use crate::engine::types::AgentTemplateId;
 pub use batch::AgentBatch;
 pub use error::{AgentError, AgentResult};
 pub use handle::{AgentHandle, AgentHandleError};
-pub use registry::AgentRegistry;
+pub use hooks::{DespawnBatchHook, DespawnHook, SpawnBatchHook, SpawnHook};
+pub use registry::{AgentEntities, AgentRegistry};
 pub use spawner::AgentSpawner;
-pub use template::{AgentTemplate, AgentTemplateBuilder, DefaultFactory};
+pub use template::{
+    AgentTemplate, AgentTemplateBuilder, AgentTemplateHandle, ColumnFactory, DefaultFactory,
+};

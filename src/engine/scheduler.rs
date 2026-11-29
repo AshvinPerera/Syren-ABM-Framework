@@ -33,7 +33,7 @@ use crate::engine::error::{ECSError, ECSResult, ExecutionError};
 use crate::engine::manager::ECSReference;
 use crate::engine::reachability::Predecessors;
 use crate::engine::systems::{AccessSets, System, SystemBackend};
-use crate::engine::types::{ChannelID, SystemID};
+use crate::engine::types::{ChannelID, SystemID, FIRST_RESERVED_SYSTEM_ID};
 
 #[cfg(feature = "gpu")]
 use crate::engine::types::GPUResourceID;
@@ -259,6 +259,10 @@ impl Scheduler {
     }
 
     /// Registers a boxed system.
+    ///
+    /// The ids [`FIRST_RESERVED_SYSTEM_ID`] and above are reserved; a system
+    /// with one of them makes the schedule fail with
+    /// [`ExecutionError::ReservedSystemId`].
     #[inline]
     pub fn add_boxed(&mut self, system: Box<dyn System>) {
         if self.validation_error.is_none() {
@@ -269,6 +273,10 @@ impl Scheduler {
                 .any(|existing| existing.id() == system_id)
             {
                 self.validation_error = Some(ECSError::from(ExecutionError::DuplicateSystemId {
+                    system_id,
+                }));
+            } else if system_id >= FIRST_RESERVED_SYSTEM_ID {
+                self.validation_error = Some(ECSError::from(ExecutionError::ReservedSystemId {
                     system_id,
                 }));
             } else if let Err(e) = system.access().validate() {
@@ -908,7 +916,10 @@ impl Scheduler {
     /// [`run_with_context`](Self::run_with_context), which sets it to the
     /// tick after the one it was given).
     pub fn run(&mut self, ecs: ECSReference<'_>) -> ECSResult<()> {
-        self.run_with_lifecycle_events(ecs, |_| Ok(()))
+        self.run_with_lifecycle_events(ecs, |events| {
+            ecs.keep_undelivered(events);
+            Ok(())
+        })
     }
 
     /// Runs the schedule once with deterministic execution context.
@@ -918,7 +929,10 @@ impl Scheduler {
         simulation_seed: u64,
         tick: u64,
     ) -> ECSResult<()> {
-        self.run_with_context_and_lifecycle_events(ecs, simulation_seed, tick, |_| Ok(()))
+        self.run_with_context_and_lifecycle_events(ecs, simulation_seed, tick, |events| {
+            ecs.keep_undelivered(events);
+            Ok(())
+        })
     }
 
     /// Runs the schedule once and reports lifecycle events after each command drain.

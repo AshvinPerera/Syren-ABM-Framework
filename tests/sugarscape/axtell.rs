@@ -711,7 +711,7 @@ pub fn build_model(
         ));
     }
 
-    let model = builder
+    let mut model = builder
         .with_system(ReplacementSystem::new(
             Arc::clone(&state),
             agent_id,
@@ -730,7 +730,7 @@ pub fn build_model(
             .spawn(world)
             .unwrap();
     }
-    model.ecs().apply_deferred_commands().unwrap();
+    model.apply_deferred_commands().unwrap();
     (model, state, agent_id)
 }
 

@@ -156,7 +156,7 @@ mod general {
             })
             .unwrap();
         let events = ecs.apply_deferred_commands().unwrap();
-        assert_eq!(events.spawned.len(), n as usize);
+        assert!(events.spawned.is_empty());
         assert_eq!(events.spawned_batches[0].entities.len(), n as usize);
 
         // Row alignment: both columns of every row agree, and all rows exist.
@@ -215,14 +215,13 @@ mod general {
             .collect();
 
         world
-            .defer(Command::DespawnBatchTagged {
+            .defer(Command::DespawnBatch {
                 entities: targets.clone(),
-                template_id: crate::AgentTemplateId(2),
             })
             .unwrap();
         let events = ecs.apply_deferred_commands().unwrap();
-        assert_eq!(events.despawned.len(), targets.len());
-        assert_eq!(events.despawned_batches[0].entities, targets);
+        assert!(events.despawned.is_empty());
+        assert_eq!(events.despawned_batches[0], targets);
 
         // Survivors keep their values through the swap-remove churn.
         for &(entity, expected) in &survivors {
@@ -235,14 +234,13 @@ mod general {
         // handle are counted as stale.
         let dup_target = survivors[0].0;
         world
-            .defer(Command::DespawnBatchTagged {
+            .defer(Command::DespawnBatch {
                 entities: vec![dup_target, dup_target, targets[0]],
-                template_id: crate::AgentTemplateId(2),
             })
             .unwrap();
         let events = ecs.apply_deferred_commands().unwrap();
         assert_eq!(events.stale.despawns, 2);
-        assert_eq!(events.despawned_batches[0].entities, vec![dup_target]);
+        assert_eq!(events.despawned_batches[0], vec![dup_target]);
         assert_eq!(count_markers_in(&ecs), survivors.len() - 1);
     }
 
@@ -950,10 +948,7 @@ mod panicking_drops {
     fn batch_despawn_leaves_the_world_consistent() {
         let w = world(6, &[4]);
         let entities = [1, 4, 5].map(|row| w.entities[row]).to_vec();
-        let command = Command::DespawnBatchTagged {
-            entities,
-            template_id: AgentTemplateId(0),
-        };
+        let command = Command::DespawnBatch { entities };
         check(w, command, &[1, 4, 5]);
     }
 }

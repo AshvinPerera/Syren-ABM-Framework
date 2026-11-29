@@ -233,12 +233,7 @@ fn batch_commands(c: &mut Criterion) {
             "despawn_batch",
             entities,
             nothing,
-            |_, entities| {
-                vec![Command::DespawnBatchTagged {
-                    entities,
-                    template_id: syren::AgentTemplateId(0),
-                }]
-            },
+            |_, entities| vec![Command::DespawnBatch { entities }],
         );
     }
 }

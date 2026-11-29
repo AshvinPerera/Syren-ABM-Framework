@@ -175,6 +175,10 @@ pub struct ECSManager {
     /// registry.
     pub(super) boundary_resources: Mutex<BoundaryRegistry>,
 
+    /// Events of drains that the owning model did not observe; initialised
+    /// if a model owns the manager.
+    undelivered: std::sync::OnceLock<Mutex<Vec<CommandEvents>>>,
+
     /// Identity of this world.
     pub(super) world: WorldId,
     /// Environment returned by [`ECSReference::env`].
@@ -213,6 +217,7 @@ impl ECSManager {
             pending: Mutex::new(Vec::new()),
             registry,
             boundary_resources: Mutex::new(BoundaryRegistry::new()),
+            undelivered: std::sync::OnceLock::new(),
             world: WorldId::unique(),
             #[cfg(feature = "environment")]
             environment: std::sync::OnceLock::new(),
@@ -312,9 +317,75 @@ impl ECSManager {
     /// # Errors
     /// [`ExecutionError::StructuralMutationDuringIteration`] if any query or
     /// read phase is active; the call never blocks waiting for readers.
+    ///
+    /// On the manager of a model (`Model::ecs`), the events are also kept for
+    /// the model, which registers the agents and calls their hooks at its next
+    /// drain. Use `Model::apply_deferred_commands` to have that done at once.
     pub fn apply_deferred_commands(&self) -> ECSResult<CommandEvents> {
-        self.apply_deferred_commands_with_events()
-            .map_err(|failure| failure.error)
+        match self.apply_deferred_commands_with_events() {
+            Ok(events) => {
+                self.keep_undelivered(&events);
+                Ok(events)
+            }
+            Err(failure) => {
+                self.keep_undelivered(&failure.events);
+                Err(failure.error)
+            }
+        }
+    }
+
+    /// Keeps the events of a drain that no model observed, if a model owns
+    /// this manager.
+    pub(crate) fn keep_undelivered(&self, events: &CommandEvents) {
+        if let Some(undelivered) = self.undelivered.get() {
+            if !events.is_empty() {
+                undelivered
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(events.clone());
+            }
+        }
+    }
+
+    /// Makes the manager keep the events of drains its model does not observe.
+    #[cfg(feature = "model")]
+    pub(crate) fn collect_undelivered_events(&self) {
+        self.undelivered.get_or_init(Mutex::default);
+    }
+
+    /// Takes the events kept by [`keep_undelivered`](Self::keep_undelivered).
+    #[cfg(feature = "model")]
+    pub(crate) fn take_undelivered_events(&self) -> Vec<CommandEvents> {
+        self.undelivered
+            .get()
+            .map(|undelivered| {
+                std::mem::take(&mut *undelivered.lock().unwrap_or_else(|p| p.into_inner()))
+            })
+            .unwrap_or_default()
+    }
+
+    /// Applies `command` at once, without draining the queued commands. A
+    /// command that fails is not queued.
+    #[cfg(feature = "model")]
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn apply_now(&self, command: Command) -> Result<CommandEvents, CommandDrainError> {
+        let failed = |error| CommandDrainError {
+            error,
+            events: CommandEvents::default(),
+        };
+        if self.active_iters.load(Ordering::Acquire) != 0 {
+            return Err(failed(
+                ExecutionError::StructuralMutationDuringIteration.into(),
+            ));
+        }
+        let phase = self.try_phase_write().map_err(failed)?;
+        // SAFETY: We hold the exclusive phase lock (`phase`).
+        let data = unsafe { self.data_mut_unchecked(&phase) };
+        data.apply_deferred_commands_partial(vec![command])
+            .map_err(|failure| CommandDrainError {
+                error: failure.error,
+                events: failure.events,
+            })
     }
 
     // CommandDrainError intentionally carries committed lifecycle events so
@@ -715,6 +786,7 @@ mod tests {
     use crate::engine::error::{ECSError, ExecutionError, InvalidAccessReason, RegistryError};
     use crate::engine::reduce::Count;
     use crate::engine::types::{ComponentID, COMPONENT_CAP};
+    use crate::AgentTemplateId;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, RwLock};
 
@@ -941,7 +1013,7 @@ mod tests {
         world
             .defer(Command::SpawnTagged {
                 bundle: marker_bundle(marker_id, 1),
-                tag: "prefix".to_string(),
+                template_id: AgentTemplateId(1),
             })
             .unwrap();
         world
@@ -954,7 +1026,7 @@ mod tests {
         world
             .defer(Command::SpawnTagged {
                 bundle: marker_bundle(marker_id, 2),
-                tag: "tail".to_string(),
+                template_id: AgentTemplateId(2),
             })
             .unwrap();
 
@@ -964,17 +1036,16 @@ mod tests {
         world
             .defer(Command::SpawnTagged {
                 bundle: marker_bundle(marker_id, 3),
-                tag: "new".to_string(),
+                template_id: AgentTemplateId(3),
             })
             .unwrap();
 
         let events = ecs.apply_deferred_commands().unwrap();
-        let tags: Vec<_> = events
-            .spawned
-            .iter()
-            .map(|event| event.tag.as_deref())
-            .collect();
-        assert_eq!(tags, vec![Some("tail"), Some("new")]);
+        let templates: Vec<_> = events.spawned.iter().map(|e| e.template_id).collect();
+        assert_eq!(
+            templates,
+            [Some(AgentTemplateId(2)), Some(AgentTemplateId(3))]
+        );
         assert_eq!(count_markers(&ecs), 4);
     }
 
@@ -1098,15 +1169,10 @@ mod tests {
         world
             .defer(Command::SpawnTagged {
                 bundle: marker_bundle(marker_id, 1),
-                tag: "spawned".to_string(),
+                template_id: AgentTemplateId(4),
             })
             .unwrap();
-        world
-            .defer(Command::DespawnTagged {
-                entity: base,
-                tag: "despawned".to_string(),
-            })
-            .unwrap();
+        world.defer(Command::Despawn { entity: base }).unwrap();
         world
             .defer(Command::Set {
                 entity: base,
@@ -1120,11 +1186,11 @@ mod tests {
             Err(failure) => failure,
         };
 
-        assert_eq!(failure.events.spawned[0].tag.as_deref(), Some("spawned"));
         assert_eq!(
-            failure.events.despawned[0].tag.as_deref(),
-            Some("despawned")
+            failure.events.spawned[0].template_id,
+            Some(AgentTemplateId(4))
         );
+        assert_eq!(failure.events.despawned[0].entity, base);
         assert_eq!(count_markers(&ecs), 1);
     }
 }

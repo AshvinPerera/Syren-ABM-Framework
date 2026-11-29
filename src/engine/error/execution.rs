@@ -15,6 +15,7 @@
 //! | [`DuplicateSystemId`] | Scheduler was given multiple systems with the same ID |
 //! | [`UnknownSystemId`] | Scheduler ordering referenced an unregistered system ID |
 //! | [`SelfSystemOrdering`] | Scheduler ordering made a system depend on itself |
+//! | [`ReservedSystemId`] | A system uses an id reserved for the engine |
 //! | [`ReentrantTick`] | A bridge ticked the model that was running it |
 //! | [`SchedulerInvariantViolation`] | Scheduler broke its own declared access guarantees |
 //! | [`SchedulerCycle`] | Channel or explicit-ordering edges form a dependency cycle |
@@ -29,6 +30,7 @@
 //! [`DuplicateSystemId`]: ExecutionError::DuplicateSystemId
 //! [`UnknownSystemId`]: ExecutionError::UnknownSystemId
 //! [`SelfSystemOrdering`]: ExecutionError::SelfSystemOrdering
+//! [`ReservedSystemId`]: ExecutionError::ReservedSystemId
 //! [`ReentrantTick`]: ExecutionError::ReentrantTick
 //! [`SchedulerInvariantViolation`]: ExecutionError::SchedulerInvariantViolation
 //! [`SchedulerCycle`]: ExecutionError::SchedulerCycle
@@ -247,6 +249,12 @@ pub enum ExecutionError {
         system_id: crate::engine::types::SystemID,
     },
 
+    /// A system has an id that is reserved for the engine.
+    ReservedSystemId {
+        /// The reserved id.
+        system_id: crate::engine::types::SystemID,
+    },
+
     /// A model was ticked by a bridge of one of its nested models, during its
     /// own tick.
     ReentrantTick,
@@ -388,6 +396,9 @@ impl fmt::Display for ExecutionError {
 
             ExecutionError::SelfSystemOrdering { system_id } =>
                 write!(f, "scheduler ordering cannot make system {} depend on itself", system_id),
+
+            ExecutionError::ReservedSystemId { system_id } =>
+                write!(f, "system id {system_id} is reserved"),
 
             ExecutionError::ReentrantTick =>
                 f.write_str("a model was ticked by a bridge during its own tick"),

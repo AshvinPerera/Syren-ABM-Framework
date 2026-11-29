@@ -371,7 +371,7 @@ fn spawn_fixture(model: &mut syren::model::Model, ids: EconomyIds) {
         .spawn(world)
         .unwrap();
 
-    model.ecs().apply_deferred_commands().unwrap();
+    model.apply_deferred_commands().unwrap();
 }
 
 #[derive(Debug)]

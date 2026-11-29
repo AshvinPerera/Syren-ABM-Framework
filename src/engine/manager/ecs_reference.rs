@@ -98,6 +98,11 @@ impl<'a> ECSReference<'a> {
         self.manager.apply_deferred_commands_with_events()
     }
 
+    /// Keeps the events of a drain that no model observed.
+    pub(crate) fn keep_undelivered(&self, events: &CommandEvents) {
+        self.manager.keep_undelivered(events);
+    }
+
     /// Starts a run of a scheduler stage of `systems` systems.
     pub(crate) fn begin_stage_run(&self, systems: usize) -> Arc<StageRun> {
         self.manager.begin_stage_run(systems)

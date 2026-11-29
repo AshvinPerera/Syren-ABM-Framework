@@ -1,7 +1,10 @@
 //! Checks that `ModelBuilder::build` performs on the schedulers of a model.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::RwLock;
 
+use crate::agents::{AgentError, AgentRegistry};
+use crate::engine::component::ComponentRegistry;
 use crate::engine::scheduler::Scheduler;
 use crate::engine::types::{ChannelID, SystemID};
 
@@ -33,6 +36,41 @@ pub(super) fn validate_unique_system_ids(
                     first_scope: first.to_owned(),
                     second_scope: scope.to_owned(),
                 });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Every component of every template is registered with the template's type.
+pub(super) fn validate_templates(
+    agents: &AgentRegistry,
+    components: &RwLock<ComponentRegistry>,
+) -> Result<(), ModelError> {
+    let components = components
+        .read()
+        .map_err(|_| ModelError::LockPoisoned("component registry"))?;
+    for (name, template) in agents.iter() {
+        if template.defaults.is_empty() {
+            return Err(AgentError::EmptyTemplate(name.to_owned()).into());
+        }
+        for component_id in template.signature().iterate_over_components() {
+            let found = &template.defaults[&component_id];
+            let Some(registered) = components.description_by_component_id(component_id) else {
+                return Err(AgentError::UnregisteredComponent {
+                    template: name.to_owned(),
+                    component_id,
+                }
+                .into());
+            };
+            if registered.type_id != found.type_id {
+                return Err(AgentError::ComponentTypeMismatch {
+                    template: name.to_owned(),
+                    component_id,
+                    registered: registered.name,
+                    found: found.type_name,
+                }
+                .into());
             }
         }
     }

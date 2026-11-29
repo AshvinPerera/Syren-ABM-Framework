@@ -23,10 +23,9 @@
 //! and within a block in program order. Later commands win on conflict.
 //!
 //! ## Dead entities
-//! A per-entity command (`Despawn`, `DespawnTagged`, `Add`, `Remove`, `Set`)
-//! whose entity is already dead is a no-op, counted in
-//! [`CommandEvents::stale`]; so are dead entities in `DespawnBatchTagged`,
-//! `AddComponentBatch` and `RemoveComponentBatch`. Component identifiers and
+//! A per-entity command (`Despawn`, `Add`, `Remove`, `Set`) whose entity is
+//! already dead is a no-op, counted in [`CommandEvents::stale`]; so are dead
+//! entities in `DespawnBatch`, `AddComponentBatch` and `RemoveComponentBatch`. Component identifiers and
 //! values must be valid and registered.
 //!
 //! ## Safety
@@ -67,105 +66,28 @@ pub struct SpawnBatch {
     pub columns: Vec<BatchColumn>,
 }
 
-/// Entity created by a deferred spawn command, plus optional producer tag.
-///
-/// Untagged spawns are ordinary ECS entity creation. Tagged spawns are used by
-/// higher-level model code that needs post-spawn lifecycle hooks once the
-/// concrete [`Entity`] handle is known.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Entity created by a deferred spawn command other than a batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpawnEvent {
     /// Newly-created entity.
     pub entity: Entity,
-    /// Optional logical producer tag.
-    pub tag: Option<String>,
-    /// Optional compact agent template identifier.
+    /// Agent template the entity was spawned from, if any.
     pub template_id: Option<AgentTemplateId>,
 }
 
-impl SpawnEvent {
-    /// Creates an untagged spawn event.
-    #[inline]
-    pub fn untagged(entity: Entity) -> Self {
-        Self {
-            entity,
-            tag: None,
-            template_id: None,
-        }
-    }
-
-    /// Creates a tagged spawn event.
-    #[inline]
-    pub fn tagged(entity: Entity, tag: String) -> Self {
-        Self {
-            entity,
-            tag: Some(tag),
-            template_id: None,
-        }
-    }
-
-    /// Creates a template-id tagged spawn event.
-    #[inline]
-    pub fn template_tagged(entity: Entity, template_id: AgentTemplateId) -> Self {
-        Self {
-            entity,
-            tag: None,
-            template_id: Some(template_id),
-        }
-    }
-}
-
-/// Entity removed by a deferred despawn command, plus optional producer tag.
-///
-/// Tagged despawns allow model-owned lifecycle registries to run cleanup hooks
-/// after the ECS has accepted and applied the structural removal.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Entity removed by a deferred command other than a batch despawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DespawnEvent {
     /// Removed entity.
     pub entity: Entity,
-    /// Optional logical producer tag.
-    pub tag: Option<String>,
-    /// Optional compact agent template identifier.
-    pub template_id: Option<AgentTemplateId>,
 }
 
-impl DespawnEvent {
-    /// Creates an untagged despawn event.
-    #[inline]
-    pub fn untagged(entity: Entity) -> Self {
-        Self {
-            entity,
-            tag: None,
-            template_id: None,
-        }
-    }
-
-    /// Creates a tagged despawn event.
-    #[inline]
-    pub fn tagged(entity: Entity, tag: String) -> Self {
-        Self {
-            entity,
-            tag: Some(tag),
-            template_id: None,
-        }
-    }
-
-    /// Creates a template-id tagged despawn event.
-    #[inline]
-    pub fn template_tagged(entity: Entity, template_id: AgentTemplateId) -> Self {
-        Self {
-            entity,
-            tag: None,
-            template_id: Some(template_id),
-        }
-    }
-}
-
-/// Group of lifecycle events produced by one template-id tagged batch command.
+/// Entities created by one batch spawn command.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TemplateLifecycleBatch {
-    /// Agent template that produced the lifecycle events.
+    /// Agent template the entities were spawned from.
     pub template_id: AgentTemplateId,
-    /// Entities produced or removed by the command.
+    /// The new entities.
     pub entities: Vec<Entity>,
 }
 
@@ -177,7 +99,7 @@ pub struct TemplateLifecycleBatch {
 /// to turn them into errors instead.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StaleCommands {
-    /// `Despawn`, `DespawnTagged`, and dead entities in `DespawnBatchTagged`.
+    /// `Despawn`, and dead entities in `DespawnBatch`.
     pub despawns: usize,
     /// `Add` commands, and dead entities in `AddComponentBatch`.
     pub adds: usize,
@@ -190,14 +112,15 @@ pub struct StaleCommands {
 /// Lifecycle events produced by one deferred command drain.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CommandEvents {
-    /// Entities created during the drain.
+    /// Entities created by commands other than batch spawns, in command order.
     pub spawned: Vec<SpawnEvent>,
-    /// Entities removed during the drain.
+    /// Entities removed by commands other than batch despawns, in command
+    /// order.
     pub despawned: Vec<DespawnEvent>,
-    /// Spawned entities grouped by compact template ID.
+    /// Entities created by each batch spawn.
     pub spawned_batches: Vec<TemplateLifecycleBatch>,
-    /// Despawned entities grouped by compact template ID.
-    pub despawned_batches: Vec<TemplateLifecycleBatch>,
+    /// Entities removed by each batch despawn.
+    pub despawned_batches: Vec<Vec<Entity>>,
     /// Commands that were no-ops because their entity was already dead.
     pub stale: StaleCommands,
 }
@@ -236,16 +159,15 @@ pub enum Command {
         bundle: Bundle,
     },
 
-    /// Spawns a new entity and records a logical producer tag.
+    /// Spawns a new entity from an agent template.
     ///
-    /// The tag is returned in `SpawnEvent` after the command is applied. The
-    /// core ECS does not interpret it; model-level code may use it to
-    /// dispatch lifecycle hooks.
+    /// The template id is returned in the `SpawnEvent`; a model registers the
+    /// entity as an agent of that template.
     SpawnTagged {
         /// Data bundle for the new entity.
         bundle: Bundle,
-        /// Producer tag associated with this spawn.
-        tag: String,
+        /// Agent template of the new entity.
+        template_id: AgentTemplateId,
     },
 
     /// Spawns many entities with one shared signature and records a template ID.
@@ -267,24 +189,10 @@ pub enum Command {
         entity: Entity,
     },
 
-    /// Despawns an existing entity and records a logical producer tag.
-    ///
-    /// The tag is returned in `DespawnEvent` after the command is applied.
-    /// The core ECS does not interpret it; model-level code may use it to
-    /// dispatch lifecycle hooks.
-    DespawnTagged {
-        /// Entity to be removed from the world.
-        entity: Entity,
-        /// Producer tag associated with this despawn.
-        tag: String,
-    },
-
-    /// Despawns many entities associated with the same agent template.
-    DespawnBatchTagged {
+    /// Despawns many entities.
+    DespawnBatch {
         /// Entities to remove from the world.
         entities: Vec<Entity>,
-        /// Agent template associated with this batch.
-        template_id: AgentTemplateId,
     },
 
     /// Adds a component to an existing entity.

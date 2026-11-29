@@ -2,7 +2,8 @@
 
 pub mod builder;
 pub mod error;
-pub mod model;
+mod lifecycle;
+mod model;
 pub mod nested;
 pub mod sub_scheduler;
 

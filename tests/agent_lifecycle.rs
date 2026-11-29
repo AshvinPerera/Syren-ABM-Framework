@@ -9,7 +9,8 @@ use syren::agents::{AgentTemplate, AgentTemplateBuilder};
 use syren::model::{Model, ModelBuilder};
 use syren::{
     AccessSets, AgentTemplateId, BatchColumn, Bundle, Command, ComponentID, ComponentRegistry,
-    Count, DetRng, Entity, FnSystem, Signature, SpawnBatch, SystemID,
+    Count, DetRng, Entity, FnSystem, Signature, SpawnBatch, SystemID, FIRST_RESERVED_SYSTEM_ID,
+    SPAWN_HOOK_SYSTEM_ID,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -80,7 +81,7 @@ impl Log {
 
 fn population(model: &Model, template: &str) -> Vec<Entity> {
     let id = model.agents().id(template).unwrap();
-    model.agents().entities(id).to_vec()
+    model.agents().entities(id).collect()
 }
 
 fn live_agents(model: &Model) -> usize {
@@ -104,7 +105,6 @@ fn failing_command(components: &Components) -> Command {
 }
 
 #[test]
-#[ignore = "hooks observe an empty run context"]
 fn spawn_hooks_observe_the_seed_and_tick_of_their_model() {
     let components = Components::new();
     let contexts = |seed: u64| {
@@ -159,7 +159,6 @@ fn spawn_hooks_observe_the_seed_and_tick_of_their_model() {
 }
 
 #[test]
-#[ignore = "the later population replaces the earlier one"]
 fn a_second_population_of_the_same_column_is_rejected() {
     let components = Components::new();
     let builder = components
@@ -174,7 +173,6 @@ fn a_second_population_of_the_same_column_is_rejected() {
 }
 
 #[test]
-#[ignore = "the batch stays queued after the method returned an error"]
 fn a_batch_spawn_that_returns_an_error_spawned_nothing_of_its_batch() {
     let components = Components::new();
     let log = Log::default();
@@ -202,7 +200,6 @@ fn a_batch_spawn_that_returns_an_error_spawned_nothing_of_its_batch() {
 }
 
 #[test]
-#[ignore = "only despawns tagged with the right template are registered"]
 fn every_way_of_despawning_updates_the_registry_and_calls_the_hook_once() {
     let components = Components::new();
     let log = Log::default();
@@ -299,9 +296,8 @@ fn batches_that_reuse_the_slots_of_one_drain_leave_only_the_new_agents() {
 
     let ecs = model.ecs().world_ref();
     let template = model.agents().get("x").unwrap();
-    ecs.defer(Command::DespawnBatchTagged {
+    ecs.defer(Command::DespawnBatch {
         entities: old.clone(),
-        template_id: model.agents().id("x").unwrap(),
     })
     .unwrap();
     template.batch(256).unwrap().spawn(ecs).unwrap();
@@ -341,7 +337,6 @@ fn an_agent_spawned_and_despawned_in_one_drain_leaves_the_registry_empty() {
 }
 
 #[test]
-#[ignore = "entities of other queued batches are returned as well"]
 fn a_batch_spawn_returns_only_the_entities_of_its_batch() {
     let components = Components::new();
     let mut model = components.model([components.template("x").build()]);
@@ -359,7 +354,6 @@ fn a_batch_spawn_returns_only_the_entities_of_its_batch() {
 }
 
 #[test]
-#[ignore = "the component ids and types of templates are not checked"]
 fn templates_are_checked_against_the_component_registry() {
     let components = Components::new();
     let wrong_type = AgentTemplate::builder("x")
@@ -381,7 +375,6 @@ fn templates_are_checked_against_the_component_registry() {
 }
 
 #[test]
-#[ignore = "events of such a drain never reach the model"]
 fn a_drain_through_the_manager_delays_the_hooks_to_the_next_delivery() {
     let components = Components::new();
     let log = Log::default();
@@ -429,7 +422,6 @@ fn commands_deferred_by_hooks_are_applied_by_the_next_drain() {
 }
 
 #[test]
-#[ignore = "a panic in a hook discards the remaining hook calls"]
 fn a_panicking_hook_leaves_the_other_hook_calls_queued() {
     let components = Components::new();
     let calls = Arc::new(AtomicUsize::new(0));
@@ -455,7 +447,6 @@ fn a_panicking_hook_leaves_the_other_hook_calls_queued() {
 }
 
 #[test]
-#[ignore = "an unknown template id discards the other events of its drain"]
 fn an_unknown_template_id_does_not_discard_the_other_events() {
     let components = Components::new();
     let log = Log::default();
@@ -494,4 +485,120 @@ fn agent_registries_are_sync_and_models_are_send() {
     fn sync<T: Sync>() {}
     send::<Model>();
     sync::<syren::agents::AgentRegistry>();
+}
+
+/// Default factories are called only for components without an override.
+#[test]
+fn overridden_components_do_not_call_their_default_factory() {
+    let components = Components::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_by_factory = Arc::clone(&calls);
+    let mut builder = components.builder();
+    let template = builder
+        .register_agent_template(
+            AgentTemplate::builder("x")
+                .with_component_factory(components.a, move || {
+                    calls_by_factory.fetch_add(1, Ordering::SeqCst);
+                    A(1)
+                })
+                .unwrap()
+                .with_component::<B>(components.b)
+                .unwrap()
+                .build(),
+        )
+        .unwrap();
+    let mut model = builder.build().unwrap();
+    let ecs = model.ecs().world_ref();
+    let spawner = template.spawner().set(components.a, A(7)).unwrap();
+    spawner.spawn(ecs).unwrap();
+    let batch = template.batch(3).unwrap();
+    let batch = batch.set_column(components.a, vec![A(7); 3]).unwrap();
+    batch.spawn(ecs).unwrap();
+    model.apply_deferred_commands().unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    template.spawner().spawn(model.ecs().world_ref()).unwrap();
+    model.apply_deferred_commands().unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn unregistered_templates_neither_spawn_nor_despawn() {
+    let components = Components::new();
+    let copy = components.template("x").build();
+    let mut model = components.model([components.template("x").build()]);
+    let agent = model
+        .spawn_agent_batch("x", components.a, vec![A(1)])
+        .unwrap()[0];
+    let ecs = model.ecs().world_ref();
+    assert!(copy.spawner().spawn(ecs).is_err());
+    assert!(copy.batch(1).is_err());
+    assert!(copy.despawn(ecs, agent).is_err());
+    model.tick().unwrap();
+    assert_eq!(population(&model, "x"), [agent]);
+}
+
+#[test]
+fn the_ids_of_hooks_are_reserved() {
+    for id in [FIRST_RESERVED_SYSTEM_ID, SystemID::MAX] {
+        assert!(ModelBuilder::new().with_system(noop(id)).build().is_err());
+    }
+    let last = FIRST_RESERVED_SYSTEM_ID - 1;
+    assert!(ModelBuilder::new().with_system(noop(last)).build().is_ok());
+}
+
+/// Hooks of a model that is ticked inside a system of another model observe
+/// their own model's context, and the commands they defer belong to it.
+#[test]
+fn hooks_of_a_model_ticked_inside_a_system_observe_their_own_model() {
+    let components = Components::new();
+    let contexts = Arc::new(Mutex::new(Vec::new()));
+    let contexts_by_hook = Arc::clone(&contexts);
+    let component = components.a;
+    let template = components
+        .template("x")
+        .on_spawn(Box::new(move |ecs, _| {
+            let context = ecs.run_context();
+            contexts_by_hook.lock().unwrap().push((
+                context.simulation_seed,
+                context.tick,
+                context.system_id,
+            ));
+            let mut bundle = Bundle::new();
+            bundle.insert(component, A(5));
+            ecs.defer(Command::Spawn { bundle }).unwrap();
+        }))
+        .build();
+    let mut builder = components.builder().with_seed(11);
+    let template = builder.register_agent_template(template).unwrap();
+    let inner = builder
+        .with_system(FnSystem::new(
+            3,
+            "births",
+            AccessSets::default(),
+            move |ecs| template.spawner().spawn(ecs),
+        ))
+        .build()
+        .unwrap();
+    let inner = Arc::new(Mutex::new(inner));
+    let inner_in_system = Arc::clone(&inner);
+    let mut outer = ModelBuilder::new()
+        .with_seed(99)
+        .with_system(FnSystem::new(
+            9,
+            "outer",
+            AccessSets::default(),
+            move |_| inner_in_system.lock().unwrap().tick(),
+        ))
+        .build()
+        .unwrap();
+    outer.run(3).unwrap();
+    assert_eq!(
+        *contexts.lock().unwrap(),
+        [0, 1, 2].map(|tick| (11, tick, SPAWN_HOOK_SYSTEM_ID))
+    );
+    // Three agents, and the entities deferred by the hooks of the first two
+    // ticks and, at the last drain of the third tick, of the third.
+    let inner = inner.lock().unwrap();
+    assert_eq!(population(&inner, "x").len(), 3);
+    assert!(live_agents(&inner) >= 5);
 }

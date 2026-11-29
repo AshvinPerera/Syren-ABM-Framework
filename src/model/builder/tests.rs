@@ -218,20 +218,15 @@ fn tagged_agent_spawn_hooks_fire_at_scheduler_boundary() {
             *hook_calls.lock().unwrap() += 1;
         }))
         .build();
-    let spawn_template = AgentTemplate::builder("agent")
-        .with_component::<Marker>(marker_id)
-        .unwrap()
-        .build();
 
-    let mut model = ModelBuilder::new()
-        .with_component_registry(registry)
-        .with_agent_template(registered)
-        .unwrap()
+    let mut builder = ModelBuilder::new().with_component_registry(registry);
+    let template = builder.register_agent_template(registered).unwrap();
+    let mut model = builder
         .with_system(FnSystem::new(
             0,
             "spawn_agent",
             AccessSets::default(),
-            move |ecs| spawn_template.spawner().spawn(ecs),
+            move |ecs| template.spawner().spawn(ecs),
         ))
         .build()
         .unwrap();
@@ -264,23 +259,14 @@ fn tagged_agent_despawn_hooks_fire_at_scheduler_boundary() {
             *despawn_calls_for_hook.lock().unwrap() += 1;
         }))
         .build();
-    let spawn_template = AgentTemplate::builder("agent")
-        .with_component::<Marker>(marker_id)
-        .unwrap()
-        .build();
-    let despawn_template = AgentTemplate::builder("agent")
-        .with_component::<Marker>(marker_id)
-        .unwrap()
-        .build();
 
     let spawned_once = Arc::new(Mutex::new(false));
     let spawned_once_for_system = Arc::clone(&spawned_once);
     let entity_for_system = Arc::clone(&spawned_entity);
 
-    let mut model = ModelBuilder::new()
-        .with_component_registry(registry)
-        .with_agent_template(registered)
-        .unwrap()
+    let mut builder = ModelBuilder::new().with_component_registry(registry);
+    let template = builder.register_agent_template(registered).unwrap();
+    let mut model = builder
         .with_system(FnSystem::new(
             0,
             "spawn_or_despawn_agent",
@@ -289,9 +275,9 @@ fn tagged_agent_despawn_hooks_fire_at_scheduler_boundary() {
                 let mut spawned = spawned_once_for_system.lock().unwrap();
                 if !*spawned {
                     *spawned = true;
-                    spawn_template.spawner().spawn(ecs)?;
+                    template.spawner().spawn(ecs)?;
                 } else if let Some(entity) = *entity_for_system.lock().unwrap() {
-                    despawn_template.despawn(ecs, entity)?;
+                    template.despawn(ecs, entity)?;
                 }
                 Ok(())
             },
@@ -338,7 +324,7 @@ fn builder_agent_population_materialises_and_indexes_entities() {
         .unwrap();
 
     let template_id = model.agents().id("household").unwrap();
-    let entities = model.agents().entities(template_id);
+    let entities: Vec<_> = model.agents().entities(template_id).collect();
     assert_eq!(entities.len(), 3);
     assert_eq!(
         model.agents().entity_template(entities[0]),
@@ -399,7 +385,7 @@ fn runtime_agent_batch_spawn_and_despawn_update_indexes_and_hooks() {
     assert_eq!(*spawn_batches.lock().unwrap(), 2);
 
     model.despawn_agent_batch("firm", entities).unwrap();
-    assert!(model.agents().entities(template_id).is_empty());
+    assert_eq!(model.agents().entities(template_id).len(), 0);
     assert_eq!(*despawn_batches.lock().unwrap(), 2);
 }
 

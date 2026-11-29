@@ -2,6 +2,8 @@
 
 use std::any::Any;
 
+use crate::agents::AgentError;
+
 use super::super::error::ModelError;
 use super::super::model::Model;
 use super::ModelBuilder;
@@ -24,7 +26,13 @@ struct Population {
 }
 
 impl ModelBuilder {
-    /// Adds an initial single-column population to materialise during build.
+    /// Adds one column of the initial population of a template. The columns of
+    /// a template describe the same agents; components without a column receive
+    /// their defaults. The agents are spawned by `build`.
+    ///
+    /// # Errors
+    /// [`ModelError::Agent`] if the template is unknown or the column was
+    /// already given.
     pub fn with_agent_population<T>(
         mut self,
         template_name: impl Into<String>,
@@ -36,6 +44,13 @@ impl ModelBuilder {
     {
         let template_name = template_name.into();
         self.agents.get(&template_name)?;
+        let repeated = self
+            .pending_agent_populations
+            .iter()
+            .any(|p| p.template_name == template_name && p.component_id == component_id);
+        if repeated {
+            return Err(AgentError::DuplicateComponent(component_id).into());
+        }
         let len = values.len();
         self.pending_agent_populations.push(PendingAgentPopulation {
             template_name,

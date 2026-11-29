@@ -415,9 +415,8 @@ fn swapped_in_entities_keep_their_locations_through_migrations_and_despawns() {
         .filter(|(i, _)| i % 5 == 0 || *i >= 190)
         .map(|(_, &(e, _))| e)
         .collect();
-    w.defer(Command::DespawnBatchTagged {
+    w.defer(Command::DespawnBatch {
         entities: doomed.clone(),
-        template_id: syren::AgentTemplateId(1),
     });
     w.ecs.apply_deferred_commands().unwrap();
     live.retain(|(e, _)| !doomed.contains(e));

@@ -59,7 +59,7 @@ use crate::engine::error::{
 };
 use crate::engine::query::BuiltQuery;
 use crate::engine::types::{
-    AgentTemplateId, ArchetypeID, ChunkID, ComponentID, RowID, ShardID, CHUNK_CAP, SIGNATURE_SIZE,
+    ArchetypeID, ChunkID, ComponentID, RowID, ShardID, CHUNK_CAP, SIGNATURE_SIZE,
 };
 
 #[cfg(feature = "gpu")]
@@ -92,6 +92,9 @@ pub struct ECSData {
     registry: Arc<RwLock<ComponentRegistry>>,
     /// When set, commands on dead entities fail instead of being counted.
     strict_commands: bool,
+    /// Expected population of each agent template, by template id; `0` once
+    /// storage has been reserved.
+    expected_rows: Vec<usize>,
 
     #[cfg(feature = "gpu")]
     gpu_dirty_chunks: DirtyChunks,
@@ -175,6 +178,7 @@ impl ECSData {
             next_spawn_shard: 0,
             registry,
             strict_commands: false,
+            expected_rows: Vec::new(),
 
             #[cfg(feature = "gpu")]
             gpu_dirty_chunks: DirtyChunks::new(),
@@ -185,6 +189,13 @@ impl ECSData {
             #[cfg(feature = "gpu")]
             gpu_world_state: GpuWorldState::new(),
         }
+    }
+
+    /// Sets the number of rows to reserve when the first agent of each
+    /// template is spawned, indexed by template id.
+    #[cfg(feature = "model")]
+    pub(crate) fn set_expected_rows(&mut self, expected_rows: Vec<usize>) {
+        self.expected_rows = expected_rows;
     }
 
     /// Makes commands on dead entities fail with `StaleEntity` instead of
