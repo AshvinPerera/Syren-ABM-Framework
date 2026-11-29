@@ -730,6 +730,11 @@ fn structural_mutation_inside_a_query_fails_fast_and_nested_reads_work() {
     .unwrap();
 }
 
+/// Whether two systems conflict on a component or an environment key.
+fn state_conflict(a: &AccessSets, b: &AccessSets) -> bool {
+    a.component_conflict(b) || a.env_conflict(b)
+}
+
 /// Random graphs: packing invariants hold for every plan the scheduler
 /// accepts.
 #[test]
@@ -753,6 +758,13 @@ fn packed_plans_respect_conflicts_channels_and_finalisation() {
                 match next(4) {
                     0 => access.read.set(c),
                     1 => access.write.set(c),
+                    _ => {}
+                }
+            }
+            for key in 10..12u32 {
+                match next(6) {
+                    0 => access.env_read.insert(key),
+                    1 => access.env_write.insert(key),
                     _ => {}
                 }
             }
@@ -815,7 +827,7 @@ fn packed_plans_respect_conflicts_channels_and_finalisation() {
         close(&mut forced);
         for a in 0..n {
             for b in (a + 1)..n {
-                if accesses[a].component_conflict(&accesses[b]) && !forced[b][a] {
+                if state_conflict(&accesses[a], &accesses[b]) && !forced[b][a] {
                     forced[a][b] = true;
                     close(&mut forced);
                 }
@@ -833,7 +845,7 @@ fn packed_plans_respect_conflicts_channels_and_finalisation() {
                 if a == b {
                     continue;
                 }
-                let conflict = accesses[a].component_conflict(&accesses[b]);
+                let conflict = state_conflict(&accesses[a], &accesses[b]);
                 if conflict {
                     assert_ne!(
                         stage_of[a], stage_of[b],
@@ -873,4 +885,38 @@ fn packed_plans_respect_conflicts_channels_and_finalisation() {
         }
     }
     assert!(accepted > 100);
+}
+
+/// Stage members are packed along the critical path, not in id order; the
+/// error reported for a stage is nevertheless the lowest id's.
+#[test]
+fn a_failing_stage_reports_the_error_of_the_lowest_system_id() {
+    for extra_dependency in [false, true] {
+        let world = empty_world();
+        let mut scheduler = Scheduler::new();
+        for id in [1, 2] {
+            scheduler.add_system(FnSystem::new(
+                id,
+                "fails",
+                AccessSets::default(),
+                move |_| {
+                    Err(ECSError::from(ExecutionError::MissingComponent {
+                        component_id: id,
+                    }))
+                },
+            ));
+        }
+        scheduler.add_system(FnSystem::new(3, "dependent", AccessSets::default(), |_| {
+            Ok(())
+        }));
+        if extra_dependency {
+            // Puts system 2 first in its stage.
+            scheduler.add_ordering(3, 2);
+        }
+        let error = world.run(&mut scheduler).unwrap_err();
+        assert!(matches!(
+            error,
+            ECSError::Execute(ExecutionError::MissingComponent { component_id: 1 })
+        ));
+    }
 }

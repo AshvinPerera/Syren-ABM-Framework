@@ -177,6 +177,13 @@ pub mod space;
 // Prelude (Optional but recommended)
 // -----------------------------------------------------------------------------
 
+/// Guide pages whose examples are compiled and run as documentation tests.
+#[cfg(all(doctest, feature = "model"))]
+mod guide {
+    #[doc = include_str!("../docs/src/how-to/environment.md")]
+    mod environment {}
+}
+
 /// Commonly used ECS types.
 ///
 /// Import with:

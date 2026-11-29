@@ -44,7 +44,7 @@ use parking_lot::RawRwLock;
 
 use crate::engine::activation::{
     current_activation_context, current_position, current_run_context, set_order_key,
-    ActivationOrder, OrderKey, Owner, RunContext, Scope, SystemContext, ThreadPosition,
+    ActivationOrder, OrderKey, Owner, RunContext, Scope, SystemContext, ThreadPosition, WorldId,
 };
 use crate::engine::borrow::BorrowGuard;
 use crate::engine::boundary::BoundaryResource;
@@ -74,13 +74,13 @@ use super::query_param::{EntityQueryParam, QueryParam, Read, Write};
 #[derive(Copy, Clone)]
 pub struct ECSReference<'a> {
     pub(super) manager: &'a ECSManager,
-    pub(super) context: Option<&'a SystemContext>,
+    pub(super) context: Option<&'a SystemContext<'a>>,
 }
 
 impl<'a> ECSReference<'a> {
     /// Returns a handle that carries `context` for the queries it issues.
     #[inline]
-    pub(crate) fn with_context<'b>(self, context: &'b SystemContext) -> ECSReference<'b>
+    pub(crate) fn with_context<'b>(self, context: &'b SystemContext<'b>) -> ECSReference<'b>
     where
         'a: 'b,
     {
@@ -183,7 +183,7 @@ impl<'a> ECSReference<'a> {
     /// any thread count.
     ///
     /// The system is the one that received this handle. Keyed commands
-    /// deferred through a handle no system received (such as
+    /// deferred through a handle that carries no system (such as
     /// [`ECSManager::world_ref`]) belong to the code outside systems and are
     /// applied before every system's commands.
     ///
@@ -217,6 +217,33 @@ impl<'a> ECSReference<'a> {
         match self.context {
             Some(ctx) => ctx.run,
             None => current_run_context(),
+        }
+    }
+
+    /// Identity of this world.
+    pub(crate) fn world_id(&self) -> WorldId {
+        self.manager.world
+    }
+
+    /// Context of the system that received this handle.
+    #[cfg(feature = "environment")]
+    pub(crate) fn system_context(&self) -> Option<&'a SystemContext<'a>> {
+        self.context
+    }
+
+    /// Returns access to the environment attached to this world.
+    ///
+    /// A [`Model`](crate::model::Model) attaches its environment; a world
+    /// without a model attaches one with [`ECSManager::attach_environment`].
+    ///
+    /// # Errors
+    /// [`EnvironmentError::NotAttached`](crate::environment::EnvironmentError::NotAttached)
+    /// if the world has no environment.
+    #[cfg(feature = "environment")]
+    pub fn env(&self) -> ECSResult<crate::environment::EnvView<'a>> {
+        match self.manager.environment.get() {
+            Some(environment) => Ok(environment.view(*self)),
+            None => Err(crate::environment::EnvironmentError::NotAttached.into()),
         }
     }
 
@@ -286,13 +313,11 @@ impl<'a> ECSReference<'a> {
         let Some(ctx) = self.context else {
             return Ok(());
         };
-        let Some((read, write)) = &ctx.declared else {
+        let Some(declared) = ctx.declared else {
             return Ok(());
         };
-        let allowed = match kind {
-            AccessKind::Write => write.try_has(component_id)?,
-            AccessKind::Read => write.try_has(component_id)? || read.try_has(component_id)?,
-        };
+        let allowed = declared.write.try_has(component_id)?
+            || (kind == AccessKind::Read && declared.read.try_has(component_id)?);
         if allowed {
             Ok(())
         } else {
@@ -343,7 +368,7 @@ impl<'a> ECSReference<'a> {
             // also on threads the system spawned.
             Some(c) if !issued_at.key.in_block() => ThreadPosition {
                 key: OrderKey::system_body(c.run.system_id, c.next_query()),
-                owner: issued_at.owner,
+                ..issued_at
             },
             _ => issued_at,
         };

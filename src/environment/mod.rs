@@ -1,71 +1,40 @@
-//! Simulation-wide typed parameter store.
+//! Simulation-wide typed values.
 //!
-//! The `environment` module provides [`Environment`]: a named, typed key-value
-//! store for parameters that are shared across all agents and systems in a
-//! simulation. It is the idiomatic equivalent of FLAME GPU's `Environment`
-//! object.
+//! An [`Environment`] holds named, typed values that all systems share, such as
+//! interest rates, world dimensions or policy parameters. The keys and their
+//! types are fixed when it is built; values change through
+//! [`EnvView::set`] in systems and [`Environment::set`] in code outside
+//! systems.
 //!
-//! ## Typical uses
+//! A system declares the keys it reads and writes
+//! ([`AccessSets::env_read`](crate::AccessSets::env_read),
+//! [`AccessSets::env_write`](crate::AccessSets::env_write)) and accesses them
+//! through [`ECSReference::env`](crate::ECSReference::env):
 //!
-//! - Interest rates, tax rates, reproduction probabilities
-//! - World dimensions, grid resolution, time-step size
-//! - Any scalar or small struct that every system needs to read
+//! ```
+//! # #[cfg(feature = "model")] {
+//! use syren::model::ModelBuilder;
+//! use syren::{AccessSets, FnSystem};
 //!
-//! ## Enabling
-//!
-//! Add `--features environment` to your `cargo` invocation. The module is a
-//! strict no-op (zero compile cost) when the feature is absent.
-//!
-//! ## Quick-start
-//!
-//! ```text
-//! use std::sync::Arc;
-//! use syren::environment::{Environment, EnvironmentBuilder, EnvironmentSystem};
-//! use syren::{AccessSets, Scheduler, Stage};
-//!
-//! // 1. Declare parameters.
-//! let env: Arc<Environment> = EnvironmentBuilder::new()
-//!     .register::<f32>("interest_rate", 0.05)
-//!     .register::<u32>("world_width", 100)
-//!     .build();
-//!
-//! // 2. Optionally wrap mutation logic as a schedulable system.
-//! let interest_sys = EnvironmentSystem::new(
-//!     42u16,
-//!     "CompoundInterest",
-//!     AccessSets::default(),
-//!     Arc::clone(&env),
-//!     |e, _ecs| {
-//!         let r: f32 = e.get("interest_rate")?;
-//!         e.set("interest_rate", r * 1.001)?;
-//!         Ok(())
-//!     },
-//! );
-//!
-//! // 3. Register with the scheduler.
-//! // scheduler.add_system(Stage::Update, Box::new(interest_sys));
+//! let mut builder = ModelBuilder::new();
+//! let rate = builder.register_environment("rate", 0.05_f64)?;
+//! let mut model = builder
+//!     .with_system(
+//!         FnSystem::new(1, "compound", AccessSets::default(), move |ecs| {
+//!             Ok(ecs.env()?.update(rate, |rate| *rate *= 2.0)?)
+//!         })
+//!         .writes_env(rate.channel_id()),
+//!     )
+//!     .build()?;
+//! model.tick()?;
+//! assert_eq!(model.environment().get::<f64>("rate")?, 0.1);
+//! # }
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! ## GPU uniform buffers
-//!
-//! When `--features gpu` is also active, any subset of `Pod` parameters can be
-//! packed into a `wgpu` uniform buffer:
-//!
-//! ```text
-//! use syren::environment::uniform::EnvUniformBuffer;
-//!
-//! let ubuf = EnvUniformBuffer::builder(Arc::clone(&env))
-//!     .include::<f32>("interest_rate")?
-//!     .include::<u32>("world_width")?
-//!     .build();
-//! ```
-//!
-//! ## Design notes
-//!
-//! * Schema is **frozen** after `EnvironmentBuilder::build()` - no new keys.
-//! * Values can be updated at any point via `Environment::set`.
-//! * Thread-safe: each key has its own `RwLock`.
-//! * Dirty tracking powers GPU upload without full buffer re-scan.
+//! Systems that access the same key run in the order of their ids when at least
+//! one of them writes it. Writes take effect immediately and are kept when the
+//! system or its stage fails.
 
 pub mod boundary;
 pub mod builder;
@@ -73,6 +42,7 @@ pub mod error;
 pub mod handle;
 pub mod store;
 pub mod system;
+pub mod view;
 
 #[cfg(feature = "gpu")]
 pub mod uniform;
@@ -81,8 +51,9 @@ pub use boundary::EnvironmentBoundary;
 pub use builder::EnvironmentBuilder;
 pub use error::{EnvironmentError, EnvironmentResult};
 pub use handle::EnvKey;
-pub use store::Environment;
+pub use store::{EnvRef, EnvValue, Environment};
 pub use system::EnvironmentSystem;
+pub use view::EnvView;
 
 #[cfg(feature = "gpu")]
 pub use uniform::{EnvPod, EnvUniformBuffer};

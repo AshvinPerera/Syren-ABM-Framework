@@ -7,9 +7,9 @@
 //!   boundary in between (the channel is finalised there);
 //! - an explicit [`Scheduler::add_ordering`] edge runs the dependency first,
 //!   also with a boundary in between;
-//! - two systems whose component access conflicts run in system-id order, in
-//!   different stages but without a forced boundary, unless an explicit
-//!   ordering already orders them the other way.
+//! - two systems whose access to components or environment keys conflicts run
+//!   in system-id order, in different stages but without a forced boundary,
+//!   unless an explicit ordering already orders them the other way.
 //!
 //! Stages are packed greedily; among the systems that are ready, those on
 //! the longest remaining dependency chain are considered first (ties by
@@ -136,6 +136,10 @@ impl Stage {
         or_signature_in_place(&mut self.aggregate_access.write, &access.write);
         self.aggregate_access.produces.or_in_place(&access.produces);
         self.aggregate_access.consumes.or_in_place(&access.consumes);
+        self.aggregate_access.env_read.or_in_place(&access.env_read);
+        self.aggregate_access
+            .env_write
+            .or_in_place(&access.env_write);
     }
 
     /// Returns true if this stage is a boundary marker.
@@ -315,13 +319,14 @@ impl Scheduler {
         self.set_seed(global_seed);
     }
 
-    /// Lets systems access components outside their declared
-    /// [`AccessSets`] (`false` by default).
+    /// Lets systems access components and environment values outside their
+    /// declared [`AccessSets`] (`false` by default).
     ///
-    /// By default every query a system issues, and every
-    /// `read_entity_component`, must stay within the system's declaration;
-    /// otherwise it returns
-    /// [`ExecutionError::UndeclaredAccess`](crate::ExecutionError::UndeclaredAccess).
+    /// By default every query a system issues, every
+    /// `read_entity_component`, and every access to an environment value must
+    /// stay within the system's declaration; otherwise it returns
+    /// [`ExecutionError::UndeclaredAccess`](crate::ExecutionError::UndeclaredAccess)
+    /// or `EnvironmentError::UndeclaredAccess`.
     /// The scheduler relies on declarations to keep conflicting systems out
     /// of one stage, so enabling this can turn the error into blocking or
     /// `BorrowConflict`s between concurrently running systems. Intended as a
@@ -480,10 +485,9 @@ impl Scheduler {
             // give no node a path to `a` that it did not have.
             let before_a = predecessors.ancestors(a);
             for b in (a + 1)..n {
-                if !access[a].component_conflict(access[b])
-                    || predecessors.has_edge(a, b)
-                    || before_a.contains(b)
-                {
+                let conflict =
+                    access[a].component_conflict(access[b]) || access[a].env_conflict(access[b]);
+                if !conflict || predecessors.has_edge(a, b) || before_a.contains(b) {
                     continue;
                 }
                 edges[a].push(DependencyEdge { to: b });
@@ -1008,13 +1012,13 @@ impl Scheduler {
                             tick,
                             system_id: id,
                         };
-                        let declared = (!self.allow_undeclared_access)
-                            .then(|| (sys.access().read, sys.access().write));
+                        let declared = (!self.allow_undeclared_access).then(|| sys.access());
                         let context = SystemContext::new(
                             activation,
                             run_context,
                             declared,
                             stage_run.owner(member),
+                            ecs.world_id(),
                         );
                         with_run_context(run_context, || {
                             with_activation_context(activation, || {
@@ -1031,12 +1035,11 @@ impl Scheduler {
                             .par_iter()
                             .enumerate()
                             .map(|(member, &i)| run_one(member, i))
-                            .collect::<Vec<_>>()
-                            .into_iter()
-                            // Stage members are sorted by system id, so the
-                            // first error is the lowest id's.
-                            .find(Result::is_err)
-                            .unwrap_or(Ok(())),
+                            .map(|result| result.err())
+                            .enumerate()
+                            .filter_map(|(member, error)| Some((member, error?)))
+                            .min_by_key(|&(member, _)| self.systems[indices[member]].id())
+                            .map_or(Ok(()), |(_, error)| Err(error)),
                     };
                     // Rayon waits for the other systems of the stage before
                     // it propagates a panic, so nothing is still deferring

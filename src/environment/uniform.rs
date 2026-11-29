@@ -264,11 +264,6 @@ impl GPUResource for EnvUniformBuffer {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             });
         self.gpu_buf = Some(buf);
-        // Clear dirty tracking for all channels owned by this buffer so that
-        // any marks created before GPU initialisation don't trigger a
-        // redundant upload on the first tick.
-        let owned: Vec<ChannelID> = self.packers.iter().map(|p| p.channel_id).collect();
-        self.env.clear_dirty_for_channels(&owned)?;
         self.cpu_dirty = false;
         Ok(())
     }

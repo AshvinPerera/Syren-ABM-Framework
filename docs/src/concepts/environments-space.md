@@ -9,20 +9,14 @@ a price index, a policy rate, or an audit record. Values are keyed by name and
 type. Register a key up front to get a typed handle ([`EnvKey`]):
 
 ```rust,ignore
-let key = builder.register_environment::<Prices>("prices", Prices::default())?;
+let prices = builder.register_environment("prices", Prices::default())?;
 ```
 
-Each environment key owns a **channel**, so a system that reads an environment
-value is automatically ordered after the systems that write it (see
-[scheduling](scheduling.md)). Reads and writes go through the environment store
-by name and type:
-
-```rust,ignore
-let prices: Prices = model.environment().get::<Prices>("prices")?;
-```
-
-Because the environment is a boundary, writes made during a parallel stage are
-finalised deterministically at the stage edge. See [use environment
+A system declares the keys it reads and writes and accesses them through
+`ecs.env()?`; an undeclared access is an error. Systems that access the same key
+run in system-id order when at least one of them writes it (see
+[scheduling](scheduling.md)). Writes take effect immediately and are kept when the
+stage fails, like writes to components. See [use environment
 values](../how-to/environment.md).
 
 ## Space

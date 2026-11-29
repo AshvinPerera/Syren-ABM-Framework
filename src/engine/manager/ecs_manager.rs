@@ -60,12 +60,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use parking_lot::RwLock as ResourceLock;
+use smallvec::SmallVec;
 
 use super::command_stage::{CommandKey, CommandStage, StageRun};
 use super::data::ECSData;
 use super::ecs_reference::ECSReference;
 use super::phase::{PhaseRead, PhaseWrite};
-use crate::engine::activation::{reset_outside_position, Owner};
+use crate::engine::activation::{reset_outside_position, Owner, WorldId};
 use crate::engine::borrow::BorrowTracker;
 use crate::engine::boundary::{BoundaryChannelProfile, BoundaryContext, BoundaryResource};
 use crate::engine::commands::{Command, CommandEvents};
@@ -99,6 +100,19 @@ impl BoundaryRegistry {
             slots: Vec::new(),
             channel_owner: HashMap::new(),
         }
+    }
+
+    /// Resources that own at least one of `channels`, in registration order.
+    fn owners(&self, channels: &[ChannelID]) -> SmallVec<[BoundarySlot; 4]> {
+        let mut ids: SmallVec<[BoundaryID; 8]> = channels
+            .iter()
+            .filter_map(|channel| self.channel_owner.get(channel).copied())
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids.iter()
+            .map(|&id| Arc::clone(&self.slots[id as usize]))
+            .collect()
     }
 }
 
@@ -160,6 +174,12 @@ pub struct ECSManager {
     /// hold a per-resource read guard rather than blocking the whole
     /// registry.
     pub(super) boundary_resources: Mutex<BoundaryRegistry>,
+
+    /// Identity of this world.
+    pub(super) world: WorldId,
+    /// Environment returned by [`ECSReference::env`].
+    #[cfg(feature = "environment")]
+    pub(super) environment: std::sync::OnceLock<Arc<crate::environment::Environment>>,
 }
 
 // SAFETY: `ECSManager` is `Sync` because:
@@ -193,6 +213,9 @@ impl ECSManager {
             pending: Mutex::new(Vec::new()),
             registry,
             boundary_resources: Mutex::new(BoundaryRegistry::new()),
+            world: WorldId::unique(),
+            #[cfg(feature = "environment")]
+            environment: std::sync::OnceLock::new(),
         }
     }
 
@@ -206,19 +229,7 @@ impl ECSManager {
         shards: crate::engine::entity::EntityShards,
         registry: Arc<RwLock<ComponentRegistry>>,
     ) -> Self {
-        let data = ECSData::new(shards, registry.clone());
-        Self {
-            inner: UnsafeCell::new(data),
-            phase: RwLock::new(()),
-            borrows: BorrowTracker::new(),
-            active_iters: AtomicUsize::new(0),
-            deferred: WorkerSlots::new(),
-            shared: Mutex::new(CommandStage::default()),
-            stage_runs: Mutex::new(Vec::new()),
-            pending: Mutex::new(Vec::new()),
-            registry,
-            boundary_resources: Mutex::new(BoundaryRegistry::new()),
-        }
+        Self::new(ECSData::new(shards, registry))
     }
 
     /// Returns a clone of the instance-owned component registry.
@@ -242,6 +253,25 @@ impl ECSManager {
             manager: self,
             context: None,
         }
+    }
+
+    /// Makes `environment` the environment of this world, which systems access
+    /// through [`ECSReference::env`].
+    ///
+    /// # Errors
+    /// [`EnvironmentError::AlreadyAttached`](crate::environment::EnvironmentError::AlreadyAttached)
+    /// if this world has another environment or the environment belongs to
+    /// another world.
+    #[cfg(feature = "environment")]
+    pub fn attach_environment(
+        &self,
+        environment: Arc<crate::environment::Environment>,
+    ) -> ECSResult<()> {
+        let current = self.environment.get_or_init(|| Arc::clone(&environment));
+        if !Arc::ptr_eq(current, &environment) {
+            return Err(crate::environment::EnvironmentError::AlreadyAttached.into());
+        }
+        Ok(environment.attach_to(self.world)?)
     }
 
     /// Runs the given scheduler for one full tick.
@@ -540,30 +570,19 @@ impl ECSManager {
         }
         let _span = crate::span!("Boundary::finalise", channels = channels.len());
 
-        // Collect the unique set of resources whose owned channels
-        // intersect `channels`, preserving registration order.
-        let (slots, channel_owner) = {
-            let guard = self.boundary_resources.lock().map_err(|_| {
+        let targets = self
+            .boundary_resources
+            .lock()
+            .map_err(|_| {
                 ECSError::from(ExecutionError::LockPoisoned {
                     what: "boundary_resources (finalise)",
                 })
-            })?;
-            (guard.slots.clone(), guard.channel_owner.clone())
-        };
-
-        let mut targets: Vec<BoundaryID> = Vec::new();
-        for &cid in channels {
-            if let Some(&id) = channel_owner.get(&cid) {
-                if !targets.contains(&id) {
-                    targets.push(id);
-                }
-            }
-        }
-        targets.sort_unstable();
+            })?
+            .owners(channels);
 
         self.with_boundary_context(profiles, |ctx| {
-            for id in targets {
-                slots[id as usize].write().finalise(ctx, channels)?;
+            for slot in &targets {
+                slot.write().finalise(ctx, channels)?;
             }
             Ok(())
         })

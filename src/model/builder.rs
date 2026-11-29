@@ -13,7 +13,7 @@ use crate::engine::scheduler::Scheduler;
 use crate::engine::systems::System;
 use crate::engine::types::BoundaryID;
 use crate::engine::types::ChannelID;
-use crate::environment::{EnvKey, EnvironmentBoundary, EnvironmentBuilder};
+use crate::environment::{EnvKey, EnvValue, EnvironmentBoundary, EnvironmentBuilder};
 
 #[cfg(feature = "messaging_gpu")]
 use crate::engine::types::GPUResourceID;
@@ -57,7 +57,7 @@ pub struct ModelBuilder {
     seed: u64,
     sub_schedulers: Vec<SubScheduler>,
     nested_models: Vec<NestedModel>,
-    environment_builder: Option<EnvironmentBuilder>,
+    environment_builder: EnvironmentBuilder,
     agents: AgentRegistry,
     pending_agent_populations: Vec<PendingAgentPopulation>,
     #[cfg(feature = "messaging")]
@@ -122,7 +122,7 @@ impl ModelBuilder {
             seed: 0,
             sub_schedulers: Vec::new(),
             nested_models: Vec::new(),
-            environment_builder: None,
+            environment_builder: EnvironmentBuilder::new(),
             agents: AgentRegistry::new(),
             pending_agent_populations: Vec::new(),
             #[cfg(feature = "messaging")]
@@ -144,10 +144,15 @@ impl ModelBuilder {
         self
     }
 
-    /// Supplies an environment builder.
-    pub fn with_environment(mut self, environment_builder: EnvironmentBuilder) -> Self {
-        self.environment_builder = Some(environment_builder);
-        self
+    /// Adds the keys of an environment builder to the model's environment.
+    /// The defaults of `environment` replace those of keys that are already
+    /// registered.
+    ///
+    /// # Errors
+    /// [`ModelError::Environment`] if a key is registered with another type.
+    pub fn with_environment(mut self, environment: EnvironmentBuilder) -> Result<Self, ModelError> {
+        self.environment_builder.merge(environment)?;
+        Ok(self)
     }
 
     /// Sets the global RNG seed for the model.
@@ -168,20 +173,25 @@ impl ModelBuilder {
         self.model_boundaries.id_of(ModelBoundaryKind::Environment)
     }
 
-    /// Registers an environment key and returns its typed scheduler handle.
+    /// Registers an environment key and returns its typed handle.
+    ///
+    /// Registering a key again with the same type returns the same handle and
+    /// replaces the default value.
+    ///
+    /// # Errors
+    /// [`ModelError::Environment`] if the key is empty or registered with
+    /// another type; the registered keys stay as they are.
     pub fn register_environment<T>(
         &mut self,
         key: &'static str,
         default: T,
     ) -> Result<EnvKey<T>, ModelError>
     where
-        T: std::any::Any + Clone + Send + Sync + 'static,
+        T: EnvValue,
     {
-        let channel_id = self.channel_allocator.alloc()?;
-        let builder = self.environment_builder.take().unwrap_or_default();
-        self.environment_builder =
-            Some(builder.register_with_channel::<T>(key, default, channel_id)?);
-        Ok(EnvKey::new(key, channel_id))
+        self.environment_builder
+            .register_key(key, default, &mut self.channel_allocator)
+            .map_err(ModelError::from)
     }
 
     /// Adds a root scheduler system.
@@ -499,7 +509,6 @@ impl ModelBuilder {
 
         let environment = self
             .environment_builder
-            .unwrap_or_default()
             .build_with_allocator(&mut self.channel_allocator)?;
         let environment_channels: HashSet<ChannelID> =
             environment.all_channel_ids().into_iter().collect();
@@ -531,6 +540,7 @@ impl ModelBuilder {
         )?;
 
         let ecs = ECSManager::with_registry(shards, registry);
+        ecs.attach_environment(Arc::clone(&environment))?;
 
         #[cfg(feature = "messaging_gpu")]
         {
@@ -698,7 +708,6 @@ mod tests {
     use crate::agents::AgentTemplate;
     use crate::engine::component::ComponentRegistry;
     use crate::engine::systems::{AccessSets, FnSystem};
-    use crate::environment::EnvironmentBoundary;
     use crate::model::ModelError;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
@@ -1140,30 +1149,28 @@ mod tests {
     #[test]
     fn sub_env_writer_is_visible_to_root_reader() {
         let mut builder = ModelBuilder::new();
-        let env_id = builder.environment_boundary_id();
         let key = builder
             .register_environment::<u32>("counter", 0u32)
             .unwrap();
 
         let mut write_access = AccessSets::default();
         write_access.produces.insert(key.channel_id());
+        write_access.env_write.insert(key.channel_id());
         let mut sub = SubScheduler::new("sub");
         sub.scheduler_mut()
             .add_system(FnSystem::new(0, "write_env", write_access, move |ecs| {
-                let boundary = ecs.boundary::<EnvironmentBoundary>(env_id)?;
-                boundary.environment().set(key.name(), 7u32)?;
-                Ok(())
+                Ok(ecs.env()?.set(key, 7)?)
             }));
 
         let seen = Arc::new(Mutex::new(0u32));
         let seen_root = Arc::clone(&seen);
         let mut read_access = AccessSets::default();
         read_access.consumes.insert(key.channel_id());
+        read_access.env_read.insert(key.channel_id());
         let mut model = builder
             .with_sub_scheduler(sub)
             .with_system(FnSystem::new(1, "read_env", read_access, move |ecs| {
-                let boundary = ecs.boundary::<EnvironmentBoundary>(env_id)?;
-                *seen_root.lock().unwrap() = boundary.environment().get::<u32>(key.name())?;
+                *seen_root.lock().unwrap() = ecs.env()?.get(key)?;
                 Ok(())
             }))
             .build()

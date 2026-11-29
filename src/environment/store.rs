@@ -1,453 +1,409 @@
-//! The central simulation-wide parameter store.
+//! Storage of environment values.
 //!
-//! ## Design
+//! Every value has a *slot*, whose index an [`EnvKey`] carries. Values of
+//! primitive types (`bool`, the integers up to 64 bits, `f32`, `f64`) live in
+//! one atomic word; other values are `Arc` snapshots that a write replaces.
+//! User code (`Clone` and `Drop` of a value) never runs while a lock is held.
 //!
-//! [`Environment`] is a frozen, typed key-value store that holds simulation-wide
-//! parameters shared across all agents and systems. Its schema (the set of
-//! registered keys and their types) is fixed at construction time by
-//! [`EnvironmentBuilder`](super::builder::EnvironmentBuilder) and cannot be
-//! extended afterwards. Individual values may be updated via [`Environment::set`]
-//! at any point in the simulation.
-//!
-//! ## Schema immutability
-//!
-//! The schema is frozen by construction: [`Environment`] exposes no method to
-//! add new keys. After [`crate::environment::EnvironmentBuilder::build`] returns, only existing
-//! keys may be read or written. Calling [`Environment::set`] with an
-//! unregistered key returns [`EnvironmentError::KeyNotFound`].
-//!
-//! ## Thread safety
-//!
-//! Each entry is protected by its own [`RwLock`], so concurrent readers are
-//! never blocked by one another. Only a write on the *same key* requires
-//! exclusive access.
-//!
-//! ## Access pattern
-//!
-//! [`Environment::get`] performs a string-keyed map lookup, a lock
-//! acquisition, and a clone. That is cheap once per system invocation but not
-//! per agent: read the parameters you need into locals **before** entering a
-//! `for_each`, not inside the per-agent closure.
-//!
-//! ## Dirty tracking
-//!
-//! Every successful call to [`set`](Environment::set) inserts the entry's
-//! [`ChannelID`] into a shared
-//! `dirty_channels` set. Using a [`HashSet`] ensures repeated mutations of the
-//! same key do not cause unbounded growth. The dirty set is consumed by
-//! [`EnvironmentBoundary`](super::boundary::EnvironmentBoundary) at the end of
-//! each tick to coordinate GPU uniform uploads and scheduler dependencies.
+//! Each slot counts its writes. A consumer that keeps a copy of a value, such
+//! as a GPU uniform, compares the count with the one it last saw.
 
 use std::any::{Any, TypeId};
-use std::collections::{HashMap, HashSet};
-use std::sync::RwLock;
+use std::collections::HashMap;
+use std::ops::Deref;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
+use parking_lot::RwLock;
+
+use crate::engine::activation::{current_position, Scope, WorldId};
+use crate::engine::manager::ECSReference;
 use crate::engine::types::ChannelID;
 
 use super::error::{EnvironmentError, EnvironmentResult};
 use super::handle::EnvKey;
+use super::view::EnvView;
 
-// -----------------------------------------------------------------------------
-// Internal storage entry
-// -----------------------------------------------------------------------------
+/// Types an environment can hold.
+pub trait EnvValue: Any + Clone + Send + Sync {}
 
-/// One registered parameter slot.
-///
-/// The `channel_id` is immutable from registration onwards and lives outside
-/// the [`RwLock`] so that [`channel_of`](Environment::channel_of) and
-/// [`env_key`](Environment::env_key) never block on writers of the value.
-/// Only the mutable parts (the boxed value and its runtime type metadata) live
-/// inside the lock.
-struct EntrySlot {
-    /// Scheduling channel assigned to this key at build time. Immutable.
-    channel_id: ChannelID,
-    /// Mutable value plus its runtime type metadata, behind an `RwLock` so
-    /// concurrent readers do not block one another.
-    value: RwLock<EntryValue>,
+impl<T: Any + Clone + Send + Sync> EnvValue for T {}
+
+/// Identity of one environment; keys carry it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EnvironmentId(u64);
+
+impl EnvironmentId {
+    pub(super) fn unique() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
 }
 
-/// Mutable contents of an [`EntrySlot`].
-struct EntryValue {
-    /// The type-erased value.
-    value: Box<dyn Any + Send + Sync>,
-    /// The concrete [`TypeId`] of the value, used for runtime type checking.
+/// Conversion of the primitive types to and from one word.
+macro_rules! scalars {
+    ($($scalar:ty: $to:expr, $from:expr;)*) => {
+        /// The bits of `value` if `T` is a primitive type.
+        #[inline]
+        fn scalar_to_bits<T: Any>(value: &T) -> Option<u64> {
+            let value: &dyn Any = value;
+            $(if let Some(value) = value.downcast_ref::<$scalar>() {
+                let convert: fn($scalar) -> u64 = $to;
+                return Some(convert(*value));
+            })*
+            None
+        }
+
+        /// The value of primitive type `T` with the given bits.
+        #[inline]
+        fn scalar_from_bits<T: Any + Clone>(bits: u64) -> Option<T> {
+            $(if TypeId::of::<T>() == TypeId::of::<$scalar>() {
+                let convert: fn(u64) -> $scalar = $from;
+                return (&convert(bits) as &dyn Any).downcast_ref::<T>().cloned();
+            })*
+            None
+        }
+    };
+}
+
+scalars! {
+    f32: |v| u64::from(v.to_bits()), |b| f32::from_bits(b as u32);
+    f64: f64::to_bits, f64::from_bits;
+    u8: u64::from, |b| b as u8;
+    u16: u64::from, |b| b as u16;
+    u32: u64::from, |b| b as u32;
+    u64: |v| v, |b| b;
+    usize: |v| v as u64, |b| b as usize;
+    i8: |v| v as u64, |b| b as i8;
+    i16: |v| v as u64, |b| b as i16;
+    i32: |v| v as u64, |b| b as i32;
+    i64: |v| v as u64, |b| b as i64;
+    bool: u64::from, |b| b != 0;
+}
+
+/// Current value of a slot.
+enum SlotValue {
+    /// A primitive value.
+    Scalar(AtomicU64),
+    /// Any other value.
+    Shared(RwLock<Arc<dyn Any + Send + Sync>>),
+}
+
+impl SlotValue {
+    fn new<T: EnvValue>(value: T) -> Self {
+        match scalar_to_bits(&value) {
+            Some(bits) => Self::Scalar(AtomicU64::new(bits)),
+            None => Self::Shared(RwLock::new(Arc::new(value))),
+        }
+    }
+}
+
+/// One registered key with its value.
+pub(super) struct EntrySlot {
+    pub(super) name: String,
+    pub(super) channel: ChannelID,
     type_id: TypeId,
-    /// Human-readable type name, used in error messages.
     type_name: &'static str,
+    value: SlotValue,
+    /// Number of writes.
+    version: AtomicU64,
 }
 
-// -----------------------------------------------------------------------------
-// Environment
-// -----------------------------------------------------------------------------
+impl EntrySlot {
+    /// Slot without a channel; the builder assigns one.
+    pub(super) fn new<T: EnvValue>(name: String, default: T) -> Self {
+        Self {
+            name,
+            channel: ChannelID::MAX,
+            type_id: TypeId::of::<T>(),
+            type_name: std::any::type_name::<T>(),
+            value: SlotValue::new(default),
+            version: AtomicU64::new(0),
+        }
+    }
+
+    pub(super) fn check_type<T: EnvValue>(&self) -> EnvironmentResult<()> {
+        if self.type_id == TypeId::of::<T>() {
+            Ok(())
+        } else {
+            Err(self.type_mismatch(std::any::type_name::<T>()))
+        }
+    }
+
+    /// Checks that `other` holds a value of the same type.
+    #[cfg(feature = "model")]
+    pub(super) fn check_same_type(&self, other: &Self) -> EnvironmentResult<()> {
+        if self.type_id == other.type_id {
+            Ok(())
+        } else {
+            Err(self.type_mismatch(other.type_name))
+        }
+    }
+
+    #[cold]
+    fn type_mismatch(&self, actual: &'static str) -> EnvironmentError {
+        EnvironmentError::TypeMismatch {
+            key: self.name.clone(),
+            expected: self.type_name,
+            actual,
+        }
+    }
+
+    /// Takes over the value of `other`, which has the same type.
+    pub(super) fn replace_default(&mut self, other: Self) {
+        self.value = other.value;
+    }
+
+    /// `T` must be the type of the slot.
+    #[inline]
+    fn get<T: EnvValue>(&self) -> EnvironmentResult<T> {
+        self.read().map(EnvRef::into_value)
+    }
+
+    /// `T` must be the type of the slot.
+    #[inline]
+    fn read<T: EnvValue>(&self) -> EnvironmentResult<EnvRef<T>> {
+        let snapshot = match &self.value {
+            SlotValue::Scalar(bits) => {
+                scalar_from_bits(bits.load(Ordering::Acquire)).map(EnvRef::Value)
+            }
+            SlotValue::Shared(value) => {
+                let value = Arc::clone(&value.read());
+                value.downcast::<T>().ok().map(EnvRef::Shared)
+            }
+        };
+        snapshot.ok_or_else(|| self.type_mismatch(std::any::type_name::<T>()))
+    }
+
+    /// `T` must be the type of the slot.
+    fn set<T: EnvValue>(&self, value: T) {
+        match &self.value {
+            SlotValue::Scalar(bits) => {
+                if let Some(new) = scalar_to_bits(&value) {
+                    bits.store(new, Ordering::Release);
+                }
+            }
+            SlotValue::Shared(current) => {
+                let mut value: Arc<dyn Any + Send + Sync> = Arc::new(value);
+                // The old value is dropped after the lock is released.
+                std::mem::swap(&mut *current.write(), &mut value);
+            }
+        }
+        self.version.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// A value read from the environment.
+///
+/// It is the value at the time of the read: later writes do not change it, and
+/// holding it blocks no writer.
+pub enum EnvRef<T> {
+    /// A copy of a primitive value.
+    Value(T),
+    /// A shared snapshot.
+    Shared(Arc<T>),
+}
+
+impl<T: Clone> EnvRef<T> {
+    /// The value itself, cloned if it is shared.
+    #[inline]
+    pub fn into_value(self) -> T {
+        match self {
+            Self::Value(value) => value,
+            Self::Shared(value) => Arc::unwrap_or_clone(value),
+        }
+    }
+}
+
+impl<T> Deref for EnvRef<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &T {
+        match self {
+            Self::Value(value) => value,
+            Self::Shared(value) => value,
+        }
+    }
+}
+
+impl<T: std::fmt::Debug> std::fmt::Debug for EnvRef<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        (**self).fmt(f)
+    }
+}
 
 /// The central simulation-wide parameter store.
 ///
-/// Parameters are typed key-value pairs whose schema is fixed after
-/// [`EnvironmentBuilder::build`](super::builder::EnvironmentBuilder::build) is
-/// called. Values can be read with [`get`](Self::get) and written with
-/// [`set`](Self::set) at any time.
+/// The set of keys and their types is fixed when the environment is built;
+/// values can change at any time. Writes take effect immediately.
 ///
-/// # Schema immutability
-///
-/// The schema is frozen by construction: `Environment` exposes no method to
-/// insert new keys. Immutability is enforced by the absence of any insertion
-/// API rather than by a runtime flag. Calling [`set`](Self::set) with an
-/// unregistered key returns [`EnvironmentError::KeyNotFound`].
-///
-/// # Thread safety
-///
-/// Internally, each value is protected by an individual [`RwLock`]. Concurrent
-/// reads on distinct keys (or the same key) never block one another. A write on
-/// key `k` is exclusive only to that key.
-///
-/// # Dirty tracking
-///
-/// Every successful call to [`set`](Self::set) inserts the key's
-/// [`ChannelID`] into a shared `dirty_channels` set. This set is drained by
-/// [`EnvironmentBoundary`](super::boundary::EnvironmentBoundary) each tick to
-/// coordinate GPU uniform uploads and system scheduling.
+/// Systems read and write values through an [`EnvView`], which checks the
+/// access they declared; see [`ECSReference::env`]. The methods of this type
+/// that take the name of a key are for code outside systems: they return
+/// [`EnvironmentError::UseEnvView`] inside a system of the world the
+/// environment is attached to.
 pub struct Environment {
-    /// Per-entry storage, keyed by parameter name.
-    ///
-    /// Schema is frozen at construction - no new entries are ever inserted after
-    /// [`EnvironmentBuilder::build`] returns. Each [`EntrySlot`] holds an
-    /// immutable [`ChannelID`] outside any lock, so name-to-channel queries
-    /// never contend with value writers.
-    entries: HashMap<String, EntrySlot>,
-
-    /// Channel IDs whose values have changed since the last tick.
-    ///
-    /// Uses a [`HashSet`] so repeated mutations of the same key do not cause
-    /// unbounded growth.
-    dirty_channels: RwLock<HashSet<ChannelID>>,
+    id: EnvironmentId,
+    slots: Vec<EntrySlot>,
+    index: HashMap<String, u32>,
+    /// The world the environment is attached to.
+    world: OnceLock<WorldId>,
 }
 
-// Verify the compiler agrees Environment is Send + Sync.
-// If a non-Send/Sync field is ever added, this will fail at compile time.
-const _: fn() = || {
-    fn assert_send_sync<T: Send + Sync>() {}
-    assert_send_sync::<Environment>();
-};
-
 impl Environment {
-    /// Constructs an [`Environment`] from a pre-validated schema.
-    ///
-    /// `channel_ids` must be the same length as `schema` and in the same order.
-    /// Each element is the [`ChannelID`] assigned to the corresponding schema
-    /// entry by the [`ChannelAllocator`](crate::engine::channel_allocator::ChannelAllocator)
-    /// used during the build.
-    ///
-    /// Called exclusively by
-    /// [`EnvironmentBuilder::build`](super::builder::EnvironmentBuilder::build)
-    /// and
-    /// [`EnvironmentBuilder::build_with_allocator`](super::builder::EnvironmentBuilder::build_with_allocator);
-    /// not part of the public API.
-    pub(super) fn from_schema(
-        schema: Vec<(String, Box<dyn Any + Send + Sync>, TypeId, &'static str)>,
-        channel_ids: Vec<ChannelID>,
-    ) -> Self {
-        debug_assert_eq!(
-            schema.len(),
-            channel_ids.len(),
-            "schema and channel_ids must be the same length"
-        );
-
-        let mut entries = HashMap::with_capacity(schema.len());
-        for ((key, value, type_id, type_name), channel_id) in schema.into_iter().zip(channel_ids) {
-            entries.insert(
-                key,
-                EntrySlot {
-                    channel_id,
-                    value: RwLock::new(EntryValue {
-                        value,
-                        type_id,
-                        type_name,
-                    }),
-                },
-            );
-        }
+    /// Called by the builder; the names of `slots` are distinct.
+    pub(super) fn new(id: EnvironmentId, slots: Vec<EntrySlot>) -> Self {
+        let index = slots
+            .iter()
+            .enumerate()
+            .map(|(i, slot)| (slot.name.clone(), i as u32))
+            .collect();
         Self {
-            entries,
-            dirty_channels: RwLock::new(HashSet::new()),
+            id,
+            slots,
+            index,
+            world: OnceLock::new(),
         }
     }
 
-    /// Returns the number of registered parameters.
+    /// Records that systems of `world` use this environment.
+    pub(crate) fn attach_to(&self, world: WorldId) -> EnvironmentResult<()> {
+        if *self.world.get_or_init(|| world) == world {
+            Ok(())
+        } else {
+            Err(EnvironmentError::AlreadyAttached)
+        }
+    }
+
+    /// Returns the number of registered keys.
     #[inline]
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.slots.len()
     }
 
-    /// Returns `true` if no parameters have been registered.
+    /// Returns `true` if no keys are registered.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.slots.is_empty()
     }
 
-    /// Returns `true` if a parameter with the given key exists.
+    /// Returns `true` if a key with the given name exists.
     #[inline]
     pub fn contains_key(&self, key: &str) -> bool {
-        self.entries.contains_key(key)
+        self.index.contains_key(key)
     }
 
-    /// Returns the [`ChannelID`] assigned to `key`, or `None` if the key is
-    /// not registered.
-    ///
-    /// Use this to obtain the ID needed for
-    /// [`AccessSets::produces`](crate::AccessSets::produces) /
-    /// [`AccessSets::consumes`](crate::AccessSets::consumes) declarations, or
-    /// to construct an [`EnvKey`] for a key that was registered with a
-    /// runtime-owned name.
-    ///
-    /// Lock-free: the channel ID lives outside the per-entry [`RwLock`], so
-    /// this never blocks on a concurrent value writer.
+    /// Returns the scheduler channel of `key`, or `None` if the key is not
+    /// registered.
     #[inline]
     pub fn channel_of(&self, key: &str) -> Option<ChannelID> {
-        self.entries.get(key).map(|slot| slot.channel_id)
+        self.slot_by_name(key).ok().map(|slot| slot.channel)
     }
 
-    /// Returns every [`ChannelID`] owned by this environment, sorted in
-    /// ascending order.
-    ///
-    /// Used by [`EnvironmentBoundary`](super::boundary::EnvironmentBoundary)
-    /// to declare its set of owned channels to the engine so that
-    /// `finalise` is dispatched only when one of them appears in a boundary
-    /// stage.
+    /// Returns the channels of all keys, in ascending order.
     pub fn all_channel_ids(&self) -> Vec<ChannelID> {
-        let mut ids: Vec<ChannelID> = self.entries.values().map(|s| s.channel_id).collect();
+        let mut ids: Vec<ChannelID> = self.slots.iter().map(|slot| slot.channel).collect();
         ids.sort_unstable();
         ids
     }
 
-    /// Returns a typed handle for `key`, or `None` if the key is not
-    /// registered.
-    ///
-    /// `key` must be a `&'static str` (a string literal) because [`EnvKey`]
-    /// stores it as `&'static str` for zero-allocation access inside
-    /// [`set`](Self::set) / [`get`](Self::get) call sites.
-    ///
-    /// The type parameter `T` is a compile-time marker only. It does **not**
-    /// verify that `T` matches the registered type of the key; that check
-    /// happens at runtime inside [`get`](Self::get) and [`set`](Self::set).
-    ///
-    /// Returns `None` if no key with that name was registered.
-    #[inline]
-    pub fn env_key<T: Any + Clone + Send + Sync>(&self, key: &'static str) -> Option<EnvKey<T>> {
-        let channel_id = self.channel_of(key)?;
-        Some(EnvKey::new(key, channel_id))
-    }
-
-    /// Reads a typed value from the environment.
+    /// Returns a typed handle of `key`.
     ///
     /// # Errors
-    ///
-    /// - [`EnvironmentError::KeyNotFound`] - the key was never registered.
-    /// - [`EnvironmentError::TypeMismatch`] - the key exists but was registered
-    ///   with a different type.
-    ///
-    /// - [`EnvironmentError::LockPoisoned`] - the internal [`RwLock`] was
-    ///   poisoned by a panic while held.
-    pub fn get<T: Any + Clone + Send + Sync>(&self, key: &str) -> EnvironmentResult<T> {
-        let slot = self
-            .entries
+    /// - [`EnvironmentError::KeyNotFound`] if no such key is registered.
+    /// - [`EnvironmentError::TypeMismatch`] if the key has another type.
+    pub fn env_key<T: EnvValue>(&self, key: &'static str) -> EnvironmentResult<EnvKey<T>> {
+        let slot = *self
+            .index
             .get(key)
             .ok_or_else(|| EnvironmentError::KeyNotFound(key.to_owned()))?;
+        let entry = &self.slots[slot as usize];
+        entry.check_type::<T>()?;
+        Ok(EnvKey::new(self.id, slot, entry.channel, key))
+    }
 
-        let entry = slot
-            .value
-            .read()
-            .map_err(|_| EnvironmentError::LockPoisoned {
-                what: "environment entry",
-            })?;
+    /// Returns the view through which a system that received `ecs` accesses
+    /// this environment.
+    ///
+    /// Use [`ECSReference::env`] for the environment attached to the world.
+    pub fn view<'a>(&'a self, ecs: ECSReference<'a>) -> EnvView<'a> {
+        EnvView::new(self, ecs.system_context())
+    }
 
-        let requested_type_id = TypeId::of::<T>();
-        if entry.type_id != requested_type_id {
-            return Err(EnvironmentError::TypeMismatch {
+    /// Reads the value of `key` in code outside systems.
+    ///
+    /// # Errors
+    /// - [`EnvironmentError::KeyNotFound`] if no such key is registered.
+    /// - [`EnvironmentError::TypeMismatch`] if the key has another type.
+    /// - [`EnvironmentError::UseEnvView`] inside a system of the world this
+    ///   environment is attached to.
+    ///
+    /// A call from a task or thread that such a system started itself is not
+    /// detected.
+    pub fn get<T: EnvValue>(&self, key: &str) -> EnvironmentResult<T> {
+        let slot = self.slot_for_host::<T>(key)?;
+        slot.get()
+    }
+
+    /// Writes the value of `key` in code outside systems.
+    ///
+    /// # Errors
+    /// See [`get`](Self::get).
+    pub fn set<T: EnvValue>(&self, key: &str, value: T) -> EnvironmentResult<()> {
+        self.slot_for_host::<T>(key)?.set(value);
+        Ok(())
+    }
+
+    fn slot_by_name(&self, key: &str) -> EnvironmentResult<&EntrySlot> {
+        match self.index.get(key) {
+            Some(&slot) => Ok(&self.slots[slot as usize]),
+            None => Err(EnvironmentError::KeyNotFound(key.to_owned())),
+        }
+    }
+
+    fn slot_for_host<T: EnvValue>(&self, key: &str) -> EnvironmentResult<&EntrySlot> {
+        let slot = self.slot_by_name(key)?;
+        slot.check_type::<T>()?;
+        let position = current_position();
+        if position.key.scope() != Scope::OUTSIDE && self.world.get() == Some(&position.world) {
+            return Err(EnvironmentError::UseEnvView {
                 key: key.to_owned(),
-                expected: entry.type_name,
-                actual: std::any::type_name::<T>(),
             });
         }
-
-        // SAFETY: we just verified TypeId equality.
-        let value = entry
-            .value
-            .downcast_ref::<T>()
-            .expect("TypeId matched but downcast failed - this is a bug");
-
-        Ok(value.clone())
+        Ok(slot)
     }
 
-    /// Writes a typed value to the environment and marks the key's channel
-    /// dirty.
-    ///
-    /// The [`ChannelID`] inserted into the dirty set is the one assigned at
-    /// build time. This allows [`EnvironmentBoundary`](super::boundary::EnvironmentBoundary)
-    /// to correlate dirty entries with scheduler channels without any string
-    /// comparisons.
-    ///
-    /// # Errors
-    ///
-    /// - [`EnvironmentError::KeyNotFound`] - the key was never registered.
-    /// - [`EnvironmentError::TypeMismatch`] - the key exists but was registered
-    ///   with a different type.
-    ///
-    /// - [`EnvironmentError::LockPoisoned`] - an internal [`RwLock`] was
-    ///   poisoned by a panic while held.
-    pub fn set<T: Any + Clone + Send + Sync>(&self, key: &str, value: T) -> EnvironmentResult<()> {
-        let slot = self
-            .entries
-            .get(key)
-            .ok_or_else(|| EnvironmentError::KeyNotFound(key.to_owned()))?;
-
-        // Channel ID is immutable and lives outside the lock - read it
-        // directly without acquiring the inner RwLock.
-        let channel_id = slot.channel_id;
-
-        // Take the inner write lock only for the value update.
-        {
-            let mut entry = slot
-                .value
-                .write()
-                .map_err(|_| EnvironmentError::LockPoisoned {
-                    what: "environment entry",
-                })?;
-
-            let requested_type_id = TypeId::of::<T>();
-            if entry.type_id != requested_type_id {
-                return Err(EnvironmentError::TypeMismatch {
-                    key: key.to_owned(),
-                    expected: entry.type_name,
-                    actual: std::any::type_name::<T>(),
-                });
-            }
-
-            // SAFETY: TypeId equality confirmed above.
-            *entry
-                .value
-                .downcast_mut::<T>()
-                .expect("TypeId matched but downcast_mut failed - this is a bug") = value;
+    /// The slot of `key`, which must belong to this environment.
+    #[inline]
+    fn slot<T>(&self, key: EnvKey<T>) -> EnvironmentResult<&EntrySlot> {
+        match self.slots.get(key.slot as usize) {
+            Some(slot) if key.env == self.id => Ok(slot),
+            _ => Err(EnvironmentError::ForeignKey { key: key.name }),
         }
+    }
 
-        // Mark the channel dirty after releasing the entry lock so the two
-        // are never held simultaneously.
-        self.dirty_channels
-            .write()
-            .map_err(|_| EnvironmentError::LockPoisoned {
-                what: "environment dirty channels",
-            })?
-            .insert(channel_id);
+    #[inline]
+    pub(super) fn get_key<T: EnvValue>(&self, key: EnvKey<T>) -> EnvironmentResult<T> {
+        self.slot(key)?.get()
+    }
 
+    #[inline]
+    pub(super) fn read_key<T: EnvValue>(&self, key: EnvKey<T>) -> EnvironmentResult<EnvRef<T>> {
+        self.slot(key)?.read()
+    }
+
+    #[inline]
+    pub(super) fn set_key<T: EnvValue>(&self, key: EnvKey<T>, value: T) -> EnvironmentResult<()> {
+        self.slot(key)?.set(value);
         Ok(())
-    }
-
-    /// Returns `true` if any of the supplied [`ChannelID`]s appear in the
-    /// dirty set.
-    ///
-    /// Performs a read-locked membership check with zero allocation. Preferred
-    /// over [`dirty_channel_ids`](Self::dirty_channel_ids) when only a boolean
-    /// answer is needed.
-    #[inline]
-    pub(crate) fn has_any_dirty_channels(
-        &self,
-        channels: impl Iterator<Item = ChannelID>,
-    ) -> EnvironmentResult<bool> {
-        let dirty = self
-            .dirty_channels
-            .read()
-            .map_err(|_| EnvironmentError::LockPoisoned {
-                what: "environment dirty channels",
-            })?;
-        Ok(channels.into_iter().any(|id| dirty.contains(&id)))
-    }
-
-    /// Returns `true` if `id` is currently in the dirty set.
-    ///
-    /// Single-channel membership probe used by
-    /// [`EnvironmentBoundary::finalise`](super::boundary::EnvironmentBoundary)
-    /// to compute the precise intersection of `channels  intersection  env.dirty  intersection
-    /// uniform.owned` without constructing intermediate iterators.
-    ///
-    /// Currently only the GPU uniform-buffer integration needs this primitive,
-    /// so the method is gated behind the `gpu` feature to keep the CPU-only
-    /// build free of dead-code warnings. Drop the gate if a CPU caller is
-    /// added.
-    #[cfg(feature = "gpu")]
-    #[inline]
-    pub(crate) fn is_channel_dirty(&self, id: ChannelID) -> EnvironmentResult<bool> {
-        Ok(self
-            .dirty_channels
-            .read()
-            .map_err(|_| EnvironmentError::LockPoisoned {
-                what: "environment dirty channels",
-            })?
-            .contains(&id))
-    }
-
-    /// Returns a snapshot of [`ChannelID`]s whose values have been mutated
-    /// since the last [`clear_dirty`](Self::clear_dirty) or
-    /// [`clear_dirty_for_channels`](Self::clear_dirty_for_channels) call.
-    ///
-    /// Clones the entire set. Prefer [`has_any_dirty_channels`](Self::has_any_dirty_channels)
-    /// when only a membership check is needed.
-    #[inline]
-    pub(crate) fn dirty_channel_ids(&self) -> EnvironmentResult<HashSet<ChannelID>> {
-        Ok(self
-            .dirty_channels
-            .read()
-            .map_err(|_| EnvironmentError::LockPoisoned {
-                what: "environment dirty channels",
-            })?
-            .clone())
-    }
-
-    /// Removes the specified [`ChannelID`]s from the dirty set.
-    ///
-    /// Called after a consumer (e.g. a GPU uniform buffer) has processed only
-    /// the channels it owns, leaving the remaining channels dirty for other
-    /// consumers.
-    #[inline]
-    pub(crate) fn clear_dirty_for_channels(&self, channels: &[ChannelID]) -> EnvironmentResult<()> {
-        let mut dirty =
-            self.dirty_channels
-                .write()
-                .map_err(|_| EnvironmentError::LockPoisoned {
-                    what: "environment dirty channels",
-                })?;
-        for id in channels {
-            dirty.remove(id);
-        }
-        Ok(())
-    }
-
-    /// Clears the entire dirty-channel set.
-    ///
-    /// Called by [`EnvironmentBoundary`](super::boundary::EnvironmentBoundary)
-    /// at the end of each tick after all consumers have processed their
-    /// pending dirty channels.
-    #[inline]
-    pub(crate) fn clear_dirty(&self) -> EnvironmentResult<()> {
-        self.dirty_channels
-            .write()
-            .map_err(|_| EnvironmentError::LockPoisoned {
-                what: "environment dirty channels",
-            })?
-            .clear();
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn poison_dirty_channels_for_test(&self) {
-        let _guard = self.dirty_channels.write().unwrap();
-        panic!("poison environment dirty-channel lock");
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::environment::builder::EnvironmentBuilder;
-    use std::sync::Arc;
+    use crate::environment::EnvironmentBuilder;
 
     fn build_env() -> Arc<Environment> {
         EnvironmentBuilder::new()
@@ -457,312 +413,111 @@ mod tests {
             .unwrap()
             .register::<bool>("verbose", false)
             .unwrap()
+            .register::<Vec<u32>>("table", vec![1, 2, 3])
+            .unwrap()
             .build()
             .unwrap()
     }
 
     #[test]
-    fn get_registered_value() {
+    fn access_with_another_type_is_rejected() {
         let env = build_env();
-        let v: f32 = env.get("interest_rate").unwrap();
-        assert!((v - 0.05f32).abs() < f32::EPSILON);
+        let error = env.set::<f64>("interest_rate", 1.0).unwrap_err();
+        assert!(matches!(error, EnvironmentError::TypeMismatch { .. }));
+        let error = env.get::<Vec<u64>>("table").unwrap_err();
+        assert!(matches!(error, EnvironmentError::TypeMismatch { .. }));
+        let error = env.env_key::<f64>("interest_rate").unwrap_err();
+        assert!(matches!(error, EnvironmentError::TypeMismatch { .. }));
     }
 
     #[test]
-    fn get_key_not_found() {
+    fn unknown_keys_are_rejected() {
         let env = build_env();
-        let err = env.get::<f32>("missing_key").unwrap_err();
-        assert!(matches!(err, EnvironmentError::KeyNotFound(_)));
+        let expected = EnvironmentError::KeyNotFound("missing".into());
+        assert_eq!(env.set::<f32>("missing", 1.0).unwrap_err(), expected);
+        assert_eq!(env.get::<f32>("missing").unwrap_err(), expected);
+        assert_eq!(env.env_key::<f32>("missing").unwrap_err(), expected);
+        assert_eq!(env.channel_of("missing"), None);
+        assert!(!env.contains_key("missing"));
     }
 
     #[test]
-    fn get_type_mismatch() {
-        let env = build_env();
-        // interest_rate was registered as f32; request f64.
-        let err = env.get::<f64>("interest_rate").unwrap_err();
-        assert!(matches!(err, EnvironmentError::TypeMismatch { .. }));
-    }
-
-    #[test]
-    fn set_updates_value() {
-        let env = build_env();
-        env.set::<f32>("interest_rate", 0.10).unwrap();
-        let v: f32 = env.get("interest_rate").unwrap();
-        assert!((v - 0.10f32).abs() < f32::EPSILON);
-    }
-
-    #[test]
-    fn set_marks_channel_dirty() {
-        let env = build_env();
-        let id = env.channel_of("interest_rate").unwrap();
-        env.set::<f32>("interest_rate", 0.10).unwrap();
-        let dirty = env.dirty_channel_ids().unwrap();
-        assert!(dirty.contains(&id));
-    }
-
-    #[test]
-    fn clear_dirty_empties_set() {
-        let env = build_env();
-        env.set::<f32>("interest_rate", 0.10).unwrap();
-        env.clear_dirty().unwrap();
-        assert!(env.dirty_channel_ids().unwrap().is_empty());
-    }
-
-    #[test]
-    fn set_type_mismatch_returns_error() {
-        let env = build_env();
-        let err = env.set::<f64>("interest_rate", 0.10f64).unwrap_err();
-        assert!(matches!(err, EnvironmentError::TypeMismatch { .. }));
-    }
-
-    #[test]
-    fn set_missing_key_returns_error() {
-        let env = build_env();
-        let err = env.set::<f32>("nonexistent", 1.0).unwrap_err();
-        assert!(matches!(err, EnvironmentError::KeyNotFound(_)));
-    }
-
-    #[test]
-    fn contains_key() {
-        let env = build_env();
-        assert!(env.contains_key("world_width"));
-        assert!(!env.contains_key("planet_radius"));
-    }
-
-    #[test]
-    fn bool_roundtrip() {
-        let env = build_env();
-        let v: bool = env.get("verbose").unwrap();
-        assert!(!v);
-        env.set("verbose", true).unwrap();
-        assert!(env.get::<bool>("verbose").unwrap());
-    }
-
-    #[test]
-    fn len_and_is_empty() {
-        let env = build_env();
-        assert_eq!(env.len(), 3);
-        assert!(!env.is_empty());
-
-        let empty = EnvironmentBuilder::new().build().unwrap();
-        assert!(empty.is_empty());
-    }
-
-    #[test]
-    fn dirty_channels_are_deduplicated() {
-        let env = build_env();
-        let id = env.channel_of("interest_rate").unwrap();
-        // Set the same key 100 times.
-        for _ in 0..100 {
-            env.set::<f32>("interest_rate", 0.10).unwrap();
-        }
-        let dirty = env.dirty_channel_ids().unwrap();
-        // HashSet guarantees the channel appears at most once.
-        assert_eq!(dirty.len(), 1);
-        assert!(dirty.contains(&id));
-    }
-
-    #[test]
-    fn dirty_tracks_multiple_distinct_channels() {
-        let env = build_env();
-        let id_rate = env.channel_of("interest_rate").unwrap();
-        let id_width = env.channel_of("world_width").unwrap();
-        env.set::<f32>("interest_rate", 0.10).unwrap();
-        env.set::<u32>("world_width", 200).unwrap();
-        let dirty = env.dirty_channel_ids().unwrap();
-        assert_eq!(dirty.len(), 2);
-        assert!(dirty.contains(&id_rate));
-        assert!(dirty.contains(&id_width));
-    }
-
-    #[test]
-    fn has_any_dirty_channels_returns_true_for_dirty() {
-        let env = build_env();
-        let id = env.channel_of("interest_rate").unwrap();
-        env.set::<f32>("interest_rate", 0.10).unwrap();
-        assert!(env.has_any_dirty_channels([id].into_iter()).unwrap());
-    }
-
-    #[test]
-    fn has_any_dirty_channels_returns_false_for_clean() {
-        let env = build_env();
-        let id = env.channel_of("interest_rate").unwrap();
-        assert!(!env.has_any_dirty_channels([id].into_iter()).unwrap());
-    }
-
-    #[test]
-    fn has_any_dirty_channels_ignores_unrelated() {
-        let env = build_env();
-        let id_rate = env.channel_of("interest_rate").unwrap();
-        let id_width = env.channel_of("world_width").unwrap();
-        env.set::<u32>("world_width", 200).unwrap();
-        assert!(!env.has_any_dirty_channels([id_rate].into_iter()).unwrap());
-        assert!(env
-            .has_any_dirty_channels([id_rate, id_width].into_iter())
-            .unwrap());
-    }
-
-    #[test]
-    fn clear_dirty_for_channels_is_selective() {
-        let env = build_env();
-        let id_rate = env.channel_of("interest_rate").unwrap();
-        let id_width = env.channel_of("world_width").unwrap();
-        env.set::<f32>("interest_rate", 0.10).unwrap();
-        env.set::<u32>("world_width", 200).unwrap();
-        env.clear_dirty_for_channels(&[id_rate]).unwrap();
-        let dirty = env.dirty_channel_ids().unwrap();
-        assert!(!dirty.contains(&id_rate));
-        assert!(dirty.contains(&id_width));
-    }
-
-    #[test]
-    fn channel_of_returns_none_for_unknown_key() {
-        let env = build_env();
-        assert!(env.channel_of("nonexistent").is_none());
-    }
-
-    #[test]
-    fn channel_of_returns_distinct_ids_for_distinct_keys() {
-        let env = build_env();
-        let id_rate = env.channel_of("interest_rate").unwrap();
-        let id_width = env.channel_of("world_width").unwrap();
-        let id_verbose = env.channel_of("verbose").unwrap();
-        // All three must be distinct.
-        assert_ne!(id_rate, id_width);
-        assert_ne!(id_rate, id_verbose);
-        assert_ne!(id_width, id_verbose);
-    }
-
-    #[test]
-    fn env_key_roundtrip() {
-        let env = build_env();
-        let key = env.env_key::<f32>("interest_rate").unwrap();
-        assert_eq!(key.name(), "interest_rate");
-        assert_eq!(key.channel_id(), env.channel_of("interest_rate").unwrap());
-    }
-
-    #[test]
-    fn env_key_returns_none_for_unknown_key() {
-        let env = build_env();
-        assert!(env.env_key::<f32>("nonexistent").is_none());
-    }
-
-    #[test]
-    fn concurrent_reads_do_not_block() {
-        use std::thread;
-        let env = build_env();
-        let env2 = Arc::clone(&env);
-
-        let handle = thread::spawn(move || {
-            for _ in 0..1000 {
-                let _ = env2.get::<f32>("interest_rate").unwrap();
+    fn keys_of_another_environment_are_rejected() {
+        let key = build_env().env_key::<f32>("interest_rate").unwrap();
+        assert_eq!(
+            build_env().get_key(key).unwrap_err(),
+            EnvironmentError::ForeignKey {
+                key: "interest_rate"
             }
-        });
-
-        for _ in 0..1000 {
-            let _ = env.get::<u32>("world_width").unwrap();
-        }
-
-        handle.join().unwrap();
-    }
-
-    /// Verify `channel_of` does not block on a concurrent value writer.
-    ///
-    /// The channel ID lives outside the per-entry `RwLock`, so even while
-    /// another thread holds the value write lock for an extended period
-    /// (simulated here by hammering `set` from a background thread),
-    /// `channel_of` must continue to return promptly.
-    #[test]
-    fn channel_of_is_lock_free_against_writers() {
-        use std::thread;
-        use std::time::{Duration, Instant};
-
-        let env = build_env();
-        let env_writer = Arc::clone(&env);
-
-        // Spawn a writer that contends on the value lock for ~50ms.
-        let stop_at = Instant::now() + Duration::from_millis(50);
-        let handle = thread::spawn(move || {
-            while Instant::now() < stop_at {
-                env_writer.set::<f32>("interest_rate", 0.07).unwrap();
-            }
-        });
-
-        // While the writer is running, channel_of calls must stay fast.
-        // We run many of them and verify the total is well under the writer's
-        // lifetime - proving no per-call serialisation against the writer.
-        let start = Instant::now();
-        for _ in 0..100_000 {
-            let _ = env.channel_of("interest_rate").unwrap();
-        }
-        let elapsed = start.elapsed();
-
-        handle.join().unwrap();
-
-        // 100k lock-free hashmap lookups should complete well within the
-        // writer's 50ms lifetime. Generous bound to keep the test stable
-        // under heavy CI load.
-        assert!(
-            elapsed < Duration::from_millis(500),
-            "channel_of appears to serialise against writers: {:?}",
-            elapsed
         );
     }
 
     #[test]
-    fn poisoned_entry_lock_returns_structured_error() {
-        use std::thread;
-
+    fn keys_have_distinct_channels() {
         let env = build_env();
-        let env_for_thread = Arc::clone(&env);
-        let _ = thread::spawn(move || {
-            let slot = env_for_thread.entries.get("interest_rate").unwrap();
-            let _guard = slot.value.write().unwrap();
-            panic!("poison environment entry");
-        })
-        .join();
+        assert_eq!(env.len(), 4);
+        let ids = env.all_channel_ids();
+        assert_eq!(ids, [0, 1, 2, 3]);
+        assert_eq!(env.channel_of("world_width"), Some(1));
+        let key = env.env_key::<u32>("world_width").unwrap();
+        assert_eq!((key.name(), key.channel_id()), ("world_width", 1));
+    }
 
-        let err = env.get::<f32>("interest_rate").unwrap_err();
-        assert!(matches!(
-            err,
-            EnvironmentError::LockPoisoned {
-                what: "environment entry"
+    /// Every primitive type keeps its exact value, including the sign of
+    /// integers and the bits of NaN.
+    #[test]
+    fn primitive_values_round_trip() {
+        fn check<T: EnvValue + std::fmt::Debug>(values: &[T], same: fn(&T, &T) -> bool) {
+            let env = EnvironmentBuilder::new()
+                .register("value", values[0].clone())
+                .unwrap()
+                .build()
+                .unwrap();
+            let key = env.env_key::<T>("value").unwrap();
+            assert!(matches!(env.slots[0].value, SlotValue::Scalar(_)));
+            for value in values {
+                env.set("value", value.clone()).unwrap();
+                let read = env.get_key(key).unwrap();
+                assert!(same(&read, value), "{read:?} {value:?}");
             }
-        ));
+        }
+        check(&[0.0f32, -0.0, f32::NAN, f32::MIN_POSITIVE], |a, b| {
+            a.to_bits() == b.to_bits()
+        });
+        check(&[0.0f64, -0.0, f64::NAN, f64::MAX], |a, b| {
+            a.to_bits() == b.to_bits()
+        });
+        check(&[0u8, u8::MAX], u8::eq);
+        check(&[0u16, u16::MAX], u16::eq);
+        check(&[0u32, u32::MAX], u32::eq);
+        check(&[0u64, u64::MAX], u64::eq);
+        check(&[0usize, usize::MAX], usize::eq);
+        check(&[0i8, i8::MIN, -1], i8::eq);
+        check(&[0i16, i16::MIN, -1], i16::eq);
+        check(&[0i32, i32::MIN, -1], i32::eq);
+        check(&[0i64, i64::MIN, -1], i64::eq);
+        check(&[true, false], bool::eq);
     }
 
     #[test]
-    fn poisoned_dirty_channel_helpers_return_structured_errors() {
-        use std::thread;
-
+    fn snapshots_do_not_change() {
         let env = build_env();
-        let id = env.channel_of("interest_rate").unwrap();
-        let env_for_thread = Arc::clone(&env);
-        let _ = thread::spawn(move || env_for_thread.poison_dirty_channels_for_test()).join();
+        let key = env.env_key::<Vec<u32>>("table").unwrap();
+        let before = env.read_key(key).unwrap();
+        env.set("table", vec![9u32]).unwrap();
+        assert_eq!(*before, [1, 2, 3]);
+        assert_eq!(env.get_key(key).unwrap(), [9]);
+    }
 
-        assert!(matches!(
-            env.has_any_dirty_channels([id].into_iter()),
-            Err(EnvironmentError::LockPoisoned {
-                what: "environment dirty channels"
-            })
-        ));
-        assert!(matches!(
-            env.dirty_channel_ids(),
-            Err(EnvironmentError::LockPoisoned {
-                what: "environment dirty channels"
-            })
-        ));
-        assert!(matches!(
-            env.clear_dirty_for_channels(&[id]),
-            Err(EnvironmentError::LockPoisoned {
-                what: "environment dirty channels"
-            })
-        ));
-        assert!(matches!(
-            env.clear_dirty(),
-            Err(EnvironmentError::LockPoisoned {
-                what: "environment dirty channels"
-            })
-        ));
+    #[test]
+    fn an_environment_belongs_to_one_world() {
+        let env = build_env();
+        let (a, b) = (WorldId::unique(), WorldId::unique());
+        env.attach_to(a).unwrap();
+        env.attach_to(a).unwrap();
+        assert_eq!(
+            env.attach_to(b).unwrap_err(),
+            EnvironmentError::AlreadyAttached
+        );
     }
 }

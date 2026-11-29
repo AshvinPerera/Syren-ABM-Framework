@@ -1,228 +1,167 @@
-//! Fluent builder for [`Environment`].
-//!
-//! ## Usage
-//!
-//! ```text
-//! use std::sync::Arc;
-//! use syren::environment::EnvironmentBuilder;
-//!
-//! let env: Arc<Environment> = EnvironmentBuilder::new()
-//!     .register::<f32>("interest_rate", 0.05)?
-//!     .register::<u32>("world_width",    100)?
-//!     .build()?;
-//! ```
-//!
-//! When constructing an environment as part of a larger model that already
-//! owns a [`ChannelAllocator`], use [`EnvironmentBuilder::build_with_allocator`] instead so that
-//! the environment's channel IDs do not collide with those assigned to other
-//! subsystems:
-//!
-//! ```text
-//! let mut alloc = ChannelAllocator::new();
-//! let env = EnvironmentBuilder::new()
-//!     .register::<f32>("interest_rate", 0.05)?
-//!     .build_with_allocator(&mut alloc)?;
-//! // alloc.peek_next() is now past the IDs consumed by the environment.
-//! ```
-//!
-//! ## Design
-//!
-//! The builder collects schema entries as a `Vec` in declaration order.
-//! If the same key is registered more than once with the same type, the last
-//! default value wins. Re-registering a key with a different type returns an
-//! [`EnvironmentError::TypeMismatch`]
-//! immediately, catching configuration bugs at setup time rather than
-//! producing silent runtime type-mismatch errors later.
-//!
-//! Each key is assigned a monotonically increasing [`ChannelID`] during
-//! [`EnvironmentBuilder::build`] / [`EnvironmentBuilder::build_with_allocator`]. The IDs are stored inside the
-//! environment's entries and are used by the scheduler to order writers before
-//! readers of the same key.
-//!
-//! [`build`](EnvironmentBuilder::build) consumes `self` and returns an
-//! `Arc<Environment>` so that the store can be shared across systems,
-//! the GPU uniform buffer, and the scheduler with zero cloning of values.
+//! Builder that fixes the keys of an environment.
 
-use std::any::{Any, TypeId};
 use std::sync::Arc;
 
 use crate::engine::channel_allocator::ChannelAllocator;
 use crate::engine::error::ECSResult;
+#[cfg(feature = "model")]
 use crate::engine::types::ChannelID;
 
 use super::error::{EnvironmentError, EnvironmentResult};
-use super::store::Environment;
+#[cfg(feature = "model")]
+use super::handle::EnvKey;
+use super::store::{EntrySlot, EnvValue, Environment, EnvironmentId};
 
-type EnvironmentSchemaEntry = (
-    String,
-    Box<dyn Any + Send + Sync>,
-    TypeId,
-    &'static str,
-    Option<ChannelID>,
-);
+/// One registered key and the channel assigned to it so far.
+struct SchemaEntry {
+    slot: EntrySlot,
+    assigned: bool,
+}
 
 /// Fluent builder for [`Environment`].
 ///
-/// Call [`register`](Self::register) for each simulation parameter, then
-/// [`build`](Self::build) (or [`build_with_allocator`](Self::build_with_allocator))
-/// to freeze the schema and obtain a shared [`Environment`] handle.
+/// Call [`register`](Self::register) for each key, then
+/// [`build`](Self::build) or
+/// [`build_with_allocator`](Self::build_with_allocator).
 pub struct EnvironmentBuilder {
-    /// Ordered entries: `(key, initial_value, TypeId, type_name, preassigned_channel)`.
-    ///
-    /// Stored as a `Vec` (not a `HashMap`) to preserve declaration order,
-    /// which matters for deterministic unit tests and for GPU struct layout.
-    schema: Vec<EnvironmentSchemaEntry>,
+    id: EnvironmentId,
+    /// In declaration order.
+    schema: Vec<SchemaEntry>,
 }
 
 impl EnvironmentBuilder {
     /// Creates an empty builder.
     pub fn new() -> Self {
-        Self { schema: Vec::new() }
+        Self {
+            id: EnvironmentId::unique(),
+            schema: Vec::new(),
+        }
     }
 
-    /// Registers a typed key with a default value.
+    /// Registers a key with a default value.
     ///
-    /// If the same key is registered more than once **with the same type**,
-    /// the last default value wins. This is useful in generated or conditional
-    /// setup code where a parameter may be overridden.
-    ///
-    /// Must be called before [`build`](Self::build) or
-    /// [`build_with_allocator`](Self::build_with_allocator).
-    ///
-    /// # Type parameters
-    ///
-    /// `T` must be `Any + Clone + Send + Sync + 'static`.
+    /// Registering a key again with the same type replaces its default value.
     ///
     /// # Errors
-    ///
-    /// - [`EnvironmentError::TypeMismatch`] if the same key was previously
-    ///   registered with a **different type**.
+    /// - [`EnvironmentError::TypeMismatch`] if the key is registered with a
+    ///   different type.
     /// - [`EnvironmentError::EmptyKey`] if `key` is empty.
-    pub fn register<T>(mut self, key: impl Into<String>, default: T) -> EnvironmentResult<Self>
-    where
-        T: Any + Clone + Send + Sync + 'static,
-    {
-        let key = key.into();
-        if key.is_empty() {
-            return Err(EnvironmentError::EmptyKey);
-        }
-
-        let new_type_id = TypeId::of::<T>();
-
-        if let Some(pos) = self.schema.iter().position(|(k, _, _, _, _)| k == &key) {
-            let (_, _, existing_type_id, existing_type_name, _) = &self.schema[pos];
-            if *existing_type_id != new_type_id {
-                return Err(EnvironmentError::TypeMismatch {
-                    key,
-                    expected: existing_type_name,
-                    actual: std::any::type_name::<T>(),
-                });
-            }
-            // Same type, updated default value.
-            self.schema[pos].1 = Box::new(default);
-        } else {
-            self.schema.push((
-                key,
-                Box::new(default),
-                new_type_id,
-                std::any::type_name::<T>(),
-                None,
-            ));
-        }
-        Ok(self)
-    }
-
-    /// Registers a typed key with a preassigned scheduler channel.
-    #[cfg(feature = "model")]
-    pub(crate) fn register_with_channel<T>(
+    pub fn register<T: EnvValue>(
         mut self,
         key: impl Into<String>,
         default: T,
-        channel_id: ChannelID,
-    ) -> EnvironmentResult<Self>
-    where
-        T: Any + Clone + Send + Sync + 'static,
-    {
-        let key = key.into();
-        if key.is_empty() {
-            return Err(EnvironmentError::EmptyKey);
-        }
-        let new_type_id = TypeId::of::<T>();
-
-        if let Some(pos) = self.schema.iter().position(|(k, _, _, _, _)| k == &key) {
-            {
-                let (_, _, existing_type_id, existing_type_name, _) = &self.schema[pos];
-                if *existing_type_id != new_type_id {
-                    return Err(EnvironmentError::TypeMismatch {
-                        key,
-                        expected: existing_type_name,
-                        actual: std::any::type_name::<T>(),
-                    });
-                }
-            }
-            self.schema[pos].1 = Box::new(default);
-            self.schema[pos].4 = Some(channel_id);
-        } else {
-            self.schema.push((
-                key,
-                Box::new(default),
-                new_type_id,
-                std::any::type_name::<T>(),
-                Some(channel_id),
-            ));
-        }
+    ) -> EnvironmentResult<Self> {
+        self.insert(key.into(), default)?;
         Ok(self)
     }
 
-    /// Freezes the schema and returns a shared [`Environment`].
-    ///
-    /// Each registered key is assigned a [`ChannelID`]
-    /// from a freshly created [`ChannelAllocator`] starting at `0`. This is
-    /// suitable for tests and standalone environments that do not share a
-    /// channel namespace with other subsystems.
-    ///
-    /// When the environment must coexist with other channel-bearing resources
-    /// in a shared model, use [`build_with_allocator`](Self::build_with_allocator)
-    /// so the IDs are drawn from a shared allocator and cannot overlap.
-    ///
-    /// After this call, no new keys can be added. The returned `Arc` can be
-    /// cloned and shared across systems, uniform buffers, and the scheduler.
-    pub fn build(self) -> ECSResult<Arc<Environment>> {
-        let mut alloc = ChannelAllocator::new();
-        self.build_with_allocator(&mut alloc)
+    /// Adds or replaces a key and returns its slot. Changes nothing on error.
+    fn insert<T: EnvValue>(&mut self, key: String, default: T) -> EnvironmentResult<usize> {
+        let found = self.find::<T>(&key)?;
+        let slot = EntrySlot::new(key, default);
+        Ok(match found {
+            Some(index) => {
+                self.schema[index].slot.replace_default(slot);
+                index
+            }
+            None => {
+                self.schema.push(SchemaEntry {
+                    slot,
+                    assigned: false,
+                });
+                self.schema.len() - 1
+            }
+        })
     }
 
-    /// Freezes the schema and returns a shared [`Environment`], drawing
-    /// [`ChannelID`]s from a caller-supplied
-    /// [`ChannelAllocator`].
+    /// Slot of `key`, if it is registered with type `T`.
+    fn find<T: EnvValue>(&self, key: &str) -> EnvironmentResult<Option<usize>> {
+        if key.is_empty() {
+            return Err(EnvironmentError::EmptyKey);
+        }
+        let found = self.schema.iter().position(|e| e.slot.name == key);
+        if let Some(index) = found {
+            self.schema[index].slot.check_type::<T>()?;
+        }
+        Ok(found)
+    }
+
+    /// Adds or replaces a key and returns its handle. A new key receives a
+    /// channel from `allocator`; a registered one keeps its channel. Changes
+    /// nothing on error.
+    #[cfg(feature = "model")]
+    pub(crate) fn register_key<T: EnvValue>(
+        &mut self,
+        key: &'static str,
+        default: T,
+        allocator: &mut ChannelAllocator,
+    ) -> ECSResult<EnvKey<T>> {
+        let assigned: Option<ChannelID> = self
+            .find::<T>(key)?
+            .map(|index| &self.schema[index])
+            .filter(|entry| entry.assigned)
+            .map(|entry| entry.slot.channel);
+        let channel = match assigned {
+            Some(channel) => channel,
+            None => allocator.alloc()?,
+        };
+        let index = self.insert(key.to_owned(), default)?;
+        let entry = &mut self.schema[index];
+        entry.slot.channel = channel;
+        entry.assigned = true;
+        Ok(EnvKey::new(self.id, index as u32, channel, key))
+    }
+
+    /// Adds the keys of `other`, whose defaults replace those of keys that are
+    /// registered here. Changes nothing on error.
     ///
-    /// Each registered key consumes exactly one ID from `allocator` in
-    /// declaration order. After this call, `allocator.peek_next()` is advanced
-    /// past all IDs assigned to the environment. Subsequent calls to
-    /// `alloc` on the same allocator will produce IDs that do not collide with
-    /// any environment key.
+    /// # Errors
+    /// [`EnvironmentError::TypeMismatch`] if a key has different types.
+    #[cfg(feature = "model")]
+    pub(crate) fn merge(&mut self, other: Self) -> EnvironmentResult<()> {
+        let position = |schema: &[SchemaEntry], name: &str| {
+            schema.iter().position(|entry| entry.slot.name == name)
+        };
+        for entry in &other.schema {
+            if let Some(index) = position(&self.schema, &entry.slot.name) {
+                self.schema[index].slot.check_same_type(&entry.slot)?;
+            }
+        }
+        for entry in other.schema {
+            match position(&self.schema, &entry.slot.name) {
+                Some(index) => self.schema[index].slot.replace_default(entry.slot),
+                None => self.schema.push(entry),
+            }
+        }
+        Ok(())
+    }
+
+    /// Fixes the keys and returns the environment, with channels numbered from
+    /// `0`.
     ///
-    /// # Panics
-    ///
-    /// Does not panic. If the allocator's counter would overflow `u32::MAX`
-    /// the allocator itself will panic (see
-    /// [`ChannelAllocator::alloc`](crate::engine::channel_allocator::ChannelAllocator::alloc)).
+    /// When the environment shares a world with other resources that own
+    /// channels, use [`build_with_allocator`](Self::build_with_allocator).
+    pub fn build(self) -> ECSResult<Arc<Environment>> {
+        self.build_with_allocator(&mut ChannelAllocator::new())
+    }
+
+    /// Fixes the keys and returns the environment. Each key receives one
+    /// channel from `allocator`, in declaration order.
     pub fn build_with_allocator(
         self,
         allocator: &mut ChannelAllocator,
     ) -> ECSResult<Arc<Environment>> {
-        let mut channel_ids = Vec::with_capacity(self.schema.len());
-        let mut schema = Vec::with_capacity(self.schema.len());
-
-        for (key, value, type_id, type_name, preassigned) in self.schema {
-            channel_ids.push(match preassigned {
-                Some(channel_id) => channel_id,
-                None => allocator.alloc()?,
-            });
-            schema.push((key, value, type_id, type_name));
-        }
-
-        Ok(Arc::new(Environment::from_schema(schema, channel_ids)))
+        let slots = self
+            .schema
+            .into_iter()
+            .map(|mut entry| {
+                if !entry.assigned {
+                    entry.slot.channel = allocator.alloc()?;
+                }
+                Ok(entry.slot)
+            })
+            .collect::<ECSResult<Vec<_>>>()?;
+        Ok(Arc::new(Environment::new(self.id, slots)))
     }
 }
 

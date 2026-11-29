@@ -21,6 +21,7 @@ use std::sync::{Arc, RwLock};
 
 use syren::advanced::EntityShards;
 use syren::agents::AgentTemplate;
+use syren::environment::EnvKey;
 use syren::model::{Model, ModelBuilder};
 use syren::ComponentRegistry;
 
@@ -81,9 +82,9 @@ where
         .with_component_registry(Arc::clone(&registry))
         .with_shards(EntityShards::new(shards_for_population(&data))?);
 
-    let _macro_key = builder
+    let macro_key = builder
         .register_environment::<MacroEnvironment>(state::MACRO_ENV_KEY, data.environment.clone())?;
-    let phases = register_phase_keys(&mut builder)?;
+    let phases = register_phase_keys(&mut builder, macro_key)?;
     let messages = systems::register_message_handles(&mut builder)?;
 
     builder = builder
@@ -262,7 +263,10 @@ fn register_components() -> Result<(SharedRegistry, MacroComponentIds), Box<dyn 
     Ok((registry, ids))
 }
 
-fn register_phase_keys(builder: &mut ModelBuilder) -> Result<PhaseKeys, syren::model::ModelError> {
+fn register_phase_keys(
+    builder: &mut ModelBuilder,
+    state: EnvKey<MacroEnvironment>,
+) -> Result<PhaseKeys, syren::model::ModelError> {
     Ok(PhaseKeys {
         aggregate_done: builder.register_environment::<u64>(PHASE_AGGREGATE_DONE, 0)?,
         expectations_done: builder.register_environment::<u64>(PHASE_EXPECTATIONS_DONE, 0)?,
@@ -276,5 +280,6 @@ fn register_phase_keys(builder: &mut ModelBuilder) -> Result<PhaseKeys, syren::m
             .register_environment::<u64>(PHASE_HOUSING_COMPLETION_DONE, 0)?,
         goods_done: builder.register_environment::<u64>(PHASE_GOODS_DONE, 0)?,
         accounting_done: builder.register_environment::<u64>(PHASE_ACCOUNTING_DONE, 0)?,
+        state,
     })
 }

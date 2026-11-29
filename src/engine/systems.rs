@@ -90,7 +90,8 @@ use smallvec::SmallVec;
 /// `ChannelSet` is the channel analogue of [`Signature`] for components.
 /// It is attached to [`AccessSets::produces`] and [`AccessSets::consumes`]
 /// to express ordering dependencies between systems beyond what component
-/// read/write conflicts capture.
+/// read/write conflicts capture, and holds the environment keys of
+/// [`AccessSets::env_read`] and [`AccessSets::env_write`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChannelSet {
     bits: SmallVec<[u64; 2]>,
@@ -204,17 +205,31 @@ pub struct AccessSets {
 
     /// Channels whose data this system produces this tick.
     ///
-    /// Common sources: messages emitted by the system, environment keys written.
-    /// A system that produces channel C must run in a strictly earlier stage than
-    /// any system that consumes C.
+    /// Typical source: messages emitted by the system. A system that produces
+    /// channel C runs in a strictly earlier stage than any system that consumes
+    /// C, with a boundary in between.
+    ///
+    /// The channel of an environment key here is an ordering token only; it
+    /// grants no access to the value (see [`env_write`](Self::env_write)).
     pub produces: ChannelSet,
 
     /// Channels whose data this system consumes this tick.
     ///
-    /// Common sources: messages read, environment keys read via a keyed handle.
-    /// A consumer must always run in a strictly later stage than all producers
-    /// of the same channel.
+    /// Typical source: messages read. A consumer runs in a strictly later
+    /// stage than all producers of the same channel.
     pub consumes: ChannelSet,
+
+    /// Environment keys the system reads, as their channel ids.
+    pub env_read: ChannelSet,
+
+    /// Environment keys the system writes, as their channel ids. Writing a
+    /// key includes reading it.
+    ///
+    /// Two systems of which one writes a key that the other reads or writes
+    /// run in different stages, in the order of their ids (unless a channel or
+    /// an explicit ordering orders them the other way), without a boundary in
+    /// between.
+    pub env_write: ChannelSet,
 }
 
 impl AccessSets {
@@ -225,7 +240,8 @@ impl AccessSets {
     ///
     /// 1. **Component write/write**: both systems write the same component.
     /// 2. **Component write/read**: one writes a component the other reads.
-    /// 3. **Channel ordering**: one system produces a channel the other consumes -
+    /// 3. **Environment key**: one system writes a key the other reads or writes.
+    /// 4. **Channel ordering**: one system produces a channel the other consumes -
     ///    they must be in strictly ordered stages, so same-stage placement is
     ///    forbidden.
     ///
@@ -233,7 +249,7 @@ impl AccessSets {
     /// (deterministic thread-local merge), so producer-producer is not a conflict.
     #[inline]
     pub fn conflicts_with(&self, other: &AccessSets) -> bool {
-        if self.component_conflict(other) {
+        if self.component_conflict(other) || self.env_conflict(other) {
             return true;
         }
         // Channel ordering: if either direction produces what the other consumes,
@@ -245,6 +261,15 @@ impl AccessSets {
             return true;
         }
         false
+    }
+
+    /// Returns `true` if one of the two systems writes an environment key that
+    /// the other reads or writes.
+    #[inline]
+    pub fn env_conflict(&self, other: &AccessSets) -> bool {
+        self.env_write.intersects(&other.env_write)
+            || self.env_write.intersects(&other.env_read)
+            || self.env_read.intersects(&other.env_write)
     }
 
     /// Component-only conflict check (W intersection W, W intersection R, R intersection W).
@@ -555,6 +580,21 @@ where
     #[must_use]
     pub fn consumes(mut self, channel: ChannelID) -> Self {
         self.access.consumes.insert(channel);
+        self
+    }
+
+    /// Declares that the system reads the environment key with channel `key`.
+    #[must_use]
+    pub fn reads_env(mut self, key: ChannelID) -> Self {
+        self.access.env_read.insert(key);
+        self
+    }
+
+    /// Declares that the system writes the environment key with channel
+    /// `key`. Writing a key includes reading it.
+    #[must_use]
+    pub fn writes_env(mut self, key: ChannelID) -> Self {
+        self.access.env_write.insert(key);
         self
     }
 }
