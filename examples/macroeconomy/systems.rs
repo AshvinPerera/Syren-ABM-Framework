@@ -2981,10 +2981,6 @@ fn realised_accounting_system(
         let opening_mortgage_loans: f64 = households.iter().map(|h| h.mortgage_debt).sum();
         // Tax rates for A.91's corporate tax and A.123's capital-formation tax.
         let account = accounts.first().copied().unwrap_or_default();
-        // A.41 bad debt, collected as borrowers fail and applied to their banks
-        // once every borrower has been settled.
-        let write_offs: Vec<BadDebt> = Vec::new();
-        let mut dividend_pool = 0.0f64;
         state.audit.profit_sales_revenue = 0.0;
         state.audit.profit_inventory_change = 0.0;
         state.audit.profit_costs = 0.0;
@@ -3056,27 +3052,9 @@ fn realised_accounting_system(
         // P_s'(t-1) for the A.77 unit-cost terms.
         let previous_prices = previous_sector_prices(&firms);
         write_rows(ecs, firms, |firm: &Firm| firm.id)?;
-        // A.85-A.94 close each firm's quarter from its own row. The audit
-        // totals become per-worker partials summed back in worker order, so the
-        // float addition order is fixed for a given thread count; write-offs go
-        // behind a mutex because bankruptcy is rare and order-independent.
-        let sum_profit_sales_revenue = ParallelSumF64::new();
-        let sum_profit_inventory_change = ParallelSumF64::new();
-        let sum_profit_costs = ParallelSumF64::new();
-        let sum_cost_wages = ParallelSumF64::new();
-        let sum_cost_intermediate = ParallelSumF64::new();
-        let sum_cost_capital = ParallelSumF64::new();
-        let sum_cost_production_tax = ParallelSumF64::new();
-        let sum_cost_interest = ParallelSumF64::new();
-        let sum_cost_deposit_interest = ParallelSumF64::new();
-        let sum_dividend_pool = ParallelSumF64::new();
-        let sum_intermediate_stock_change = ParallelSumF64::new();
-        let sum_inventory_change = ParallelSumF64::new();
-        // C6: A.98 corporate tax is `Sum_f [Pi_f]^+`, not `[Sum_f Pi_f]^+` --
-        // one firm's loss must not shelter another's taxable profit. Summed
-        // per firm here and passed to the government accounts.
-        let sum_corporate_tax = ParallelSumF64::new();
-        let write_offs = Mutex::new(write_offs);
+        // A.85-A.94 close each firm's quarter from its own row. Each firm stages
+        // one record of the amounts the sector totals are summed from.
+        let staged_flows: WorkerStage<FirmFlows> = WorkerStage::new();
         let params = state.params.clone();
         let firm_query = ecs
             .query()?
@@ -3186,14 +3164,6 @@ fn realised_accounting_system(
                 + capital_purchases
                 + loan_interest_cost
                 + deposit_interest_cost;
-            // A.90/A.89 term breakdown -- diagnostic only, see MarketAudit.
-            sum_cost_wages.add(firm_wage_bill(firm));
-            sum_cost_intermediate.add(intermediate_purchases);
-            sum_cost_capital.add(capital_purchases);
-            sum_cost_production_tax.add(production_tax);
-            sum_cost_interest.add(loan_interest_cost);
-            sum_cost_deposit_interest.add(deposit_interest_cost);
-            sum_profit_costs.add(firm.costs);
             // A.77 -- per-unit, from technology coefficients and prices. Not
             // `firm.costs / production`: that numerator includes restocking
             // purchases and loan interest, and divides by a denominator that
@@ -3211,8 +3181,6 @@ fn realised_accounting_system(
             // A.90.
             firm.profits =
                 firm.price * firm.sales_quantity + firm.price * delta_inventory - firm.costs;
-            sum_profit_sales_revenue.add(firm.price * firm.sales_quantity);
-            sum_profit_inventory_change.add(firm.price * delta_inventory);
             // A.91: D_f(t) = D_f(t-1) + P_f*Q~_f - C_f - tau^CORP[Pi_f]^+ , with
             // loan instalments and new credit already applied by
             // `settle_loan_book` / `apply_loan`.
@@ -3225,7 +3193,6 @@ fn realised_accounting_system(
             // are a real asset, not a deposit. Separately, corporate tax was
             // collected into government revenue but never left any firm.
             let corporate_tax = account.corporate_tax_rate * positive_part(firm.profits);
-            sum_corporate_tax.add(corporate_tax);
             // Poledna A.33's `- theta^DIV (1 - tau^FIRM) max(0, Pi_i)`.
             // Wiese's A.80 omits this term; it is restored by default at
             // Poledna's Austrian value. Without it firm profits pile up in
@@ -3234,7 +3201,6 @@ fn realised_accounting_system(
             let dividend = params.theta_dividend
                 * (1.0 - account.corporate_tax_rate)
                 * positive_part(firm.profits);
-            sum_dividend_pool.add(dividend);
             firm.deposits +=
                 firm.price * firm.sales_quantity - firm.costs - corporate_tax - dividend;
             // A negative deposit balance *is* an overdraft. This field was read
@@ -3258,6 +3224,7 @@ fn realised_accounting_system(
             firm.equity = firm.deposits + firm.price * firm.inventory + stock_value
                 - firm.short_debt
                 - firm.long_debt;
+            let mut write_off = None;
             if firm.deposits < 0.0 && firm.equity < 0.0 {
                 firm.bankrupt = true;
                 // A.41: the lending bank appropriates whatever is left as a
@@ -3265,7 +3232,7 @@ fn realised_accounting_system(
                 // recorded as a bad-debt write-off and the loan-book entry is
                 // removed, so a bankrupt firm stops being debited and stops
                 // crediting its bank with interest.
-                write_offs.lock().unwrap().push(BadDebt {
+                write_off = Some(BadDebt {
                     bank_id: firm.bank_id,
                     borrower_kind: BUYER_FIRM,
                     borrower_id: firm.id,
@@ -3299,27 +3266,49 @@ fn realised_accounting_system(
             if labour_input_sum > 1e-9 {
                 firm.previous_wage_per_labour = firm.wage_bill / labour_input_sum;
             }
-            sum_intermediate_stock_change.add(firm_intermediate_stock_change);
-            // C2: A.15 finished-goods inventory change, `P_f ΔS_f`, captured
-            // before `previous_inventory` is advanced below.
-            sum_inventory_change.add(firm.price * (firm.inventory - previous_inventory));
+            staged_flows.push(FirmFlows {
+                firm_id: firm.id,
+                sales_revenue: firm.price * firm.sales_quantity,
+                inventory_change: firm.price * delta_inventory,
+                wages: firm_wage_bill(firm),
+                intermediate: intermediate_purchases,
+                capital: capital_purchases,
+                production_tax,
+                interest: loan_interest_cost,
+                deposit_interest: deposit_interest_cost,
+                costs: firm.costs,
+                corporate_tax,
+                dividend,
+                intermediate_stock_change: firm_intermediate_stock_change,
+                write_off,
+            });
         })?;
-        let mut write_offs = write_offs.into_inner().unwrap();
+        // Firm id order: float addition is not associative, and which worker
+        // staged which firm varies from run to run.
+        let firm_flows = drain_by_id(staged_flows, |flows| flows.firm_id);
+        // A.41 bad debt, collected as borrowers fail and applied to their banks
+        // once every borrower has been settled.
+        let mut write_offs: Vec<BadDebt> = firm_flows
+            .iter()
+            .filter_map(|flows| flows.write_off)
+            .collect();
         let mut household_repossessions: Vec<HouseholdRepossession> = Vec::new();
         // Re-read after the in-place pass: the aggregates below need this
         // quarter's closed rows, not the opening ones.
         let firms = collect_rows_by(ecs, |row: &Firm| row.id)?;
         let firm_stocks = collect_rows_by(ecs, |row: &FirmStocks| row.id)?;
-        dividend_pool += sum_dividend_pool.total();
-        state.audit.profit_sales_revenue = sum_profit_sales_revenue.total();
-        state.audit.profit_inventory_change = sum_profit_inventory_change.total();
-        state.audit.profit_costs = sum_profit_costs.total();
-        state.audit.cost_wages = sum_cost_wages.total();
-        state.audit.cost_intermediate = sum_cost_intermediate.total();
-        state.audit.cost_capital = sum_cost_capital.total();
-        state.audit.cost_production_tax = sum_cost_production_tax.total();
-        state.audit.cost_interest = sum_cost_interest.total();
-        state.audit.cost_deposit_interest = sum_cost_deposit_interest.total();
+        let total = |amount: fn(&FirmFlows) -> f64| firm_flows.iter().map(amount).sum::<f64>();
+        let dividend_pool = total(|flows| flows.dividend);
+        // A.90/A.89 term breakdown -- diagnostic only, see MarketAudit.
+        state.audit.profit_sales_revenue = total(|flows| flows.sales_revenue);
+        state.audit.profit_inventory_change = total(|flows| flows.inventory_change);
+        state.audit.profit_costs = total(|flows| flows.costs);
+        state.audit.cost_wages = total(|flows| flows.wages);
+        state.audit.cost_intermediate = total(|flows| flows.intermediate);
+        state.audit.cost_capital = total(|flows| flows.capital);
+        state.audit.cost_production_tax = total(|flows| flows.production_tax);
+        state.audit.cost_interest = total(|flows| flows.interest);
+        state.audit.cost_deposit_interest = total(|flows| flows.deposit_interest);
 
         let household_income_total: f64 = households.iter().map(|h| positive_part(h.income)).sum();
         let household_count_f = households.len().max(1) as f64;
@@ -4071,7 +4060,7 @@ fn realised_accounting_system(
                 });
             }
         }
-        let firm_corporate_tax_paid = sum_corporate_tax.total();
+        let firm_corporate_tax_paid = total(|flows| flows.corporate_tax);
         update_government_accounts(
             &mut accounts,
             &individuals,
@@ -4154,8 +4143,8 @@ fn realised_accounting_system(
             })
             .map(|receipt| receipt.payment)
             .sum();
-        let inventory_change = sum_inventory_change.total();
-        let intermediate_stock_change = sum_intermediate_stock_change.total();
+        let inventory_change = total(|flows| flows.inventory_change);
+        let intermediate_stock_change = total(|flows| flows.intermediate_stock_change);
         let intermediate_use = firm_intermediate_purchases - intermediate_stock_change;
         // C1: compensation of employees, summed from the *individual* rows, and
         // gross operating surplus as the residual of gross value added. Sourcing
@@ -4328,36 +4317,30 @@ impl SectorSampler {
     }
 }
 
-/// An `f64` running total that a parallel `for_each` body can update.
-///
-/// Chunk-parallel accumulation makes the summation order non-deterministic, and
-/// float addition is not associative, so the totals would drift with thread
-/// count. Each worker therefore keeps its own partial sum, and the partials are
-/// added back in worker order at the end -- a fixed order for a fixed thread
-/// count, and identical to the sequential order when there is one worker.
-struct ParallelSumF64 {
-    partials: Vec<Mutex<f64>>,
-}
-
-impl ParallelSumF64 {
-    fn new() -> Self {
-        let workers = syren::advanced::max_workers() as usize + 1;
-        Self {
-            partials: (0..workers).map(|_| Mutex::new(0.0)).collect(),
-        }
-    }
-
-    fn add(&self, value: f64) {
-        let slot = (syren::advanced::worker_id() as usize).min(self.partials.len() - 1);
-        *self.partials[slot].lock().unwrap() += value;
-    }
-
-    fn total(&self) -> f64 {
-        self.partials
-            .iter()
-            .map(|partial| *partial.lock().unwrap())
-            .sum()
-    }
+/// What one firm contributes to the sector totals of realised accounting.
+#[derive(Clone, Copy)]
+struct FirmFlows {
+    firm_id: u32,
+    /// A.90 terms of realised profit.
+    sales_revenue: f64,
+    /// `P_f ΔS_f`, also the finished-goods part of A.15's changes in stocks.
+    inventory_change: f64,
+    /// A.89 terms of realised costs.
+    wages: f64,
+    intermediate: f64,
+    capital: f64,
+    production_tax: f64,
+    interest: f64,
+    deposit_interest: f64,
+    costs: f64,
+    /// A.98 levies `Σ_f [Π_f]^+`, not `[Σ_f Π_f]^+`: one firm's loss does not
+    /// shelter another's taxable profit.
+    corporate_tax: f64,
+    dividend: f64,
+    /// Actual change in intermediate stocks valued at `P_s`, for A.15.
+    intermediate_stock_change: f64,
+    /// Set if the firm went bankrupt.
+    write_off: Option<BadDebt>,
 }
 
 /// An `f64` running maximum that a parallel `for_each` body can update.
@@ -4536,8 +4519,7 @@ impl RowIndex {
 ///   of the message drain order, and it silently invalidated any code that
 ///   assumed `rows[i].id == i`.
 ///
-/// Rows are staged per worker and concatenated in `worker_id` order, then
-/// sorted by model id.
+/// Rows are staged per worker, then sorted by model id.
 ///
 /// Both properties are load-bearing. The lock-free staging keeps the ECS's
 /// chunk-disjoint parallelism, which an `Arc<Mutex<Vec<T>>>` push discarded at
@@ -4562,11 +4544,16 @@ where
     ecs.for_each::<(Read<T>,), _>(q, |row| {
         stage.push(*row.0);
     })?;
-    let mut stage = stage;
+    Ok(drain_by_id(stage, id))
+}
+
+/// The staged items in ascending order of their model id, which must be unique.
+/// The order in which workers staged them is not reproducible.
+fn drain_by_id<T: Send>(mut stage: WorkerStage<T>, id: impl Fn(&T) -> u32) -> Vec<T> {
     let mut out = Vec::new();
     stage.drain_into(&mut out);
     out.sort_unstable_by_key(id);
-    Ok(out)
+    out
 }
 
 /// Writes a collected row set back to ECS storage, matching on the model id.

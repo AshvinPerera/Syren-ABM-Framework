@@ -22,9 +22,10 @@ Two things make that true, and both are load-bearing:
   concatenated, and which worker sees which rows depends on work stealing, so
   the collected order is otherwise unstable. Every system that iterates a
   collected row set inherits it.
-- Systems that accumulate inside parallel iteration keep a partial per worker
-  and add them back in worker order (`ParallelSumF64`). Float addition is not
-  associative, so summing in completion order would drift with thread count.
+- Totals over agents are summed in model-id order. Systems that close agents in
+  parallel stage one record per agent and sort the records by id before adding
+  them up (`FirmFlows`, `drain_by_id`), because float addition is not
+  associative and which worker visits which agent varies from run to run.
   Maxima use `AtomicMaxF64`, which is order-independent by construction.
 
 Per-agent random draws are keyed on the agent (`rng_for_agent`), so a draw does
@@ -199,7 +200,7 @@ assigned from another. The wage, full-wage, rent, social-benefit and
 corporate-tax circuits each balance to 1e-6, and bank loan volumes equal the
 loan book every quarter including through write-offs and sale discharges.
 Employment reaches the full active population by t5 and holds. Zero
-bankruptcies. Housing clears ~1,284 sales. 37/37 tests pass.
+bankruptcies. Housing clears ~1,284 sales. 38/38 tests pass.
 
 `φ^M = φ^K = 1`, both at A.5.1's value — the capital stock now follows A.5.1's
 own `k`/`d` construction, which is what made `φ^K = 1` stable.

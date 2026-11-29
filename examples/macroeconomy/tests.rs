@@ -356,6 +356,53 @@ fn same_seed_same_trajectory_at_1_and_8_threads() {
     );
 }
 
+/// Every total the model records -- market audit, accounting report, aggregates
+/// and NPL ratios -- after each of `ticks` quarters, with firms spread over
+/// enough blocks of rows that several workers close them.
+fn recorded_totals(scenario: Option<&str>, ticks: u64, threads: usize) -> Vec<String> {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .expect("thread pool");
+    pool.install(|| {
+        let config = MacroeconomyConfig {
+            firms_per_sector: FIRMS_PER_SECTOR,
+            ticks,
+            config_path: scenario.map(|_| PathBuf::from("examples/macroeconomy/config.yaml")),
+            scenario: scenario.map(str::to_owned),
+            ..MacroeconomyConfig::default()
+        };
+        let mut example = build_macroeconomy_model(config, FixtureDataProvider).unwrap();
+        (0..ticks)
+            .map(|_| {
+                example.model.tick().unwrap();
+                let s = macro_state(&example.model).unwrap();
+                // `Debug` prints the shortest decimal that reads back as the same
+                // `f64`, so equal text means equal bits.
+                format!(
+                    "{:?}\n{:?}\n{:?}\n{:?}",
+                    s.audit, s.accounting, s.aggregates, s.npl
+                )
+            })
+            .collect()
+    })
+}
+
+const FIRMS_PER_SECTOR: u32 = 120;
+
+#[test]
+fn recorded_totals_are_bit_identical_at_any_thread_count() {
+    for scenario in [None, Some("household_insolvency")] {
+        let sequential = recorded_totals(scenario, 2, 1);
+        for threads in [1, 2, 4, 8, 8] {
+            assert!(
+                recorded_totals(scenario, 2, threads) == sequential,
+                "{scenario:?}: a run at {threads} threads records other totals"
+            );
+        }
+    }
+}
+
 #[test]
 fn same_seed_reproduces_and_distinct_seeds_diverge() {
     let a = trajectory_bits(42, 4, 4);
