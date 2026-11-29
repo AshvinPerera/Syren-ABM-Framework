@@ -56,6 +56,40 @@ pub enum AccessKind {
     Write,
 }
 
+/// A device limit that an operation exceeds.
+#[cfg(feature = "gpu")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuLimit {
+    /// What is limited.
+    pub what: &'static str,
+    /// Amount the operation needs.
+    pub needed: u64,
+    /// Amount the device supports.
+    pub limit: u64,
+    /// How to stay within the limit.
+    pub remedy: Option<Box<str>>,
+}
+
+#[cfg(feature = "gpu")]
+impl fmt::Display for GpuLimit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            what,
+            needed,
+            limit,
+            remedy,
+        } = self;
+        write!(
+            f,
+            "{what}: {needed} needed, but the device supports {limit}"
+        )?;
+        match remedy {
+            Some(remedy) => write!(f, "; {remedy}"),
+            None => Ok(()),
+        }
+    }
+}
+
 /// Reason why a query's declared component access was invalid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InvalidAccessReason {
@@ -303,6 +337,28 @@ pub enum ExecutionError {
         message: Box<str>,
     },
 
+    /// The GPU device was lost, for example by a driver reset. The world cannot
+    /// use the GPU any more.
+    #[cfg(feature = "gpu")]
+    GpuDeviceLost {
+        /// Reason reported by the device.
+        message: Box<str>,
+    },
+
+    /// An operation needs more of something than the device supports.
+    #[cfg(feature = "gpu")]
+    GpuLimitExceeded {
+        /// The limit.
+        limit: Box<GpuLimit>,
+    },
+
+    /// A system's shader is invalid or does not fit the system's declaration.
+    #[cfg(feature = "gpu")]
+    GpuShaderMismatch {
+        /// Description of the mismatch.
+        message: Box<str>,
+    },
+
     /// A required GPU buffer was missing during dispatch.
     #[cfg(feature = "gpu")]
     GpuMissingBuffer {
@@ -431,6 +487,17 @@ impl fmt::Display for ExecutionError {
             #[cfg(feature = "gpu")]
             ExecutionError::GpuDispatchFailed { message } =>
                 write!(f, "GPU dispatch failed: {}", message),
+
+            #[cfg(feature = "gpu")]
+            ExecutionError::GpuDeviceLost { message } =>
+                write!(f, "GPU device lost: {message}"),
+
+            #[cfg(feature = "gpu")]
+            ExecutionError::GpuLimitExceeded { limit } => limit.fmt(f),
+
+            #[cfg(feature = "gpu")]
+            ExecutionError::GpuShaderMismatch { message } =>
+                write!(f, "GPU shader does not fit its system: {message}"),
 
             #[cfg(feature = "gpu")]
             ExecutionError::GpuMissingBuffer { archetype_id, component_id, access } =>

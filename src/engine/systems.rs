@@ -382,8 +382,9 @@ pub enum SystemBackend {
     GPU,
 }
 
-/// GPU capability trait (feature-gated).
-/// A GPU system is still a `System`, but additionally provides WGSL.
+/// A system that runs as a compute shader.
+///
+/// The workgroup size and the entry point are read from the shader.
 #[cfg(feature = "gpu")]
 pub trait GpuSystem {
     /// WGSL source
@@ -394,9 +395,20 @@ pub trait GpuSystem {
         "main"
     }
 
-    /// Workgroup size (default 256)
-    fn workgroup_size(&self) -> u32 {
-        256
+    /// Whether every invocation accesses only the row whose index is its
+    /// `global_invocation_id.x` (`false` by default), in every column.
+    ///
+    /// An archetype can have more rows than one dispatch can process: the
+    /// workgroup size of the shader times the device's limit of workgroups
+    /// (65,535 on most devices). The run then fails with
+    /// [`ExecutionError::GpuLimitExceeded`], unless this returns `true`: the rows
+    /// are then processed in several dispatches, in each of which the columns
+    /// are bound from the first row of the dispatch on, `entity_len` is its
+    /// number of rows, and `archetype_base` is advanced by its first row. A shader
+    /// that reads other rows or uses `arrayLength` of a column would compute
+    /// wrong results this way.
+    fn accesses_own_row_only(&self) -> bool {
+        false
     }
 
     /// GPU resources read or used by this kernel.

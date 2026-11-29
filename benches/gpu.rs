@@ -15,13 +15,13 @@ mod common;
 use common::{access, column, spawn_columns};
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(bytemuck::Pod, bytemuck::Zeroable, Clone, Copy)]
 struct Energy(u32);
 // SAFETY: one u32 field, no padding.
 unsafe impl GPUPod for Energy {}
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(bytemuck::Pod, bytemuck::Zeroable, Clone, Copy)]
 struct Extra(u32);
 // SAFETY: one u32 field, no padding.
 unsafe impl GPUPod for Extra {}
@@ -79,9 +79,6 @@ impl System for Shader {
 impl GpuSystem for Shader {
     fn shader(&self) -> &'static str {
         self.source
-    }
-    fn workgroup_size(&self) -> u32 {
-        128
     }
 }
 
@@ -415,9 +412,6 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     impl GpuSystem for Producer {
         fn shader(&self) -> &'static str {
             self.inner.source
-        }
-        fn workgroup_size(&self) -> u32 {
-            128
         }
         fn uses_resources(&self) -> &[GPUResourceID] {
             &self.resources

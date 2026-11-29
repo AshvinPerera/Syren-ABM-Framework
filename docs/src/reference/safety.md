@@ -77,13 +77,13 @@ exposes a partially constructed cohort.
 
 ## GPU byte copies
 
-GPU components are copied to and from device buffers as raw bytes. The invariant:
-only `GPUPod` types — fixed-layout, plain-old-data — are mirrored, so a byte copy
-reconstructs a valid value. A component is marked GPU-safe only through
-`register_gpu_component`, `ComponentRegistry::register_gpu::<T>` or
-`ComponentRegistry::mark_gpu_safe::<T>`, and all three require `T: GPUPod`.
-Message bytes are copied to the GPU only for GPU-registered message types, which
-are `bytemuck::Pod` and so have no padding.
+GPU components are copied to and from device buffers as raw bytes, and a shader may
+write any bytes. The invariant: only `GPUPod` types are mirrored. `GPUPod` requires
+`bytemuck::Pod`, so such a type has no padding and every bit pattern is a valid
+value. A component is marked GPU-safe only through `register_gpu_component`,
+`ComponentRegistry::register_gpu::<T>` or `ComponentRegistry::mark_gpu_safe::<T>`, and
+all three require `T: GPUPod`. GPU-registered message types are `bytemuck::Pod` as
+well. That the layout matches the WGSL declaration is the implementor's obligation.
 
 ## When editing near unsafe
 

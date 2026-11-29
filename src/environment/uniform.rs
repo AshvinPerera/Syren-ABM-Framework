@@ -301,7 +301,9 @@ impl GPUResource for EnvUniformBuffer {
 
     fn bindings(&self) -> &[GPUBindingDesc] {
         // One read-only uniform binding.
-        static B: [GPUBindingDesc; 1] = [GPUBindingDesc { read_only: true }];
+        static B: [GPUBindingDesc; 1] = [GPUBindingDesc {
+            kind: crate::gpu::GPUBindingKind::StorageRead,
+        }];
         &B
     }
 

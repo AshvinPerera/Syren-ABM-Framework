@@ -40,6 +40,7 @@ impl Default for SugarscapeConfig {
 }
 
 #[repr(C)]
+#[cfg_attr(feature = "gpu", derive(bytemuck::Pod, bytemuck::Zeroable))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SugarAgent {
     pub id: u32,
@@ -471,10 +472,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     agents[i] = agent;
 }
 "#
-    }
-
-    fn workgroup_size(&self) -> u32 {
-        64
     }
 }
 

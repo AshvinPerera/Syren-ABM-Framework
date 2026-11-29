@@ -106,6 +106,8 @@ pub use spawn::SpawnError;
 
 pub use move_error::MoveError;
 
+#[cfg(feature = "gpu")]
+pub use execution::GpuLimit;
 pub use execution::{
     AccessKind, BoundaryAccessFailure, ExecutionError, InvalidAccessReason, QueryTypeMismatchError,
 };

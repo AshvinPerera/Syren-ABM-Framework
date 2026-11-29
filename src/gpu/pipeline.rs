@@ -1,327 +1,231 @@
-﻿//! # GPU Compute Pipeline Cache
+﻿//! Compute pipelines of systems and of the engine's own kernels.
 //!
-//! This module provides a **compute pipeline cache** for the GPU execution backend.
-//! It is responsible for creating, storing, and reusing `wgpu::ComputePipeline`
-//! objects and their associated `BindGroupLayout`s.
+//! # Binding model of systems
 //!
-//! ## Purpose
-//!
-//! * each ECS system is compiled into a GPU pipeline **at most once per binding layout**,
-//! * pipelines are reused across frames and dispatches,
-//! * bind group layouts remain stable and compatible with system access signatures.
-//!
-//! The cache is indexed by `(SystemID, binding_count)`, where `binding_count`
-//! reflects the number of component buffers (reads + writes) plus a uniform
-//! parameter buffer.
-//!
-//! ---
-//!
-//! ## Binding model
-//!
-//! Pipelines created by this module follow a strict binding convention:
-//!
-//! * Bindings `0..N-1` - storage buffers for component columns
-//! * Binding `N` - uniform buffer containing per-dispatch parameters
-//!
-//! This layout is compatible with archetype-based dispatch, where each archetype
-//! instance binds a different set of buffers while reusing the same pipeline.
-//!
-//! ---
-//!
-//! ## Safety and invariants
-//!
-//! * All pipelines are created for **compute-only** execution.
-//! * Shader source is assumed to be valid WGSL.
-//! * Binding layouts must exactly match the shader's declared bindings.
-//! * Pipeline creation errors are surfaced as ECS execution errors.
-//!
-//! ---
-//!
-//! ## Usage
-//!
-//! The cache is owned by the GPU runtime and accessed during dispatch via
-//! [`PipelineCache::get_or_create`]. Callers must ensure that:
-//!
-//! * `binding_count` matches the system's access signature,
-//! * `shader_wgsl` and `entry_point` are consistent for a given `SystemID`.
-//!
-
-#![cfg(feature = "gpu")]
+//! Group 0 holds the component columns the system reads, then those it writes
+//! (both by ascending component id), then the uniform `Params`. Group 1 holds
+//! the bindings of the system's GPU resources, in declaration order.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use crate::engine::error::{ECSError, ECSResult, ExecutionError};
-use crate::engine::types::SystemID;
+use smallvec::SmallVec;
 
-use crate::gpu::GPUBindingDesc;
-use crate::gpu::GPUContext;
+use crate::engine::error::ECSResult;
+use crate::gpu::resource::{GPUBindingDesc, GPUBindingKind};
+use crate::gpu::runtime::DeviceRuntime;
+use crate::gpu::shader::{mismatch, ShaderInfo};
 
-type PipelineKey = (SystemID, u64, u64, usize, usize, usize, u64);
-type PipelineEntry = (
-    wgpu::ComputePipeline,
-    wgpu::BindGroupLayout,
-    Option<wgpu::BindGroupLayout>,
-);
-type PipelineRefs<'a> = (
-    &'a wgpu::ComputePipeline,
-    &'a wgpu::BindGroupLayout,
-    Option<&'a wgpu::BindGroupLayout>,
-);
+/// Identity of a `'static` string: its address and length.
+type TextKey = (usize, usize);
 
-#[inline]
-pub(crate) fn hash_str(s: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    s.hash(&mut h);
-    h.finish()
+fn text_key(text: &'static str) -> TextKey {
+    (text.as_ptr() as usize, text.len())
 }
 
-#[inline]
-fn hash_resource_layout(descriptions: &[GPUBindingDesc]) -> u64 {
-    let mut hash: u64 = 1469598103934665603;
-    for description in descriptions {
-        hash ^= description.key() as u64;
-        hash = hash.wrapping_mul(1099511628211);
-    }
-    hash
+type Layout = SmallVec<[GPUBindingDesc; 8]>;
+
+/// Identity of a system's pipeline. Equal shader texts at different addresses
+/// have different keys, which costs a second pipeline and nothing else.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct SystemKey {
+    shader: TextKey,
+    entry_point: TextKey,
+    reads: usize,
+    writes: usize,
+    resources: Layout,
 }
 
-/// Cache of GPU compute pipelines and their bind group layouts.
-///
-/// ## Role
-/// Stores `wgpu::ComputePipeline` objects keyed by `(SystemID, binding_count)`,
-/// allowing systems to reuse pipelines across dispatches.
-///
-/// ## Design
-/// * One pipeline per system per binding layout
-/// * Pipelines are created lazily on first use
-/// * Layouts are stored alongside pipelines to guarantee compatibility
-///
-/// ## Thread safety
-/// This type is not thread-safe by itself and must be externally synchronized
-/// by the GPU runtime.
+/// Pipeline of a GPU system.
 #[derive(Debug)]
-pub struct PipelineCache {
-    map: HashMap<PipelineKey, PipelineEntry>,
+pub(crate) struct SystemPipeline {
+    pub(crate) pipeline: wgpu::ComputePipeline,
+    pub(crate) columns: wgpu::BindGroupLayout,
+    pub(crate) resources: Option<wgpu::BindGroupLayout>,
+    pub(crate) shader: ShaderInfo,
+}
+
+/// What a system's pipeline depends on.
+pub(crate) struct SystemPipelineDesc<'a> {
+    pub(crate) shader: &'static str,
+    pub(crate) entry_point: &'static str,
+    /// Number of columns that are only read.
+    pub(crate) reads: usize,
+    /// Number of columns that are written.
+    pub(crate) writes: usize,
+    /// Bindings of group 1.
+    pub(crate) resources: &'a [GPUBindingDesc],
+}
+
+/// Pipeline of an engine kernel with one bind group.
+#[cfg(feature = "messaging_gpu")]
+#[derive(Debug)]
+pub(crate) struct KernelPipeline {
+    pub(crate) pipeline: wgpu::ComputePipeline,
+    pub(crate) bindings: wgpu::BindGroupLayout,
+}
+
+/// Pipelines of one device, created on first use.
+#[derive(Debug, Default)]
+pub(crate) struct PipelineCache {
+    systems: HashMap<SystemKey, Arc<SystemPipeline>>,
+    #[cfg(feature = "messaging_gpu")]
+    kernels: HashMap<(TextKey, TextKey, Layout), Arc<KernelPipeline>>,
 }
 
 impl PipelineCache {
-    /// Creates an empty pipeline cache.
-    pub fn new() -> Self {
-        Self {
-            map: HashMap::new(),
-        }
+    pub(crate) fn new() -> Self {
+        Self::default()
     }
 
-    /// Retrieves an existing compute pipeline or creates a new one.
+    /// Returns the pipeline of a system.
     ///
-    /// ## Parameters
-    /// * `context` - GPU device context
-    /// * `system_id` - ECS system identifier
-    /// * `shader_wgsl` - WGSL compute shader source
-    /// * `entry_point` - shader entry point function
-    /// * `binding_count` - number of bind group entries
-    ///
-    /// ## Semantics
-    /// * If a pipeline for `(system_id, binding_count)` exists, it is reused.
-    /// * Otherwise, a new pipeline and bind group layout are created and cached.
-    ///
-    /// ## Errors
-    /// Returns an error if pipeline creation fails, typically due to:
-    /// * invalid WGSL source
-    /// * binding layout mismatch
-    /// * GPU driver or device errors
-    // The cache key is intentionally supplied as separate dispatch facts at
-    // call sites; bundling them obscures the shader/resource identity contract.
-    #[allow(clippy::too_many_arguments)]
-    pub fn get_or_create(
+    /// # Errors
+    /// [`ExecutionError::GpuShaderMismatch`](crate::ExecutionError::GpuShaderMismatch)
+    /// if the shader is invalid or writes a read-only resource, and
+    /// [`ExecutionError::GpuDispatchFailed`](crate::ExecutionError::GpuDispatchFailed)
+    /// with wgpu's message if the shader does not fit the bindings.
+    pub(crate) fn system(
         &mut self,
-        context: &GPUContext,
-        system_id: SystemID,
-        shader_wgsl: &'static str,
-        entry_point: &'static str,
-        read_count: usize,
-        write_count: usize,
-        resource_layout: &[GPUBindingDesc],
-    ) -> ECSResult<PipelineRefs<'_>> {
-        let shader_hash = hash_str(shader_wgsl);
-        let entry_hash = hash_str(entry_point);
-
-        let group1_len = resource_layout.len();
-        let group1_sig = hash_resource_layout(resource_layout);
-
-        let key = (
-            system_id,
-            shader_hash,
-            entry_hash,
-            read_count,
-            write_count,
-            group1_len,
-            group1_sig,
-        );
-
-        if let std::collections::hash_map::Entry::Vacant(e) = self.map.entry(key) {
-            let (pipeline, bgl0, bgl1) = create_pipeline(
-                context,
-                shader_wgsl,
-                entry_point,
-                read_count,
-                write_count,
-                resource_layout,
-            )
-            .map_err(|e| ECSError::from(ExecutionError::GpuDispatchFailed { message: e.into() }))?;
-
-            e.insert((pipeline, bgl0, bgl1));
+        runtime: &DeviceRuntime,
+        desc: &SystemPipelineDesc<'_>,
+    ) -> ECSResult<Arc<SystemPipeline>> {
+        let key = SystemKey {
+            shader: text_key(desc.shader),
+            entry_point: text_key(desc.entry_point),
+            reads: desc.reads,
+            writes: desc.writes,
+            resources: desc.resources.into(),
+        };
+        if let Some(pipeline) = self.systems.get(&key) {
+            return Ok(Arc::clone(pipeline));
         }
+        let pipeline = Arc::new(create_system_pipeline(runtime, desc)?);
+        self.systems.insert(key, Arc::clone(&pipeline));
+        Ok(pipeline)
+    }
 
-        let (pipeline, bgl0, bgl1) = self.map.get(&key).unwrap();
-        Ok((pipeline, bgl0, bgl1.as_ref()))
+    /// Returns the pipeline of an engine kernel.
+    #[cfg(feature = "messaging_gpu")]
+    pub(crate) fn kernel(
+        &mut self,
+        runtime: &DeviceRuntime,
+        shader: &'static str,
+        entry_point: &'static str,
+        bindings: &[GPUBindingDesc],
+    ) -> ECSResult<Arc<KernelPipeline>> {
+        let key = (text_key(shader), text_key(entry_point), bindings.into());
+        if let Some(pipeline) = self.kernels.get(&key) {
+            return Ok(Arc::clone(pipeline));
+        }
+        let pipeline = runtime.scope(entry_point, || {
+            let layout = bind_group_layout(runtime, entry_point, bindings, None);
+            KernelPipeline {
+                pipeline: compute_pipeline(runtime, shader, entry_point, &[Some(&layout)]),
+                bindings: layout,
+            }
+        })?;
+        let pipeline = Arc::new(pipeline);
+        self.kernels.insert(key, Arc::clone(&pipeline));
+        Ok(pipeline)
     }
 }
 
-/// Creates a compute pipeline and its bind group layout.
-///
-/// ## Binding layout
-/// * Storage buffers: `0..binding_count-1`
-/// * Uniform buffer: `binding_count-1`
-///
-/// ## Parameters
-/// * `context` - GPU device context
-/// * `shader_wgsl` - WGSL shader source
-/// * `entry_point` - compute entry point
-/// * `binding_count` - total number of bindings
-///
-/// ## Errors
-/// Returns an error string if pipeline creation fails.
-fn create_pipeline(
-    context: &GPUContext,
-    shader_wgsl: &'static str,
-    entry_point: &'static str,
-    read_count: usize,
-    write_count: usize,
-    resource_layout: &[GPUBindingDesc],
-) -> Result<
-    (
-        wgpu::ComputePipeline,
-        wgpu::BindGroupLayout,
-        Option<wgpu::BindGroupLayout>,
-    ),
-    String,
-> {
-    let resource_count = resource_layout.len();
+fn create_system_pipeline(
+    runtime: &DeviceRuntime,
+    desc: &SystemPipelineDesc<'_>,
+) -> ECSResult<SystemPipeline> {
+    let shader = ShaderInfo::parse(desc.shader, desc.entry_point)?;
+    for &binding in &shader.writable_resources {
+        let declared = desc.resources.get(binding as usize).map(|d| d.kind);
+        if declared.is_some_and(|kind| kind != GPUBindingKind::StorageReadWrite) {
+            return Err(mismatch(format!(
+                "group 1 binding {binding} is read_write in the shader, but the system only reads the resource"
+            )));
+        }
+    }
 
-    // group(0): reads + writes + params
-    let mut entries0 = Vec::with_capacity(read_count + write_count + 1);
+    let column = |kind| GPUBindingDesc { kind };
+    let mut columns: Layout = SmallVec::new();
+    columns.resize(desc.reads, column(GPUBindingKind::StorageRead));
+    columns.resize(
+        desc.reads + desc.writes,
+        column(GPUBindingKind::StorageReadWrite),
+    );
+    columns.push(column(GPUBindingKind::Uniform));
+    let params = columns.len() - 1;
 
-    // read-only storage
-    for i in 0..read_count {
-        entries0.push(wgpu::BindGroupLayoutEntry {
-            binding: i as u32,
+    runtime.scope("creating the pipeline of a GPU system", || {
+        let columns = bind_group_layout(runtime, "syren_columns", &columns, Some(params));
+        let resources = (!desc.resources.is_empty())
+            .then(|| bind_group_layout(runtime, "syren_resources", desc.resources, None));
+        let layouts: Vec<Option<&wgpu::BindGroupLayout>> = std::iter::once(&columns)
+            .chain(&resources)
+            .map(Some)
+            .collect();
+        let pipeline = compute_pipeline(runtime, desc.shader, desc.entry_point, &layouts);
+        SystemPipeline {
+            pipeline,
+            columns,
+            resources,
+            shader,
+        }
+    })
+}
+
+/// Layout of buffers at consecutive bindings; the one at `dynamic` has a
+/// dynamic offset.
+fn bind_group_layout(
+    runtime: &DeviceRuntime,
+    label: &str,
+    bindings: &[GPUBindingDesc],
+    dynamic: Option<usize>,
+) -> wgpu::BindGroupLayout {
+    let entries: SmallVec<[wgpu::BindGroupLayoutEntry; 8]> = bindings
+        .iter()
+        .enumerate()
+        .map(|(binding, desc)| wgpu::BindGroupLayoutEntry {
+            binding: binding as u32,
             visibility: wgpu::ShaderStages::COMPUTE,
             ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Storage { read_only: true },
-                has_dynamic_offset: false,
+                ty: desc.kind.binding_type(),
+                has_dynamic_offset: dynamic == Some(binding),
                 min_binding_size: None,
             },
             count: None,
-        });
-    }
-
-    // read-write storage
-    for j in 0..write_count {
-        let binding = (read_count + j) as u32;
-        entries0.push(wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Storage { read_only: false },
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        });
-    }
-
-    // uniform
-    let params_binding = (read_count + write_count) as u32;
-    entries0.push(wgpu::BindGroupLayoutEntry {
-        binding: params_binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Uniform,
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    });
-
-    let bgl0 = context
+        })
+        .collect();
+    runtime
+        .context
         .device
         .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("abm_bgl_group0"),
-            entries: &entries0,
-        });
+            label: Some(label),
+            entries: &entries,
+        })
+}
 
-    // group(1): resources
-    let bgl1 = if resource_count > 0 {
-        let mut entries1 = Vec::with_capacity(resource_count);
-        for (k, desc) in resource_layout.iter().enumerate() {
-            entries1.push(wgpu::BindGroupLayoutEntry {
-                binding: k as u32,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage {
-                        read_only: desc.read_only,
-                    },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            });
-        }
-
-        Some(
-            context
-                .device
-                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: Some("abm_bgl_group1"),
-                    entries: &entries1,
-                }),
-        )
-    } else {
-        None
-    };
-
-    let mut layouts: Vec<Option<&wgpu::BindGroupLayout>> = vec![Some(&bgl0)];
-    if let Some(ref b) = bgl1 {
-        layouts.push(Some(b));
-    }
-
-    let pl = context
-        .device
-        .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("abm_pipeline_layout"),
-            bind_group_layouts: &layouts,
-            immediate_size: 0,
-        });
-
-    let module = context
-        .device
-        .create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("abm_shader"),
-            source: wgpu::ShaderSource::Wgsl(shader_wgsl.into()),
-        });
-
-    let pipeline = context
-        .device
-        .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("abm_compute_pipeline"),
-            layout: Some(&pl),
-            module: &module,
-            entry_point: Some(entry_point),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            cache: None,
-        });
-
-    Ok((pipeline, bgl0, bgl1))
+fn compute_pipeline(
+    runtime: &DeviceRuntime,
+    shader: &'static str,
+    entry_point: &'static str,
+    layouts: &[Option<&wgpu::BindGroupLayout>],
+) -> wgpu::ComputePipeline {
+    let device = &runtime.context.device;
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(entry_point),
+        bind_group_layouts: layouts,
+        immediate_size: 0,
+    });
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(entry_point),
+        source: wgpu::ShaderSource::Wgsl(shader.into()),
+    });
+    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(entry_point),
+        layout: Some(&layout),
+        module: &module,
+        entry_point: Some(entry_point),
+        compilation_options: wgpu::PipelineCompilationOptions::default(),
+        cache: None,
+    })
 }

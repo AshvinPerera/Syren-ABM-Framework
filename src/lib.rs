@@ -79,7 +79,11 @@ pub use engine::entity::{Entity, EntityLocation};
 pub use engine::component::{Bundle, ComponentDesc, ComponentRegistry, DynamicBundle, Signature};
 
 #[cfg(feature = "gpu")]
+pub use bytemuck;
+#[cfg(feature = "gpu")]
 pub use engine::component::{register_gpu_component, GPUPod};
+#[cfg(feature = "gpu")]
+pub use engine::error::GpuLimit;
 
 // Reduction primitives
 

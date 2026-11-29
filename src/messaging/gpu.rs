@@ -12,7 +12,8 @@ use bytemuck::{Pod, Zeroable};
 use crate::engine::error::{ECSError, ECSResult, ExecutionError};
 use crate::engine::types::{ChannelID, GPUResourceID};
 use crate::gpu::{
-    BoundaryGpuDispatch, BoundaryKernelDesc, GPUBindingDesc, GPUContext, GPUResource,
+    BoundaryGpuDispatch, BoundaryKernelDesc, GPUBindingDesc, GPUBindingKind, GPUContext,
+    GPUResource,
 };
 
 use super::error::MessagingError;
@@ -727,22 +728,48 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 "#;
 
 const BINDINGS: [GPUBindingDesc; 6] = [
-    GPUBindingDesc { read_only: true },
-    GPUBindingDesc { read_only: false },
-    GPUBindingDesc { read_only: false },
-    GPUBindingDesc { read_only: true },
-    GPUBindingDesc { read_only: true },
-    GPUBindingDesc { read_only: false },
+    GPUBindingDesc {
+        kind: GPUBindingKind::StorageRead,
+    },
+    GPUBindingDesc {
+        kind: GPUBindingKind::StorageReadWrite,
+    },
+    GPUBindingDesc {
+        kind: GPUBindingKind::StorageReadWrite,
+    },
+    GPUBindingDesc {
+        kind: GPUBindingKind::StorageRead,
+    },
+    GPUBindingDesc {
+        kind: GPUBindingKind::StorageRead,
+    },
+    GPUBindingDesc {
+        kind: GPUBindingKind::StorageReadWrite,
+    },
 ];
 
 const FINALISE_BINDINGS: [GPUBindingDesc; 7] = [
-    GPUBindingDesc { read_only: true },
-    GPUBindingDesc { read_only: true },
-    GPUBindingDesc { read_only: true },
-    GPUBindingDesc { read_only: false },
-    GPUBindingDesc { read_only: false },
-    GPUBindingDesc { read_only: false },
-    GPUBindingDesc { read_only: false },
+    GPUBindingDesc {
+        kind: GPUBindingKind::StorageRead,
+    },
+    GPUBindingDesc {
+        kind: GPUBindingKind::StorageRead,
+    },
+    GPUBindingDesc {
+        kind: GPUBindingKind::StorageRead,
+    },
+    GPUBindingDesc {
+        kind: GPUBindingKind::StorageReadWrite,
+    },
+    GPUBindingDesc {
+        kind: GPUBindingKind::StorageReadWrite,
+    },
+    GPUBindingDesc {
+        kind: GPUBindingKind::StorageReadWrite,
+    },
+    GPUBindingDesc {
+        kind: GPUBindingKind::StorageReadWrite,
+    },
 ];
 
 const CONTROL_WORDS: usize = 24;
@@ -948,7 +975,7 @@ impl GpuMessageResource {
     /// finalise path.
     pub(crate) fn download_gpu_raw_into(
         &mut self,
-        dispatch: &BoundaryGpuDispatch<'_>,
+        dispatch: &BoundaryGpuDispatch,
         raw: &mut super::aligned_buffer::AlignedBuffer,
     ) -> ECSResult<()> {
         self.ensure_buffers(dispatch.context());
@@ -1022,7 +1049,7 @@ impl GpuMessageResource {
     /// CPU consumers.
     pub(crate) fn finalise_gpu(
         &mut self,
-        dispatch: &mut BoundaryGpuDispatch<'_>,
+        dispatch: &mut BoundaryGpuDispatch,
         needs_cpu_download: bool,
     ) -> ECSResult<GpuFinaliseOutput> {
         self.ensure_buffers(dispatch.context());
@@ -1039,14 +1066,11 @@ impl GpuMessageResource {
             entry(6, &buffers.scratch),
         ];
         dispatch.dispatch(BoundaryKernelDesc {
-            label: "syren_gpu_message_finalise",
             shader: WGSL_FINALISE_KERNEL,
             entry_point: "main",
             bindings: &FINALISE_BINDINGS,
             entries: &entries,
             workgroups_x: 1,
-            workgroups_y: 1,
-            workgroups_z: 1,
         })?;
 
         let control = read_control_words(dispatch.context(), &buffers.control)?;

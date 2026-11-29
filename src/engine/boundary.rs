@@ -188,7 +188,7 @@ impl<'a> BoundaryContext<'a> {
     pub(crate) fn with_gpu_dispatch<R>(
         &mut self,
         f: impl FnOnce(
-            &mut crate::gpu::BoundaryGpuDispatch<'_>,
+            &mut crate::gpu::BoundaryGpuDispatch,
             &mut crate::gpu::GPUResourceRegistry,
         ) -> ECSResult<R>,
     ) -> ECSResult<Option<R>> {

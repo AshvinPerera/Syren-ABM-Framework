@@ -29,33 +29,42 @@
 //!
 //! The entire module is gated behind the `gpu` feature flag.
 
-#![cfg(feature = "gpu")]
-
 use std::any::Any;
 use std::fmt;
+use std::sync::Arc;
 
 use crate::engine::error::{ECSError, ECSResult, ExecutionError};
 use crate::engine::types::GPUResourceID;
 
+use crate::gpu::runtime::{shared_runtime, DeviceRuntime};
 use crate::gpu::GPUContext;
 
-/// Describes one bindable GPU buffer entry for a resource.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct GPUBindingDesc {
-    /// Whether the binding is read-only (storage read) or read-write (storage read_write).
-    pub read_only: bool,
+/// How a shader accesses a buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GPUBindingKind {
+    /// `var<uniform>`.
+    Uniform,
+    /// `var<storage, read>`.
+    StorageRead,
+    /// `var<storage, read_write>`.
+    StorageReadWrite,
 }
 
-impl GPUBindingDesc {
-    /// Compact key for pipeline-cache hashing.
-    #[inline]
-    pub fn key(self) -> u8 {
-        if self.read_only {
-            1
-        } else {
-            2
+impl GPUBindingKind {
+    pub(crate) fn binding_type(self) -> wgpu::BufferBindingType {
+        match self {
+            Self::Uniform => wgpu::BufferBindingType::Uniform,
+            Self::StorageRead => wgpu::BufferBindingType::Storage { read_only: true },
+            Self::StorageReadWrite => wgpu::BufferBindingType::Storage { read_only: false },
         }
     }
+}
+
+/// Describes one bindable GPU buffer entry for a resource.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GPUBindingDesc {
+    /// How shaders access the buffer.
+    pub kind: GPUBindingKind,
 }
 
 /// Trait implemented by world-owned GPU resources.
@@ -113,7 +122,6 @@ pub trait GPUResource: Send + Sync {
     fn as_any_mut(&mut self) -> &mut dyn Any;
 }
 
-#[cfg(feature = "gpu")]
 struct GPUResourceEntry {
     resource: Box<dyn GPUResource>,
     created: bool,
@@ -128,20 +136,31 @@ struct GPUResourceEntry {
 /// * Assigns stable `GPUResourceID`s.
 /// * Tracks CPU to GPU dirtiness and GPU to CPU pending downloads.
 /// * Enforces explicit synchronization.
-#[cfg(feature = "gpu")]
 #[derive(Default)]
 pub struct GPUResourceRegistry {
     entries: Vec<GPUResourceEntry>,
+    /// The device of this world, once it has used the GPU.
+    runtime: Option<Arc<DeviceRuntime>>,
     next_id: GPUResourceID,
     binding_generation: u64,
 }
 
-#[cfg(feature = "gpu")]
 impl GPUResourceRegistry {
     #[inline]
     /// Creates an empty GPU resource registry.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns the device of this world, which is the shared device at the time
+    /// of the first call.
+    pub(crate) fn runtime(&mut self) -> ECSResult<Arc<DeviceRuntime>> {
+        let runtime = match &self.runtime {
+            Some(runtime) => Arc::clone(runtime),
+            None => Arc::clone(self.runtime.insert(shared_runtime()?)),
+        };
+        runtime.check()?;
+        Ok(runtime)
     }
 
     /// Registers a new world-owned GPU resource and returns its ID.
@@ -295,7 +314,6 @@ impl GPUResourceRegistry {
     }
 }
 
-#[cfg(feature = "gpu")]
 impl fmt::Debug for GPUResourceRegistry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GPUResourceRegistry")

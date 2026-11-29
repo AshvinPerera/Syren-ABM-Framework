@@ -10,7 +10,7 @@ use crate::engine::types::{ArchetypeID, ChunkID, ComponentID};
 #[cfg(feature = "gpu")]
 use crate::engine::dirty::DirtyChunks;
 
-use crate::gpu::GPUContext;
+use crate::gpu::runtime::DeviceRuntime;
 
 #[inline]
 fn align_to_4(bytes: usize) -> usize {
@@ -21,6 +21,7 @@ fn align_to_4(bytes: usize) -> usize {
 struct BufferEntry {
     buffer: wgpu::Buffer,
     bytes: usize,
+    row_size: usize,
 }
 
 #[derive(Debug)]
@@ -86,7 +87,7 @@ impl Mirror {
     /// Upload dirty chunks for the required signature.
     pub fn upload_signature_dirty_chunks(
         &mut self,
-        context: &GPUContext,
+        runtime: &DeviceRuntime,
         archetypes: &[Archetype],
         signature: &Signature,
         dirty: &DirtyChunks,
@@ -105,7 +106,7 @@ impl Mirror {
             for &component_id in &component_ids {
                 if archetype.has(component_id) {
                     let (size, _) = self.ensure_gpu_safe(component_id, registry)?;
-                    self.upload_column_dirty_chunks(context, archetype, component_id, size, dirty)?;
+                    self.upload_column_dirty_chunks(runtime, archetype, component_id, size, dirty)?;
                 }
             }
         }
@@ -115,7 +116,7 @@ impl Mirror {
 
     pub fn download_signature(
         &mut self,
-        context: &GPUContext,
+        runtime: &DeviceRuntime,
         archetypes: &mut [Archetype],
         signature: &Signature,
         registry: &ComponentRegistry,
@@ -137,13 +138,14 @@ impl Mirror {
 
                     let bytes_total = align_to_4(len * size);
                     self.ensure_buffer(
-                        context,
+                        runtime,
                         archetype.archetype_id(),
                         component_id,
                         bytes_total,
-                    );
+                        size,
+                    )?;
                     self.ensure_readback_buffer(
-                        context,
+                        runtime,
                         archetype.archetype_id(),
                         component_id,
                         bytes_total,
@@ -158,27 +160,46 @@ impl Mirror {
             }
         }
 
-        self.download_columns_batched(context, archetypes, &tasks)?;
+        self.download_columns_batched(runtime, archetypes, &tasks)?;
         Ok(())
     }
 
-    pub fn buffer_for(
+    /// Size of one row of a mirrored column.
+    pub(crate) fn row_size(&self, archetype: ArchetypeID, component: ComponentID) -> Option<u64> {
+        let entry = self.buffers.get(&(archetype, component))?;
+        Some(entry.row_size as u64)
+    }
+
+    /// Binding of a mirrored column, limited to `(first row, rows)` if given.
+    pub(crate) fn binding(
         &self,
         archetype: ArchetypeID,
-        component_id: ComponentID,
-    ) -> Option<&wgpu::Buffer> {
-        self.buffers
-            .get(&(archetype, component_id))
-            .map(|e| &e.buffer)
+        component: ComponentID,
+        rows: Option<(u32, u32)>,
+    ) -> Option<wgpu::BufferBinding<'_>> {
+        let entry = self.buffers.get(&(archetype, component))?;
+        let row_size = entry.row_size as u64;
+        let (first, count) = match rows {
+            Some((first, count)) => (u64::from(first), Some(u64::from(count))),
+            None => (0, None),
+        };
+        Some(wgpu::BufferBinding {
+            buffer: &entry.buffer,
+            offset: first * row_size,
+            size: count.and_then(|count| {
+                wgpu::BufferSize::new(align_to_4(count as usize * entry.row_size) as u64)
+            }),
+        })
     }
 
     fn ensure_buffer(
         &mut self,
-        context: &GPUContext,
+        runtime: &DeviceRuntime,
         archetype: ArchetypeID,
         component_id: ComponentID,
         bytes: usize,
-    ) {
+        row_size: usize,
+    ) -> ECSResult<()> {
         let key = (archetype, component_id);
 
         let recreate = match self.buffers.get(&key) {
@@ -189,22 +210,36 @@ impl Mirror {
         if recreate {
             let label = format!("abm_component_storage[a{} c{}]", archetype, component_id);
 
-            let buffer = context.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(&label),
-                size: bytes as u64,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_DST
-                    | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            });
-            self.buffers.insert(key, BufferEntry { buffer, bytes });
+            runtime.check_storage_size(bytes as u64)?;
+            let buffer = runtime.scope("creating a column buffer", || {
+                runtime
+                    .context
+                    .device
+                    .create_buffer(&wgpu::BufferDescriptor {
+                        label: Some(&label),
+                        size: bytes as u64,
+                        usage: wgpu::BufferUsages::STORAGE
+                            | wgpu::BufferUsages::COPY_DST
+                            | wgpu::BufferUsages::COPY_SRC,
+                        mapped_at_creation: false,
+                    })
+            })?;
+            self.buffers.insert(
+                key,
+                BufferEntry {
+                    buffer,
+                    bytes,
+                    row_size,
+                },
+            );
             self.binding_generation = self.binding_generation.wrapping_add(1);
         }
+        Ok(())
     }
 
     fn ensure_readback_buffer(
         &mut self,
-        context: &GPUContext,
+        runtime: &DeviceRuntime,
         archetype: ArchetypeID,
         component_id: ComponentID,
         bytes: usize,
@@ -219,12 +254,15 @@ impl Mirror {
         if recreate {
             let label = format!("abm_readback_staging[a{} c{}]", archetype, component_id);
 
-            let buffer = context.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(&label),
-                size: bytes as u64,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+            let buffer = runtime
+                .context
+                .device
+                .create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(&label),
+                    size: bytes as u64,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
             self.readback_buffers
                 .insert(key, ReadbackEntry { buffer, bytes });
         }
@@ -232,7 +270,7 @@ impl Mirror {
 
     fn upload_column_dirty_chunks(
         &mut self,
-        context: &GPUContext,
+        runtime: &DeviceRuntime,
         archetype: &Archetype,
         component_id: ComponentID,
         component_size: usize,
@@ -250,7 +288,13 @@ impl Mirror {
         let require_aligned = component_size.is_multiple_of(4);
 
         let bytes_total = align_to_4(len * component_size);
-        self.ensure_buffer(context, archetype.archetype_id(), component_id, bytes_total);
+        self.ensure_buffer(
+            runtime,
+            archetype.archetype_id(),
+            component_id,
+            bytes_total,
+            component_size,
+        )?;
 
         // Determine dirty chunks and clear them in the tracker.
         let mut dirty_chunks =
@@ -264,7 +308,7 @@ impl Mirror {
         dirty_chunks.sort_unstable();
 
         if !require_aligned {
-            return self.upload_column_full(context, archetype, component_id, component_size);
+            return self.upload_column_full(runtime, archetype, component_id, component_size);
         }
 
         let storage = self
@@ -310,11 +354,12 @@ impl Mirror {
 
             // Ensure alignment for write_buffer
             if !byte_off.is_multiple_of(4) || !bytes.is_multiple_of(4) {
-                return self.upload_column_full(context, archetype, component_id, component_size);
+                return self.upload_column_full(runtime, archetype, component_id, component_size);
             }
 
             let src = unsafe { std::slice::from_raw_parts(ptr, bytes) };
-            context
+            runtime
+                .context
                 .queue
                 .write_buffer(&storage.buffer, byte_off as u64, src);
         }
@@ -324,7 +369,7 @@ impl Mirror {
 
     fn upload_column_full(
         &mut self,
-        context: &GPUContext,
+        runtime: &DeviceRuntime,
         archetype: &Archetype,
         component_id: ComponentID,
         component_size: usize,
@@ -335,7 +380,13 @@ impl Mirror {
         }
 
         let bytes_total = align_to_4(len * component_size);
-        self.ensure_buffer(context, archetype.archetype_id(), component_id, bytes_total);
+        self.ensure_buffer(
+            runtime,
+            archetype.archetype_id(),
+            component_id,
+            bytes_total,
+            component_size,
+        )?;
 
         let storage = self
             .buffers
@@ -370,13 +421,16 @@ impl Mirror {
             offset += bytes;
         }
 
-        context.queue.write_buffer(&storage.buffer, 0, &host);
+        runtime
+            .context
+            .queue
+            .write_buffer(&storage.buffer, 0, &host);
         Ok(())
     }
 
     fn download_columns_batched(
         &mut self,
-        context: &GPUContext,
+        runtime: &DeviceRuntime,
         archetypes: &mut [Archetype],
         tasks: &[DownloadTask],
     ) -> ECSResult<()> {
@@ -384,11 +438,13 @@ impl Mirror {
             return Ok(());
         }
 
-        let mut encoder = context
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("abm_readback_encoder"),
-            });
+        let mut encoder =
+            runtime
+                .context
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("abm_readback_encoder"),
+                });
 
         for task in tasks {
             let storage = self
@@ -408,7 +464,7 @@ impl Mirror {
             );
         }
 
-        context.queue.submit(Some(encoder.finish()));
+        runtime.context.queue.submit(Some(encoder.finish()));
 
         let mut receivers = Vec::with_capacity(tasks.len());
         for task in tasks {
@@ -424,7 +480,8 @@ impl Mirror {
             receivers.push(receiver);
         }
 
-        context
+        runtime
+            .context
             .device
             .poll(wgpu::PollType::Wait {
                 submission_index: None,

@@ -8,7 +8,7 @@ use syren::{
 };
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(bytemuck::Pod, bytemuck::Zeroable, Clone, Copy, Debug, PartialEq, Eq)]
 struct DispatchValue {
     value: u32,
 }
@@ -88,10 +88,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     fn entry_point(&self) -> &'static str {
         "main"
-    }
-
-    fn workgroup_size(&self) -> u32 {
-        64
     }
 }
 

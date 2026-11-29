@@ -87,35 +87,47 @@ pub fn register_component<T: 'static + Send + Sync>() -> ECSResult<ComponentID> 
 /// * use inside GPU storage or uniform buffers,
 /// * round-tripping between CPU and GPU without transformation.
 ///
-/// ## Safety
-/// This trait is **unsafe** because incorrect implementations can cause
-/// undefined behaviour on the GPU or silent data corruption.
+/// `bytemuck::Pod` guarantees that the type has no padding and that every bit
+/// pattern is a valid value, so a shader may write any bytes. `bytemuck` is
+/// re-exported as `syren::bytemuck`.
 ///
-/// Implementors **must guarantee**:
-/// * The type has **no padding with uninitialized bytes**.
-/// * The memory layout is stable and identical on CPU and GPU.
-/// * The type contains **no pointers, references, or heap allocations**.
-/// * The type is trivially copyable (`Copy`) and has no drop glue.
-/// * The alignment is compatible with GPU storage buffer rules.
+/// # Safety
+/// The type's layout must be the one the shaders that use it declare, including
+/// the alignment rules of WGSL storage buffers.
 ///
-/// ## Example
+/// # Example
 /// ```
 /// # #[cfg(feature = "gpu")]
 /// # {
+/// use syren::bytemuck::{self, Pod, Zeroable};
 /// use syren::GPUPod;
 ///
 /// #[repr(C)]
-/// #[derive(Copy, Clone)]
+/// #[derive(Clone, Copy, Pod, Zeroable)]
+/// #[bytemuck(crate = "syren::bytemuck")]
 /// struct Position {
 ///     x: f32,
 ///     y: f32,
 /// }
 ///
+/// // SAFETY: matches `struct Position { x: f32, y: f32 }` in WGSL.
 /// unsafe impl GPUPod for Position {}
 /// # }
 /// ```
+///
+/// A type with invalid bit patterns is not a `GPUPod`:
+/// ```compile_fail
+/// #[repr(u32)]
+/// #[derive(Clone, Copy)]
+/// enum State {
+///     Alive,
+///     Dead,
+/// }
+///
+/// unsafe impl syren::GPUPod for State {}
+/// ```
 #[cfg(feature = "gpu")]
-pub unsafe trait GPUPod: Copy + Send + Sync + 'static {}
+pub unsafe trait GPUPod: bytemuck::Pod + Send + Sync {}
 
 /// Registers a component type as GPU-safe and eligible for GPU execution.
 ///

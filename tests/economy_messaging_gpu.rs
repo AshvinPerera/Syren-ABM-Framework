@@ -160,10 +160,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 "#
     }
 
-    fn workgroup_size(&self) -> u32 {
-        64
-    }
-
     fn uses_resources(&self) -> &[syren::GPUResourceID] {
         &self.resources
     }
@@ -265,10 +261,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     households[i] = household;
 }
 "#
-    }
-
-    fn workgroup_size(&self) -> u32 {
-        64
     }
 
     fn uses_resources(&self) -> &[syren::GPUResourceID] {

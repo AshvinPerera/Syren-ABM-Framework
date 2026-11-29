@@ -47,6 +47,7 @@ struct SugarscapeConfig {
 }
 
 #[repr(C)]
+#[cfg_attr(feature = "gpu", derive(bytemuck::Pod, bytemuck::Zeroable))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct SugarAgent {
     id: u32,
@@ -188,7 +189,7 @@ fn select_backend(force_cpu: bool) -> MetabolismBackend {
 
     #[cfg(feature = "gpu")]
     {
-        match syren::gpu::GPUContext::new() {
+        match syren::gpu::adapter_info() {
             Ok(_) => MetabolismBackend::Gpu,
             Err(err) => {
                 eprintln!("GPU preflight failed; falling back to CPU metabolism: {err}");
@@ -790,10 +791,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     agents[i] = agent;
 }
 "#
-    }
-
-    fn workgroup_size(&self) -> u32 {
-        256
     }
 }
 
