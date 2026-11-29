@@ -293,6 +293,7 @@ impl ECSManager {
     pub(crate) fn apply_deferred_commands_with_events(
         &self,
     ) -> Result<CommandEvents, CommandDrainError> {
+        let _span = crate::span!("ECS::apply_deferred_commands");
         if self.active_iters.load(Ordering::Acquire) != 0 {
             return Err(CommandDrainError {
                 error: ECSError::from(ExecutionError::StructuralMutationDuringIteration),
@@ -500,6 +501,7 @@ impl ECSManager {
     /// inside a parallel stage; phase discipline guarantees no system holds
     /// any handle when the manager calls into a lifecycle method).
     pub fn begin_tick(&self) -> ECSResult<()> {
+        let _span = crate::span!("ECS::begin_tick");
         let slots = self.snapshot_slots("boundary_resources (begin_tick)")?;
         self.with_boundary_context(&[], |ctx| {
             for slot in &slots {
@@ -512,6 +514,7 @@ impl ECSManager {
     /// Called by `Model::tick` after the last stage and final
     /// `apply_deferred_commands`.
     pub fn end_tick(&self) -> ECSResult<()> {
+        let _span = crate::span!("ECS::end_tick");
         let slots = self.snapshot_slots("boundary_resources (end_tick)")?;
         self.with_boundary_context(&[], |ctx| {
             for slot in &slots {
@@ -535,6 +538,7 @@ impl ECSManager {
         if channels.is_empty() {
             return Ok(());
         }
+        let _span = crate::span!("Boundary::finalise", channels = channels.len());
 
         // Collect the unique set of resources whose owned channels
         // intersect `channels`, preserving registration order.

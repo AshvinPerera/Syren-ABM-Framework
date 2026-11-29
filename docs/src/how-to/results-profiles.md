@@ -37,15 +37,15 @@ _Requires the `profiling` feature._
 Capture where a tick spends its time as a Chrome Trace:
 
 ```rust,ignore
-syren::init("profile/run.json");
+let session = syren::profiling::init("profile/run.json")?;
 model.run(ticks)?;
-syren::shutdown();
+session.finish()?;
 ```
 
 Open the JSON in `chrome://tracing` or [Perfetto](https://ui.perfetto.dev). The
-framework's stages and boundaries are already instrumented; add spans in your
-systems to attribute time to model phases. When the `profiling` feature is off,
-the spans compile away, so instrumentation costs nothing in a normal run.
+framework's stages and boundaries already have spans; add `syren::span!` in your
+systems to attribute time to model phases. Without the `profiling` feature the
+macro does nothing and does not evaluate its arguments.
 
 See [profiling](../concepts/profiling.md) and [performance
 methodology](../reference/performance.md).

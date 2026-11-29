@@ -8,8 +8,8 @@ use std::time::Instant;
 use rayon::prelude::*;
 
 use syren::{
-    advanced::EntityShards, AccessSets, Arg, Bundle, Command, ComponentID, ComponentRegistry,
-    ECSError, ECSManager, ECSReference, ECSResult, ExecutionError, Scheduler, System,
+    advanced::EntityShards, AccessSets, Bundle, Command, ComponentID, ComponentRegistry, ECSError,
+    ECSManager, ECSReference, ECSResult, ExecutionError, Scheduler, System,
 };
 
 #[cfg(feature = "gpu")]
@@ -101,24 +101,24 @@ fn main() -> Result<(), Box<dyn Error>> {
         None => return Ok(()),
     };
 
-    #[cfg(feature = "profiling")]
-    if let Some(path) = &cli.profile_path {
-        syren::init(path);
-        eprintln!("profile trace: {}", path.display());
-    }
+    let profile = match &cli.profile_path {
+        Some(path) if cfg!(feature = "profiling") => {
+            eprintln!("profile trace: {}", path.display());
+            Some(syren::profiling::init(path)?)
+        }
+        Some(_) => {
+            eprintln!("profiling requested, but trace output requires --features profiling");
+            None
+        }
+        None => None,
+    };
 
-    #[cfg(not(feature = "profiling"))]
-    if cli.profile_path.is_some() {
-        eprintln!("profiling requested, but trace output requires --features profiling");
-    }
-
-    syren::thread_name("sugarscape-main");
+    syren::profiling::thread_name("sugarscape-main");
 
     let result = run(cli);
-
-    syren::flush_thread();
-    syren::shutdown();
-
+    if let Some(session) = profile {
+        session.finish()?;
+    }
     result
 }
 
@@ -126,12 +126,14 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
     let backend = select_backend(cli.force_cpu);
     let started = Instant::now();
 
-    let _run_span = syren::span("Sugarscape::run")
-        .arg("agents", Arg::U64(cli.config.population as u64))
-        .arg("width", Arg::U64(cli.config.width as u64))
-        .arg("height", Arg::U64(cli.config.height as u64))
-        .arg("ticks", Arg::U64(cli.ticks as u64))
-        .arg("backend", Arg::Str(backend.as_str().to_string()));
+    let _run_span = syren::span!(
+        "Sugarscape::run",
+        agents = cli.config.population as u64,
+        width = cli.config.width as u64,
+        height = cli.config.height as u64,
+        ticks = cli.ticks as u64,
+        backend = backend.as_str()
+    );
 
     eprintln!(
         "setup: agents={} grid={}x{} ticks={} backend={}",
@@ -144,7 +146,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
 
     let setup_started = Instant::now();
     let (ecs, mut scheduler) = {
-        let _setup_span = syren::span("Sugarscape::setup");
+        let _setup_span = syren::span!("Sugarscape::setup");
         build_simulation(cli.config, backend)?
     };
     eprintln!(
@@ -159,15 +161,16 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
     for tick in 1..=cli.ticks {
         let tick_started = Instant::now();
         {
-            let _tick_span = syren::span("Sugarscape::tick")
-                .arg("tick", Arg::U64(tick as u64))
-                .arg("agents", Arg::U64(cli.config.population as u64))
-                .arg("width", Arg::U64(cli.config.width as u64))
-                .arg("height", Arg::U64(cli.config.height as u64))
-                .arg("backend", Arg::Str(backend.as_str().to_string()));
+            let _tick_span = syren::span!(
+                "Sugarscape::tick",
+                tick = tick as u64,
+                agents = cli.config.population as u64,
+                width = cli.config.width as u64,
+                height = cli.config.height as u64,
+                backend = backend.as_str()
+            );
             ecs.run(&mut scheduler)?;
         }
-        syren::flush_thread();
         eprintln!(
             "tick {tick} complete in {:.3}s",
             tick_started.elapsed().as_secs_f64()
@@ -474,8 +477,7 @@ fn initial_agents(state: &mut SugarscapeState) -> Result<Vec<SugarAgent>, Box<dy
 }
 
 fn spawn_agents(ecs: &ECSManager, agent_id: ComponentID, agents: Vec<SugarAgent>) -> ECSResult<()> {
-    let _span =
-        syren::span("Sugarscape::spawn_agents").arg("agents", Arg::U64(agents.len() as u64));
+    let _span = syren::span!("Sugarscape::spawn_agents", agents = agents.len() as u64);
     let world = ecs.world_ref();
     world.with_exclusive(|_| {
         for agent in agents {
@@ -583,7 +585,7 @@ impl System for GrowbackSystem {
     }
 
     fn run(&self, _world: ECSReference<'_>) -> ECSResult<()> {
-        let _span = syren::span("Sugarscape::growback");
+        let _span = syren::span!("Sugarscape::growback");
         lock_state(&self.state)?.growback();
         Ok(())
     }
@@ -623,7 +625,7 @@ impl System for MoveHarvestAgeSystem {
     }
 
     fn run(&self, ecs: ECSReference<'_>) -> ECSResult<()> {
-        let _span = syren::span("Sugarscape::move_harvest_age");
+        let _span = syren::span!("Sugarscape::move_harvest_age");
         let mut agents = collect_agents(ecs)?;
         let mut state = lock_state(&self.state)?;
         let width = state.config.width;
@@ -699,7 +701,7 @@ impl System for CpuMetabolismSystem {
     }
 
     fn run(&self, ecs: ECSReference<'_>) -> ECSResult<()> {
-        let _span = syren::span("Sugarscape::metabolism_cpu");
+        let _span = syren::span!("Sugarscape::metabolism_cpu");
         let q = ecs.query()?.write::<SugarAgent>()?.build()?;
         ecs.for_each_w1::<SugarAgent>(q, |agent| {
             agent.wealth = agent.wealth.saturating_sub(agent.metabolism);
@@ -829,7 +831,7 @@ impl System for ReplacementSystem {
     }
 
     fn run(&self, ecs: ECSReference<'_>) -> ECSResult<()> {
-        let _span = syren::span("Sugarscape::replacement");
+        let _span = syren::span!("Sugarscape::replacement");
         let mut agents = collect_agents(ecs)?;
         let mut state = lock_state(&self.state)?;
         let width = state.config.width;
@@ -903,7 +905,7 @@ impl System for StatsSystem {
     }
 
     fn run(&self, ecs: ECSReference<'_>) -> ECSResult<()> {
-        let _span = syren::span("Sugarscape::stats");
+        let _span = syren::span!("Sugarscape::stats");
         let q = ecs.query()?.read::<SugarAgent>()?.build()?;
         let mut wealths = ecs.reduce_read::<SugarAgent, Vec<u32>>(
             q,

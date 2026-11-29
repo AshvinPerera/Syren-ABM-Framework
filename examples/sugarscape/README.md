@@ -101,7 +101,7 @@ This example exercises several key features of the Syren ABM Framework:
 - **Entity sharding** — `EntityShards` distributes entities across multiple shards (one per worker thread) for parallel access.
 - **Deterministic scheduling** — Systems declare `AccessSets` with `produces`/`consumes` dependencies, and the `Scheduler` enforces a strict execution order (Growback → Move → Metabolism → Replacement → Stats).
 - **GPU compute** — The metabolism system can optionally run as a WGSL compute shader via `wgpu`, demonstrating the framework's `GpuSystem` trait and `GPUPod` marker for GPU-safe data types.
-- **Profiling** — All systems emit tracing spans via `syren::span()`, producing Chrome Trace JSON output when compiled with the `profiling` feature.
+- **Profiling** — All systems emit tracing spans via `syren::span!`, producing Chrome Trace JSON output when compiled with the `profiling` feature.
 - **Deferred commands** — Agent spawning uses `Command::Spawn` with deferred application, showing the framework's structural mutation pattern.
 
 ## Notes

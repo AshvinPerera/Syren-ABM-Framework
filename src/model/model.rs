@@ -74,6 +74,7 @@ impl Model {
     /// does the root scheduler run. This keeps child state evolution and
     /// parent observation order deterministic.
     pub fn tick(&mut self) -> ECSResult<()> {
+        let _span = crate::span!("Model::tick", tick = self.tick_count);
         self.ecs.begin_tick()?;
 
         let tick_result = (|| {
@@ -164,6 +165,7 @@ impl Model {
                 agents.enqueue_despawn_hook(tag.clone(), event.entity);
             }
         }
+        let _span = crate::span!("Agents::hooks");
         agents.flush_spawn_hooks(ecs);
         agents.flush_despawn_hooks(ecs);
         Ok(())

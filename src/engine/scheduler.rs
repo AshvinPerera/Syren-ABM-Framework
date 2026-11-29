@@ -34,7 +34,6 @@ use crate::engine::manager::ECSReference;
 use crate::engine::reachability::Predecessors;
 use crate::engine::systems::{AccessSets, System, SystemBackend};
 use crate::engine::types::{ChannelID, SystemID};
-use crate::profiling::profiler;
 
 #[cfg(feature = "gpu")]
 use crate::engine::types::GPUResourceID;
@@ -947,7 +946,7 @@ impl Scheduler {
         tick: u64,
         mut on_lifecycle_events: impl FnMut(&CommandEvents) -> ECSResult<()>,
     ) -> ECSResult<()> {
-        let _g = profiler::span("Scheduler::run");
+        let _run = crate::span!("Scheduler::run", tick = tick);
 
         self.next_tick = tick.wrapping_add(1);
         self.rebuild();
@@ -959,30 +958,22 @@ impl Scheduler {
             return Err(e.clone());
         }
 
-        #[cfg(feature = "profiling")]
-        static BACKEND_CPU: &str = "CPU";
-        #[cfg(all(feature = "gpu", feature = "profiling"))]
-        static BACKEND_GPU: &str = "GPU";
-
         for stage in &self.plan {
             match stage.stage_type {
                 StageType::Boundary => {
-                    let _s = profiler::span("Stage::Boundary");
+                    let _stage = crate::span!("Stage::Boundary");
 
                     #[cfg(feature = "gpu")]
                     {
-                        let _g0 = profiler::span("GPU::sync_pending_to_cpu");
+                        let _sync = crate::span!("GPU::sync_pending_to_cpu");
                         gpu::sync_pending_to_cpu(ecs, &stage.gpu_write_resources)?;
                     }
 
-                    {
-                        let _g1 = profiler::span("ECS::apply_deferred_commands");
-                        match ecs.apply_deferred_commands_with_events() {
-                            Ok(events) => on_lifecycle_events(&events)?,
-                            Err(failure) => {
-                                on_lifecycle_events(&failure.events)?;
-                                return Err(failure.error);
-                            }
+                    match ecs.apply_deferred_commands_with_events() {
+                        Ok(events) => on_lifecycle_events(&events)?,
+                        Err(failure) => {
+                            on_lifecycle_events(&failure.events)?;
+                            return Err(failure.error);
                         }
                     }
 
@@ -995,24 +986,17 @@ impl Scheduler {
                 }
 
                 StageType::Cpu => {
-                    let _s = profiler::span("Stage::Cpu").arg(
-                        "systems",
-                        profiler::Arg::U64(stage.system_indices.len() as u64),
-                    );
+                    let _stage = crate::span!("Stage::Cpu", systems = stage.system_indices.len());
 
                     let stage_run = ecs.begin_stage_run(stage.system_indices.len());
                     let run_one = |member: usize, i: usize| -> ECSResult<()> {
                         let sys = &self.systems[i];
                         let id = sys.id();
-                        #[cfg(feature = "profiling")]
-                        {
-                            profiler::next_arg("system_id", profiler::Arg::U64(id as u64));
-                            profiler::next_arg(
-                                "backend",
-                                profiler::Arg::Str(BACKEND_CPU.to_string()),
-                            );
-                        }
-                        let _sg = profiler::span_fmt(format_args!("System::{}", sys.name()));
+                        let _system = crate::span!(
+                            format!("System::{}", sys.name()),
+                            system_id = id,
+                            backend = "CPU"
+                        );
                         let activation = ActivationContext {
                             order: self.resolved_orders[i],
                             seed: self.seed,
@@ -1032,15 +1016,13 @@ impl Scheduler {
                             declared,
                             stage_run.owner(member),
                         );
-                        let result = with_run_context(run_context, || {
+                        with_run_context(run_context, || {
                             with_activation_context(activation, || {
                                 with_position(context.body_position(), || {
                                     sys.run(ecs.with_context(&context))
                                 })
                             })
-                        });
-                        profiler::flush_thread();
-                        result
+                        })
                     };
 
                     let run_stage = || match stage.system_indices.as_slice() {
@@ -1067,10 +1049,7 @@ impl Scheduler {
                 }
 
                 StageType::Gpu => {
-                    let _s = profiler::span("Stage::Gpu").arg(
-                        "systems",
-                        profiler::Arg::U64(stage.system_indices.len() as u64),
-                    );
+                    let _stage = crate::span!("Stage::Gpu", systems = stage.system_indices.len());
 
                     #[cfg(not(feature = "gpu"))]
                     {
@@ -1082,25 +1061,18 @@ impl Scheduler {
                     {
                         for &idx in &stage.system_indices {
                             let system = &self.systems[idx];
-                            #[cfg(feature = "profiling")]
-                            {
-                                profiler::next_arg(
-                                    "system_id",
-                                    profiler::Arg::U64(system.id() as u64),
-                                );
-                                profiler::next_arg(
-                                    "backend",
-                                    profiler::Arg::Str(BACKEND_GPU.to_string()),
-                                );
-                            }
-                            let _sg = profiler::span_fmt(format_args!("System::{}", system.name()));
+                            let _system = crate::span!(
+                                format!("System::{}", system.name()),
+                                system_id = system.id(),
+                                backend = "GPU"
+                            );
 
                             let gpu_cap = system.gpu().ok_or_else(|| {
                                 ECSError::from(ExecutionError::SchedulerInvariantViolation)
                             })?;
 
                             {
-                                let _g_exec = profiler::span("GPU::execute_gpu_system");
+                                let _execute = crate::span!("GPU::execute_gpu_system");
                                 let run_context = RunContext {
                                     simulation_seed,
                                     tick,

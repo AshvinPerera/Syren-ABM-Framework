@@ -25,7 +25,7 @@
 //!   and `environment`).
 //! - `messaging` — the four message specialisations.
 //! - `gpu`, `messaging_gpu` — GPU state mirroring and compute dispatch.
-//! - `profiling` — tracing spans and Chrome Trace output.
+//! - `profiling` — records the spans of [`profiling`] as a Chrome Trace.
 //!
 //! ## Getting started
 //!
@@ -58,15 +58,7 @@ pub(crate) mod engine;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 
-/// Chrome Trace (flame-style) profiler for ECS execution.
-///
-/// This module provides a feature-gated, zero-overhead (when disabled)
-/// profiling API that emits Chrome Trace JSON compatible with:
-/// - chrome://tracing
-/// - <https://ui.perfetto.dev>
-///
-/// Enable with `--features profiling`.
-pub(crate) mod profiling;
+pub mod profiling;
 
 // -----------------------------------------------------------------------------
 // Re-exports (Public API)
@@ -146,10 +138,10 @@ pub use engine::plan_display::PlanDisplay;
 pub use engine::random::DetRng;
 pub use engine::workers::{max_workers, worker_id};
 
-// Profiling public API
-pub use profiling::profiler::{
-    flush_thread, init, next_arg, shutdown, span, span_fmt, thread_name, try_init, Arg,
-    ProfilingError, SpanGuard, SpanName,
+// Former crate-root names of the profiling items.
+#[allow(deprecated)]
+pub use profiling::compat::{
+    flush_thread, init, shutdown, span, span_fmt, thread_name, try_init, Arg, ProfilingError,
 };
 
 /// Advanced extension APIs that expose storage and scheduling internals.

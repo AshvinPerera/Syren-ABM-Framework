@@ -4544,10 +4544,7 @@ where
     T: Copy + Send + Sync + 'static,
     F: Fn(&T) -> u32 + Copy + Send + Sync + 'static,
 {
-    let _span = syren::span("collect_rows_by").arg(
-        "component",
-        syren::Arg::Str(std::any::type_name::<T>().to_owned()),
-    );
+    let _span = syren::span!("collect_rows_by", component = std::any::type_name::<T>());
     let stage: WorkerStage<T> = WorkerStage::new();
     let q = ecs.query()?.read::<T>()?.build()?;
     // `push` takes `&self` and writes only the calling worker's slot, so a
@@ -4583,10 +4580,7 @@ where
     T: Copy + Send + Sync + 'static,
     F: Fn(&T) -> u32 + Copy + Send + Sync + 'static,
 {
-    let _span = syren::span("write_rows").arg(
-        "component",
-        syren::Arg::Str(std::any::type_name::<T>().to_owned()),
-    );
+    let _span = syren::span!("write_rows", component = std::any::type_name::<T>());
     let capacity = rows
         .iter()
         .map(|row| id(row) as usize + 1)
