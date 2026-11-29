@@ -174,6 +174,11 @@ pub enum GPUAccessMode {
 ///
 /// The keys are never attacker-controlled, so collision resistance is not
 /// needed and SipHash's cost is not paid.
+///
+/// A multiplication only carries a key's bits upwards, while a hash table
+/// takes its bucket from the low bits. `finish` therefore rotates the
+/// well-mixed high bits down, so keys that differ only in high bits (entities
+/// of different shards) do not share buckets.
 #[derive(Default, Clone, Copy)]
 pub(crate) struct WordHasher(u64);
 
@@ -194,7 +199,7 @@ impl std::hash::Hasher for WordHasher {
 
     #[inline]
     fn finish(&self) -> u64 {
-        self.0
+        self.0.rotate_left(26)
     }
 }
 
@@ -204,3 +209,62 @@ pub(crate) type WordMap<K, V> =
 /// `HashSet` keyed through [`WordHasher`].
 pub(crate) type WordSet<K> =
     std::collections::HashSet<K, std::hash::BuildHasherDefault<WordHasher>>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::hash::{BuildHasher, BuildHasherDefault, Hash};
+
+    /// Checks that `keys` use most of the buckets of a half-full table, and
+    /// that no bucket holds many of them.
+    fn assert_spread<K: Hash>(what: &str, keys: &[K]) {
+        let buckets = (keys.len() * 2).next_power_of_two();
+        let mut load = vec![0usize; buckets];
+        for key in keys {
+            let hash = BuildHasherDefault::<WordHasher>::default().hash_one(key);
+            load[hash as usize & (buckets - 1)] += 1;
+        }
+        let used = load.iter().filter(|&&n| n > 0).count();
+        let fullest = load.iter().max().copied().unwrap_or(0);
+        assert!(
+            used * 2 >= keys.len() && fullest <= 16,
+            "{what}: {} keys in {used} buckets, at most {fullest} per bucket",
+            keys.len()
+        );
+    }
+
+    #[test]
+    fn entities_striped_over_shards_spread_over_buckets() {
+        for shards in [1u64, 8, 64, 256, 1024] {
+            for version in [0u64, 1, 1000] {
+                let keys: Vec<crate::Entity> = (0..16_384u64)
+                    .map(|i| {
+                        let shard = (i % shards) << INDEX_BITS;
+                        let version = version << (SHARD_BITS + INDEX_BITS);
+                        crate::Entity::from_raw(version | shard | (i / shards))
+                    })
+                    .collect();
+                assert_spread(&format!("{shards} shards, version {version}"), &keys);
+            }
+        }
+    }
+
+    #[test]
+    fn signatures_spread_over_buckets() {
+        for word in 0..SIGNATURE_SIZE {
+            let pairs: Vec<[u64; SIGNATURE_SIZE]> = (0..48u32)
+                .flat_map(|a| (a + 1..48).map(move |b| (a, b)))
+                .map(|(a, b)| {
+                    let mut words = [0; SIGNATURE_SIZE];
+                    words[word] = 1 << a | 1 << b;
+                    words
+                })
+                .collect();
+            assert_spread(&format!("component pairs in word {word}"), &pairs);
+        }
+        let mixed: Vec<[u64; SIGNATURE_SIZE]> = (0..64u32)
+            .flat_map(|a| (0..64u32).map(move |b| [0x3ff | 1 << a, 1 << b, 0, 1 << (a ^ b)]))
+            .collect();
+        assert_spread("components across words", &mixed);
+    }
+}
