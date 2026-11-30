@@ -21,6 +21,12 @@ pub enum GpuFinalisePolicy {
 }
 
 /// Numbers of messages from which each kind of message is finalised on the GPU.
+///
+/// The constants come from measurements of whole ticks: from each threshold on, the
+/// median tick time with finalisation on the GPU is at most 0.9 of that with
+/// finalisation on the CPU. Measured were up to 1,048,576 messages of 32 and 64
+/// bytes, with 64, 4,096 and 65,536 buckets or cells; GPU systems used three of
+/// four message slots.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GpuRouteTable {
     /// Brute-force messages.
@@ -61,7 +67,7 @@ impl GpuRouteTable {
     /// Table for discrete GPUs, measured on an RTX 4060 Laptop GPU and an i7-13700HX.
     pub const DISCRETE: Self = Self {
         brute_force: thresholds(8_192, 16_384, 1_048_576),
-        bucket: thresholds(8_192, 16_384, 131_072),
+        bucket: thresholds(8_192, 16_384, 262_144),
         spatial: thresholds(8_192, 16_384, 262_144),
         targeted: thresholds(8_192, 32_768, 65_536),
     };
@@ -69,10 +75,10 @@ impl GpuRouteTable {
     /// Table for all other adapters, measured on the UHD Graphics 770 of an
     /// i7-13700HX.
     pub const INTEGRATED: Self = Self {
-        brute_force: thresholds(32_768, NEVER, NEVER),
-        bucket: thresholds(32_768, NEVER, NEVER),
-        spatial: thresholds(32_768, NEVER, NEVER),
-        targeted: thresholds(131_072, NEVER, 131_072),
+        brute_force: thresholds(131_072, NEVER, NEVER),
+        bucket: thresholds(131_072, NEVER, NEVER),
+        spatial: thresholds(131_072, NEVER, NEVER),
+        targeted: thresholds(131_072, NEVER, NEVER),
     };
 
     fn thresholds(&self, specialisation: Specialisation) -> GpuRouteThresholds {
