@@ -35,6 +35,21 @@ calibrated numbers after upgrading.
 - **Commands on dead entities** are no-ops instead of aborting the drain (see
   *Changed*).
 
+- **Environment access** is ordered by system id. Systems that access the same
+  key, at least one of them writing, are in different stages; where their order
+  depended on thread timing, or they ran in another order, results change.
+- **Lifecycle hooks** see the model's seed and tick in `run_context()`, so draws
+  they make through `DetRng::from_context` change.
+- **Queries of continuous spaces on tori** whose extent is not a multiple of the
+  cell size return the same agents in another order, because the cells are
+  stretched to fill the extent. `nearest_k` on tori returns the nearest agents
+  where it returned others.
+- **GPU models**: a shader whose workgroup size differed from the declared one now
+  processes every row; GPU systems that share a resource, and those of one stage,
+  run in id order; several GPU producers of a message type no longer overwrite each
+  other's messages; spatial messages finalised on the GPU are in the same cells as
+  on the CPU.
+
 ### Added
 
 - `ECSReference::defer_keyed` and `MessageBufferSet::emit_keyed` /
@@ -60,10 +75,34 @@ calibrated numbers after upgrading.
   and benchmarks.
 - `SpatialConfig::validate`; `as_slice()` and an exact `len()` on every
   message iterator.
+- `AccessSets::{env_read, env_write}` with `FnSystem::{reads_env, writes_env}`,
+  `ECSReference::env` (`EnvView`) and `ECSManager::attach_environment`.
+- `ModelBuilder::{with_ordering, with_activation_order,
+  allow_undeclared_access, with_parallel_nested_models}`.
+- `ModelBuilder::register_agent_template` and `AgentTemplateHandle`;
+  `Model::apply_deferred_commands`; `Command::SpawnTagged`.
+- `ModelBuilder::{register_boundary_resource, register_continuous_space,
+  register_grid_space}` and `ECSReference::boundary_resource`.
+- `ECSReference::with_component_reader` (`ComponentReader`): lookups of a
+  component of many entities without a lock per lookup.
+- `EnvUniformLayout` and `ModelBuilder::register_env_uniform`: environment values
+  as a uniform buffer of GPU systems.
+- `syren::gpu::{configure, adapter_info, release}`: selection and report of the
+  adapter.
+- `GpuSystem::accesses_own_row_only`, for archetypes with more rows than one
+  dispatch can process.
+- `messaging::{WGSL_MESSAGE_CONTROL, WGSL_APPEND_SLOT, GpuRouteTable,
+  GpuRouteThresholds}`.
+- The module `syren::profiling` with `SessionGuard`, `span!` arguments of any
+  type, and spans for commands, boundaries and hooks.
 - Errors: `ExecutionError::UndeclaredAccess`, `ExecutionError::RowOutOfRange`,
   `SpawnError::ArchetypeCapacityExceeded`,
   `MoveError::UnexpectedAddedComponent`, `MessagingError::ZeroSizedMessage`,
-  `MessagingError::CapacityOverflow`.
+  `MessagingError::CapacityOverflow`, `MessagingError::AppendNeedsCapacity`,
+  `MessagingError::GpuFinaliseUnsupported`, `ExecutionError::ReentrantTick`,
+  `ExecutionError::{GpuDeviceLost, GpuLimitExceeded, GpuShaderMismatch,
+  GpuColumnNotSynced}`, `ModelError::{DuplicateSystemId, NestedSeedNotSet}`, and
+  the environment errors listed below.
 
 ### Breaking changes and migration
 
@@ -95,6 +134,73 @@ calibrated numbers after upgrading.
   cells.
 - **Reading a message type with the wrong specialisation** returns
   `WrongSpecialisation` instead of an empty iterator.
+- **Environment access is declared.** Systems access values through
+  `ecs.env()?`, with `EnvKey`s they declare in `env_read` or `env_write`
+  (`FnSystem::reads_env`, `writes_env`); otherwise the access returns
+  `EnvironmentError::UndeclaredAccess`. Inside a system, `Environment::get` and
+  `set` by name return `UseEnvView`, and `set` in a query closure returns
+  `WriteOutsideSystemBody`.
+  - Migrate: capture the `EnvKey` from `register_environment` instead of an
+    `Arc<Environment>`, replace `env.get::<T>("key")` by `ecs.env()?.get(key)`
+    and `env.set("key", v)` by `ecs.env()?.set(key, v)`, and add
+    `.reads_env(key.channel_id())` or `.writes_env(...)` to the system.
+  - `Environment::env_key` returns a `Result`; `EnvironmentSystem` closures
+    receive an `EnvView`; `ModelBuilder::with_environment` returns a `Result`
+    and merges keys; `EnvironmentError` is non-exhaustive and loses
+    `LockPoisoned`. The dirty-channel functions of `Environment` are removed.
+- **System ids are unique in a model.** An id used in two scopes (the root and
+  sub-schedulers) is `ModelError::DuplicateSystemId`. The two highest ids are
+  reserved for hooks (`ReservedSystemId`).
+- **Nested models need a seed.** A child built without `with_seed` is
+  `ModelError::NestedSeedNotSet`. A model ticked from its own bridge or hook
+  returns `ReentrantTick`.
+- **Agent lifecycle commands carry no tag.** `Command::DespawnTagged` is
+  removed (use `Despawn`), `DespawnBatchTagged` is `DespawnBatch { entities }`,
+  `SpawnEvent::template_id` is the template that spawned the agent, if any, and
+  `DespawnEvent` has no template. `AgentRegistry::{enqueue_*, flush_*}` are removed; `get`, `register`,
+  `iter` and `entities` have new signatures. Templates are checked against the
+  component registry by `build`, and spawning from an unregistered template is an
+  error. `AgentError` is non-exhaustive and loses `StaleHandle`.
+  - Migrate: keep the `AgentTemplateHandle` that `register_agent_template`
+    returns and spawn through it.
+- **Space geometry is validated once.** `GridGeometry::new` and `cells` return a
+  `Result` and the fields are private; `ContinuousSpace2D::new` and
+  `GridSpace2D::new` cannot fail, and the grid takes the channel of its claims;
+  `SpaceHandle` is split into `ContinuousSpaceHandle` and `GridSpaceHandle`;
+  `GridClaims::new` takes a geometry.
+- **Profiling**: `init` returns a `SessionGuard`; argument keys are
+  `&'static str`; `flush_thread` does nothing and is deprecated, as are the names at
+  the crate root; `SpanGuard` is not `Send`.
+- **`GPUPod` requires `bytemuck::Pod`** (re-exported as `syren::bytemuck`).
+- **`GpuSystem`**: `workgroup_size` is removed (it is read from the shader);
+  `uses_resources` returns `&[GPUResourceUse]`, which says whether the resource is
+  written, and replaces `writes_resources`.
+  - Migrate: return `[GPUResourceUse::read(id)]` or `[GPUResourceUse::write(id)]`.
+- **`GPUResource`**: `bindings` and `encode_bind_group_entries` take a
+  `GPUBindingSet`; `binding_generation` is required; `GPUBindingDesc` has a
+  `GPUBindingKind`. `GPUContext::new`, `execute_gpu_system`,
+  `sync_pending_to_cpu`, `PipelineCache`, `ECSData::gpu_dirty_chunks` and the
+  transfer functions of `GPUResourceRegistry` are no longer public.
+- **GPU messages**: systems list `GpuMessageHandle::producer()` or `consumer()`
+  instead of `resource_ids()`, and bind three buffers instead of six (see the
+  documentation of `messaging::gpu`). `GpuMessageOptions` has only
+  `emission_mode` and `finalise_policy`; `GpuFinalisePolicy::Adaptive` has no
+  fields, and `Table` takes thresholds. Appended types need a maximum capacity.
+  `GpuMessageBindings`, `GpuMessageResource`, `GpuMessageResourceIds`,
+  `WGSL_APPEND_HELPERS`, `WGSL_FIXED_SLOT_HELPERS`, `WGSL_INDEXED_READ_HELPERS`,
+  `MessagingError::GpuFinaliseFailed`, `targeted_index_words` and
+  `spatial_params` are removed.
+  - Migrate shaders: producers bind raw, flags and control at 0, 1 and 2;
+    consumers bind messages, index and control (read-only, not atomic) at 0, 1
+    and 2, after the bindings of the resources listed before.
+- **`EnvUniformBuffer`** is built from an `EnvUniformLayout` and bound as
+  `var<uniform>`. Its builder, `mark_cpu_dirty` and `owns_channel`, and
+  `EnvironmentBoundary::with_uniform` are removed. `EnvPod` is sealed: `f32`,
+  `u32`, `i32` and arrays of 2 to 4 of them.
+- **`EntityShards`** changes through `&mut self`; `get_location` returns an
+  `Option` and `is_alive` and `despawn` a `bool`. `SpawnError::ShardLockPoisoned`
+  is removed. The `Archetype` functions that change entities take
+  `&mut EntityShards`.
 - `TypeErasedAttribute` is sealed and gains `element_size`, `empty_like`,
   `swap_remove_held_dyn` and `drop_held_dyn`; `extend_from_rows_dyn` and
   `swap_remove_forgotten_dyn` are `unsafe`; `extend_permuted_from_vec_any` takes
@@ -128,9 +234,9 @@ calibrated numbers after upgrading.
 
 ### Changed
 
-- **Commands on dead entities are counted no-ops.** `Despawn`,
-  `DespawnTagged`, `Add`, `Remove` and `Set` on an entity that is already
-  dead, and dead entities in `DespawnBatchTagged`, `AddComponentBatch` (with
+- **Commands on dead entities are counted no-ops.** `Despawn`, `Add`, `Remove`
+  and `Set` on an entity that is already dead, and dead entities in
+  `DespawnBatch`, `AddComponentBatch` (with
   their values) and `RemoveComponentBatch`, no longer abort the drain; they are
   counted in `CommandEvents::stale`.
 - **Removing an entity's last component** despawns it and reports a
@@ -148,6 +254,16 @@ calibrated numbers after upgrading.
   order, run context and declared access.
 - Spatial queries no longer include the row and column of cells just beyond
   the query's bounding box.
+- **Columns that GPU systems write stay on the device** until a CPU stage that
+  declares them, until deferred commands are applied, until `with_exclusive`, or
+  until the end of the run. Accessing one without declaring it meanwhile returns
+  `GpuColumnNotSynced`.
+- Errors of shaders, device limits and the device are returned from the tick
+  instead of panicking, and one failure does not disable the GPU for the process.
+- The cap of a GPU message type counts the messages of all producers, on both the
+  CPU and the GPU; an invalid bucket is `BucketKeyOutOfRange` on both.
+- Channels that no GPU system produces or consumes do not use the device.
+- `Model` delivers lifecycle events of drains it did not run at its next drain.
 - Panics inside a query closure no longer poison component columns.
 
 ### Fixed
@@ -175,10 +291,47 @@ calibrated numbers after upgrading.
   including on an empty archetype.
 - A nested read phase on a thread that already holds it can no longer
   deadlock behind a structural change.
-- A spawn batch that fails on a shard lock releases every entity it
-  allocated.
+
+- Environment values written concurrently are not lost, a failing `Drop` or a lock
+  cannot block a key, and `with_environment` keeps registered keys.
+- A batch of spawns that a shard has no room for continues in other shards.
+- Rows that `with_exclusive` changes moved are uploaded to the GPU; a failed run
+  cannot overwrite later values of the CPU; a readback cannot write into moved
+  rows.
+- Lifecycle hooks are called for agents that any command removes, and once.
+- Neighbourhood and radius queries return every agent once and agree with a direct
+  search on planes and tori, for any radius.
+- Profiles contain the spans of every thread, and a second session does not
+  overwrite the first.
 
 ### Performance
+
+Unless stated otherwise, the figures are medians measured on an i7-13700HX (24
+threads) with Windows 11, rustc 1.91.1 (x86_64-pc-windows-msvc), release profile,
+features `model messaging_gpu`, and the benchmark named in parentheses, against
+the state before the change on the same machine. GPU figures are of an RTX 4060
+Laptop GPU (Vulkan, driver 621.40).
+
+- Reading a component of 400,000 entities: 17.3 → 11.0 ms at 1 thread with
+  `read_entity_component`; with `with_component_reader`, 1.0 ms at 8 threads,
+  where `read_entity_component` took 63.9 ms
+  (`core_paths component_of_entity`).
+- Spawning 1M agents as a batch through `Model`: 367 → 15 ms; removing 1,000 of
+  200,000 agents: 169 → 0.36 ms (`model_agent`).
+- Building a space index of 1M agents at 24 threads: 73 → 14 ms (continuous), 23
+  → 7.8 ms (grid); 1,000 agents on a grid of 1M cells: 5 → 0.08 ms (`space`).
+- Ticks of GPU systems on 1M agents: four systems on one component 7.6 → 1.3 ms,
+  one changed value 3.7 → 1.0 ms, one spawned agent 5.4 → 1.0 ms
+  (`gpu gpu_tick`, `gpu_tick_1M_rows_after`).
+- 4,096 messages of a GPU system read by a CPU system: 1.7 → 0.18 ms per tick
+  (`gpu gpu_message_tick`). Messages are finalised on the GPU by parallel kernels
+  where that was faster: for 262,144 bucketed messages between GPU systems, 8.3 ms
+  on the CPU and 1.3 ms on the GPU.
+
+The figures below compare with 0.6.0. They were measured during development on the
+same machine in the release profile; the benchmarks that repeat them are
+`core_paths`, `structural` and `messaging`, run with
+`cargo bench --features "model messaging_gpu" --bench <name>`.
 
 - Queries plan rows across all matched archetypes and run them in one
   parallel scope: 64 archetypes of 1,500 rows scale about 6.5-7× at 8 threads

@@ -3,37 +3,51 @@
 _Requires the `gpu` feature._
 
 Syren can run selected systems on the GPU while the rest of the model runs on the
-CPU. The model stays the source of truth; the GPU holds mirrored copies of the
-component columns a GPU system needs.
+CPU. The device holds copies of the component columns that GPU systems use.
 
 ## GPU components
 
-A component that a GPU system reads or writes must be **GPU-safe**: a
-fixed-layout, plain-old-data type. Such a type implements [`GPUPod`] and is
-registered with [`register_gpu_component`] instead of the plain registration, so
-the framework knows it can be mirrored to a GPU buffer.
-
-## Mirroring and dispatch
-
-For a GPU system, the framework **mirrors** the relevant component columns into
-GPU buffers, dispatches the compute shader over the archetypes, and reads results
-back when the CPU next needs them. Mirror buffers, parameter buffers, and bind
-groups are cached and invalidated by generation, so steady-state ticks reuse GPU
-resources rather than rebuilding them each tick.
+A component that a GPU system reads or writes must be **GPU-safe**: a fixed-layout,
+plain-old-data type. Such a type implements [`GPUPod`] and is registered with
+`ComponentRegistry::register_gpu` or [`register_gpu_component`].
 
 ## GPU systems
 
-A GPU system implements the [`GpuSystem`] trait: it names the resources it uses
-and provides the shader and dispatch parameters. The scheduler treats it like any
-other system for ordering — it participates in stages and channels — but
-dispatches it to the device rather than running a CPU closure.
+A GPU system implements the [`GpuSystem`] trait, which provides the shader and the
+resources it uses. The scheduler treats it like any other system for ordering — it
+participates in stages and channels — but dispatches it to the device rather than
+running a CPU closure. The GPU systems of a stage run one after another, by id. Two
+GPU systems that use the same GPU resource run in id order if one of them writes it.
 
-## Visibility points
+## When columns are copied
 
-The CPU and GPU views of a column are synchronised at defined points: the
-scheduler boundary, and explicit sync or readback calls. Between those points a
-column may be resident on the GPU. Synchronising only at boundaries lets GPU
-dispatch avoid a blocking poll during the tick.
+- **To the device**, before a dispatch: the chunks (16,384 rows) that the CPU changed
+  since the last upload, of the columns the system declares, in the archetypes it
+  matches. Changing one value, or adding or removing one agent, uploads one chunk per
+  column.
+- **To the CPU**, columns that a GPU system wrote: before a CPU stage, those that its
+  systems declare; all of them before deferred commands are applied, before
+  `with_exclusive`, and at the end of the run. Consecutive GPU systems therefore
+  exchange columns without a copy.
+
+After a run, the CPU has all values. During a run, code that accesses a component
+without declaring it can meet values that are still on the device; the access then
+returns `GpuColumnNotSynced`. With undeclared access allowed, every CPU stage copies
+all columns back first.
+
+If a run fails, what earlier GPU systems wrote is copied back, like the writes of
+earlier CPU systems. If that fails too, or a system panics, those writes are given
+up and the CPU's values count.
+
+Buffers, bind groups and pipelines are kept from tick to tick. Buffers grow with
+their contents, and a steady tick creates no bind groups.
+
+## Messages
+
+Message buffers of types registered for the GPU are on the device, and systems on the
+CPU and the GPU can exchange messages in both directions. A boundary that finalises
+messages on the device, or reads messages that GPU systems emitted, waits for the
+device once for all channels.
 
 ## Building versus running
 
@@ -45,6 +59,6 @@ path.
 
 See [add a GPU component and system](../how-to/gpu.md).
 
-[`GPUPod`]: https://docs.rs/syren/latest/syren/struct.GPUPod.html
+[`GPUPod`]: https://docs.rs/syren/latest/syren/trait.GPUPod.html
 [`register_gpu_component`]: https://docs.rs/syren/latest/syren/fn.register_gpu_component.html
-[`GpuSystem`]: https://docs.rs/syren/latest/syren/struct.GpuSystem.html
+[`GpuSystem`]: https://docs.rs/syren/latest/syren/trait.GpuSystem.html

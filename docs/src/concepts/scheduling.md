@@ -13,7 +13,8 @@ sequence. Packing is driven by:
 - **Access conflicts** — a write to a component that another system reads or
   writes places the two in different stages, and the lower system id runs
   first unless a channel or an explicit ordering orders them the other way.
-  No command boundary is needed between them.
+  No command boundary is needed between them. The same holds for environment
+  values, and for GPU resources that GPU systems share.
 - **Channel ordering** — a consumer of a channel runs in a later stage than the
   channel's producers, with a boundary in between where the channel is
   finalised.
@@ -33,14 +34,15 @@ ones stay queued), and later stages do not run.
 
 A **channel** is a named ordering edge. A system declares that it produces or
 consumes a channel, and the scheduler runs producers before consumers. A channel
-orders two systems that have no shared component access. Environment values and
-message boundaries each own a channel, so a system that reads an environment
-value runs after the systems that write it.
+orders two systems that have no shared component access. Environment values,
+message types and spaces each own a channel. Accessing an environment value orders
+systems by id; to run a writer before a reader with a lower id, put the value's
+channel into `produces` and `consumes`.
 
 ## Boundaries
 
 A **boundary** is a model-owned resource written during a stage and made visible
-at the stage edge; the environment and the message buffers are boundaries.
+at the stage edge; message buffers and spaces are boundaries.
 Boundary writes are staged per worker during parallel execution and merged at the
 stage edge in the order of where they were made (system, query, data block), so
 concurrent writers do not contend and the merge does not depend on the thread

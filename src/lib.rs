@@ -24,7 +24,7 @@
 //! - `model` — the [`ModelBuilder`](model::ModelBuilder) layer (implies `agents`
 //!   and `environment`).
 //! - `messaging` — the four message specialisations.
-//! - `gpu`, `messaging_gpu` — GPU state mirroring and compute dispatch.
+//! - `gpu`, `messaging_gpu` — GPU systems and their messages.
 //! - `profiling` — records the spans of [`profiling`] as a Chrome Trace.
 //!
 //! ## Getting started
@@ -194,6 +194,9 @@ mod guide {
     mod environment {}
     #[doc = include_str!("../docs/src/how-to/space.md")]
     mod space {}
+    #[cfg(feature = "gpu")]
+    #[doc = include_str!("../docs/src/how-to/gpu.md")]
+    mod gpu {}
 }
 
 /// Commonly used ECS types.
