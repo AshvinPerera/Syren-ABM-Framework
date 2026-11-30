@@ -53,7 +53,8 @@ fn environment_benchmark(c: &mut Criterion) {
         |b| {
             let view = env.view(world.world_ref());
             b.iter(|| {
-                let table = view.read(table).unwrap();
+                let snapshot = view.read(table).unwrap();
+                let table: &Vec<f64> = &snapshot;
                 let sum: f64 = (0..READS)
                     .into_par_iter()
                     .with_min_len(2048)

@@ -58,7 +58,8 @@ assert_eq!(history.len(), 3);
   returns `EnvironmentError::UndeclaredAccess`.
 - `get` returns a copy and may be called in a query closure. For values other
   than numbers and `bool`, call `read` once before the query: it returns a
-  snapshot without copying the value, and holding it blocks nobody.
+  snapshot without copying the value, and holding it blocks nobody. In a loop,
+  borrow the value once (`let table: &Vec<f64> = &snapshot;`).
 - `set` and `update` belong in the system's own body. A call in a query closure
   returns `EnvironmentError::WriteOutsideSystemBody`, because the last of many
   writes would depend on thread timing. A call from a `rayon` task is not
