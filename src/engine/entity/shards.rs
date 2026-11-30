@@ -318,6 +318,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "fills shards of four million entities")]
     fn a_batch_continues_in_shards_that_have_room() {
         let mut shards = EntityShards::new(2).unwrap();
         fill(&mut shards, 0, 2);
