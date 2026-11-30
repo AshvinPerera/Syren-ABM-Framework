@@ -21,9 +21,12 @@ cargo bench --no-run --all-features
 Run a benchmark (or all of them) with the features it needs:
 
 ```bash
-cargo bench --all-features
-cargo bench --all-features --bench iterate
+cargo bench --features "model messaging_gpu"
+cargo bench --features "model messaging_gpu" --bench iterate
 ```
+
+Do not measure with `--all-features`: it enables `profiling`, which adds work to
+every system run.
 
 Some benchmarks require specific features (for example, the GPU and messaging
 benchmarks); their targets declare the features they need.
@@ -47,7 +50,8 @@ provenance](../reproducibility/provenance.md).
 
 Because a correct model is thread-count invariant in *outcome*, thread count only
 affects *timing*. When reporting scaling, hold everything else fixed and vary only
-the worker count, and state the population — small populations do not have enough
+the worker count (the benchmarks use pools of 1, 2, 4, 8 and all threads), and
+state the population — small populations do not have enough
 work to scale across many cores.
 
 ## Where time goes

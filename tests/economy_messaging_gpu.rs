@@ -66,8 +66,7 @@ struct EconomyGpuIds {
 
 struct HouseholdOrderGpuSystem {
     access: AccessSets,
-    resources: [syren::GPUResourceID; 1],
-    writes: [syren::GPUResourceID; 1],
+    resources: [syren::GPUResourceUse; 1],
 }
 
 impl HouseholdOrderGpuSystem {
@@ -78,11 +77,9 @@ impl HouseholdOrderGpuSystem {
         let mut access = AccessSets::default();
         access.read.set(household_id);
         access.produces.insert(orders.channel_id());
-        let resource = orders.resource_ids().resource;
         Self {
             access,
-            resources: [resource],
-            writes: [resource],
+            resources: [orders.producer()],
         }
     }
 }
@@ -136,9 +133,9 @@ struct Params {
 @group(0) @binding(0) var<storage, read> households: array<Household>;
 @group(0) @binding(1) var<uniform> params: Params;
 
-@group(1) @binding(1) var<storage, read_write> raw_gpu: array<Order>;
-@group(1) @binding(2) var<storage, read_write> valid_flags: array<u32>;
-@group(1) @binding(5) var<storage, read_write> control: array<atomic<u32>>;
+@group(1) @binding(0) var<storage, read_write> raw_gpu: array<Order>;
+@group(1) @binding(1) var<storage, read_write> valid_flags: array<u32>;
+@group(1) @binding(2) var<storage, read_write> control: array<atomic<u32>>;
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -160,22 +157,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 "#
     }
 
-    fn workgroup_size(&self) -> u32 {
-        64
-    }
-
-    fn uses_resources(&self) -> &[syren::GPUResourceID] {
+    fn uses_resources(&self) -> &[syren::GPUResourceUse] {
         &self.resources
-    }
-
-    fn writes_resources(&self) -> &[syren::GPUResourceID] {
-        &self.writes
     }
 }
 
 struct HouseholdReceiptGpuSystem {
     access: AccessSets,
-    resources: [syren::GPUResourceID; 1],
+    resources: [syren::GPUResourceUse; 1],
 }
 
 impl HouseholdReceiptGpuSystem {
@@ -188,7 +177,7 @@ impl HouseholdReceiptGpuSystem {
         access.consumes.insert(receipts.channel_id());
         Self {
             access,
-            resources: [receipts.resource_ids().resource],
+            resources: [receipts.consumer()],
         }
     }
 }
@@ -242,8 +231,8 @@ struct Params {
 @group(0) @binding(0) var<storage, read_write> households: array<Household>;
 @group(0) @binding(1) var<uniform> params: Params;
 
-@group(1) @binding(3) var<storage, read> final_messages: array<Receipt>;
-@group(1) @binding(5) var<storage, read_write> control: array<atomic<u32>>;
+@group(1) @binding(0) var<storage, read> final_messages: array<Receipt>;
+@group(1) @binding(2) var<storage, read> control: array<u32>;
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -251,7 +240,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (i >= params.entity_len) { return; }
 
     var household = households[i];
-    let final_count = atomicLoad(&control[2]);
+    let final_count = control[2];
     var cursor = 0u;
     loop {
         if (cursor >= final_count) { break; }
@@ -267,11 +256,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 "#
     }
 
-    fn workgroup_size(&self) -> u32 {
-        64
-    }
-
-    fn uses_resources(&self) -> &[syren::GPUResourceID] {
+    fn uses_resources(&self) -> &[syren::GPUResourceUse] {
         &self.resources
     }
 }
@@ -420,7 +405,7 @@ fn spawn_fixture(model: &mut syren::model::Model, ids: EconomyGpuIds) {
         .spawn(world)
         .unwrap();
 
-    model.ecs().apply_deferred_commands().unwrap();
+    model.apply_deferred_commands().unwrap();
 }
 
 fn households(model: &syren::model::Model) -> ECSResult<Vec<GpuHousehold>> {
@@ -456,6 +441,7 @@ fn gpu_order_and_receipt_messages_match_cpu_expectation() -> ECSResult<()> {
     match model.tick() {
         Ok(()) => {}
         Err(ECSError::Execute(ExecutionError::GpuInitFailed { message })) => {
+            assert!(std::env::var_os("SYREN_REQUIRE_GPU").is_none(), "{message}");
             eprintln!("skipping GPU economy messaging test: {message}");
             return Ok(());
         }

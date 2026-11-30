@@ -41,7 +41,8 @@ FnSystem::from_queries(id, name, &[&query_a, &query_b], move |ecs| { /* ... */ }
 ## When to write access by hand
 
 Occasionally a system's access is not captured by the queries it runs — for
-example, it reads a boundary in a way the query shape does not express. In that
+example, it reads components of other entities with `read_entity_component` or
+`with_component_reader`, or environment values (`reads_env`, `writes_env`). In that
 case construct an `AccessSets` directly. Use the derived path where a query
 captures the access; the manual path is the exception, and the only place the
 declaration can diverge from what the system touches.

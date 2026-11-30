@@ -77,42 +77,30 @@ impl<'t> AgentSpawner<'t> {
         Ok(self)
     }
 
-    /// Enqueues a tagged spawn command that materialises the agent.
+    /// Enqueues the spawn of the agent.
     ///
-    /// # Algorithm
-    ///
-    /// 1. Build a [`Bundle`] from the template's default factories using
-    ///    [`Bundle::insert_boxed`] to avoid double-boxing.
-    /// 2. Apply per-instance overrides (last write wins).
-    /// 3. Defer a tagged spawn via [`ECSReference::defer`].
-    ///
-    /// The entity is not created immediately. It is materialised when
-    /// `apply_deferred_commands` processes the command queue at the next
-    /// sync boundary. The returned `Vec<Entity>` from that call provides
-    /// the resolved entity handle.
+    /// Components without an override receive the template's default. The
+    /// entity exists after the next drain of deferred commands; the model then
+    /// registers it and calls the template's `on_spawn` hook.
     ///
     /// # Errors
-    ///
-    /// Propagates lock-poisoning errors from [`ECSReference::defer`].
+    /// [`AgentError::UnregisteredTemplate`] if the template has not been
+    /// registered.
     pub fn spawn(self, ecs: ECSReference<'_>) -> ECSResult<()> {
+        let template_id = self.template.registered_id()?;
         let mut bundle = Bundle::new();
-
-        // 1. Template defaults.
-        for cid in self.template.signature.iterate_over_components() {
-            if let Some(factory) = self.template.defaults.get(&cid) {
-                bundle.insert_boxed(cid, factory());
+        for (component_id, value) in self.overrides {
+            bundle.insert_boxed(component_id, value);
+        }
+        for component_id in self.template.signature.iterate_over_components() {
+            if bundle.value_type(component_id).is_none() {
+                let default = &self.template.defaults[&component_id];
+                bundle.insert_boxed(component_id, (default.value)());
             }
         }
-
-        // 2. Per-instance overrides.
-        for (cid, value) in self.overrides {
-            bundle.insert_boxed(cid, value);
-        }
-
-        // 3. Enqueue deferred tagged spawn.
         ecs.defer(Command::SpawnTagged {
             bundle,
-            tag: self.template.name().to_owned(),
+            template_id,
         })
     }
 }

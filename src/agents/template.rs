@@ -11,7 +11,7 @@
 //!
 //! Templates are constructed with [`AgentTemplateBuilder`] (via
 //! [`AgentTemplate::builder`]) and registered in an [`crate::agents::AgentRegistry`] before
-//! simulation start. After registration the template is treated as immutable.
+//! simulation start, which returns a shared [`AgentTemplateHandle`].
 //!
 //! ## No new storage
 //!
@@ -19,10 +19,12 @@
 //! is a plain ECS entity living in the archetype determined by the template's
 //! [`Signature`].
 
-use std::any::Any;
+use std::any::{Any, TypeId};
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use crate::engine::component::Signature;
+use crate::engine::commands::Command;
+use crate::engine::component::{ComponentRegistry, Signature};
 use crate::engine::error::ECSResult;
 use crate::engine::manager::ECSReference;
 use crate::engine::types::{AgentTemplateId, ComponentID};
@@ -49,11 +51,21 @@ pub type DefaultFactory = Box<dyn Fn() -> Box<dyn Any + Send> + Send + Sync>;
 /// boxing each result individually.
 pub type ColumnFactory = Box<dyn Fn(usize) -> Box<dyn Any + Send> + Send + Sync>;
 
+/// Default values of one component of a template.
+pub(crate) struct ComponentDefault {
+    pub(crate) type_id: TypeId,
+    pub(crate) type_name: &'static str,
+    /// Produces one value, for single spawns.
+    pub(crate) value: DefaultFactory,
+    /// Produces a whole column, for batch spawns.
+    pub(crate) column: ColumnFactory,
+}
+
 /// Named, typed descriptor for a class of agents.
 ///
-/// Registered once at world setup via
-/// [`AgentRegistry::register`](super::registry::AgentRegistry::register).
-/// After registration the template is treated as read-only.
+/// Registered once, through `ModelBuilder::register_agent_template` or [`AgentRegistry::register`](super::registry::AgentRegistry::register),
+/// which return an [`AgentTemplateHandle`]. A template that is not registered
+/// can neither spawn nor despawn agents.
 ///
 /// # Invariants
 ///
@@ -64,12 +76,8 @@ pub struct AgentTemplate {
     pub(crate) id: Option<AgentTemplateId>,
     pub(crate) name: String,
     pub(crate) signature: Signature,
-    /// Maps each `ComponentID` in `signature` to a factory that produces the
-    /// default component value for that slot.
-    pub(crate) defaults: HashMap<ComponentID, DefaultFactory>,
-    /// Maps each `ComponentID` in `signature` to a factory producing a
-    /// whole default column (`Vec<T>`) for batch spawns.
-    pub(crate) column_defaults: HashMap<ComponentID, ColumnFactory>,
+    /// Defaults of every component in `signature`.
+    pub(crate) defaults: HashMap<ComponentID, ComponentDefault>,
     pub(crate) on_spawn: Option<SpawnHook>,
     pub(crate) on_despawn: Option<DespawnHook>,
     pub(crate) on_spawn_batch: Option<SpawnBatchHook>,
@@ -86,7 +94,6 @@ impl AgentTemplate {
             name: name.into(),
             signature: Signature::default(),
             defaults: HashMap::new(),
-            column_defaults: HashMap::new(),
             on_spawn: None,
             on_despawn: None,
             on_spawn_batch: None,
@@ -112,22 +119,57 @@ impl AgentTemplate {
     /// been registered and therefore has no stable template id for lifecycle
     /// hook routing.
     pub fn batch(&self, count: usize) -> AgentResult<super::batch::AgentBatch<'_>> {
-        let id = self
-            .id
-            .ok_or_else(|| AgentError::UnregisteredTemplate(self.name.clone()))?;
+        let id = self.registered_id()?;
         Ok(super::batch::AgentBatch::new(self, id, count))
     }
 
-    /// Enqueues a tagged despawn for an entity that belongs to this template.
+    /// Enqueues the despawn of an agent.
     ///
-    /// The entity is removed when deferred commands are drained. If this
-    /// template has an `on_despawn` hook, the model invokes it after the drain
-    /// reports that the tagged despawn was applied.
+    /// The entity is removed when deferred commands are drained; the model then
+    /// calls the `on_despawn` hook of the template the agent was spawned from.
+    ///
+    /// # Errors
+    /// [`AgentError::UnregisteredTemplate`] if this template has not been
+    /// registered.
     pub fn despawn(&self, ecs: ECSReference<'_>, entity: Entity) -> ECSResult<()> {
-        ecs.defer(crate::engine::commands::Command::DespawnTagged {
-            entity,
-            tag: self.name.clone(),
-        })
+        self.registered_id()?;
+        ecs.defer(Command::Despawn { entity })
+    }
+
+    /// Checks that the template has components, and that each is registered
+    /// with the template's type.
+    ///
+    /// # Errors
+    /// [`AgentError::EmptyTemplate`], [`AgentError::UnregisteredComponent`] or
+    /// [`AgentError::ComponentTypeMismatch`].
+    pub fn check_components(&self, components: &ComponentRegistry) -> AgentResult<()> {
+        if self.defaults.is_empty() {
+            return Err(AgentError::EmptyTemplate(self.name.clone()));
+        }
+        for component_id in self.signature.iterate_over_components() {
+            let found = &self.defaults[&component_id];
+            let Some(registered) = components.description_by_component_id(component_id) else {
+                return Err(AgentError::UnregisteredComponent {
+                    template: self.name.clone(),
+                    component_id,
+                });
+            };
+            if registered.type_id != found.type_id {
+                return Err(AgentError::ComponentTypeMismatch {
+                    template: self.name.clone(),
+                    component_id,
+                    registered: registered.name,
+                    found: found.type_name,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// The id assigned by the registry.
+    pub(crate) fn registered_id(&self) -> AgentResult<AgentTemplateId> {
+        self.id
+            .ok_or_else(|| AgentError::UnregisteredTemplate(self.name.clone()))
     }
 
     /// Returns the template's human-readable name.
@@ -188,6 +230,39 @@ impl AgentTemplate {
     }
 }
 
+/// Shared handle of a registered [`AgentTemplate`].
+///
+/// Cheap to clone and usable in systems, for example to spawn batches of
+/// agents during a tick. Dereferences to the template.
+#[derive(Clone, Debug)]
+pub struct AgentTemplateHandle {
+    template: Arc<AgentTemplate>,
+    id: AgentTemplateId,
+}
+
+impl AgentTemplateHandle {
+    pub(crate) fn new(template: AgentTemplate, id: AgentTemplateId) -> Self {
+        Self {
+            template: Arc::new(template),
+            id,
+        }
+    }
+
+    /// Returns the id assigned by the registry.
+    #[inline]
+    pub fn id(&self) -> AgentTemplateId {
+        self.id
+    }
+}
+
+impl std::ops::Deref for AgentTemplateHandle {
+    type Target = AgentTemplate;
+
+    fn deref(&self) -> &AgentTemplate {
+        &self.template
+    }
+}
+
 // Manual Debug - DefaultFactory is not Debug.
 impl std::fmt::Debug for AgentTemplate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -206,8 +281,7 @@ impl std::fmt::Debug for AgentTemplate {
 pub struct AgentTemplateBuilder {
     name: String,
     signature: Signature,
-    defaults: HashMap<ComponentID, DefaultFactory>,
-    column_defaults: HashMap<ComponentID, ColumnFactory>,
+    defaults: HashMap<ComponentID, ComponentDefault>,
     on_spawn: Option<SpawnHook>,
     on_despawn: Option<DespawnHook>,
     on_spawn_batch: Option<SpawnBatchHook>,
@@ -223,32 +297,11 @@ impl AgentTemplateBuilder {
     ///
     /// Returns [`AgentError::DuplicateComponent`] if `id` is already in the
     /// signature.
-    pub fn with_component<T>(mut self, id: ComponentID) -> AgentResult<Self>
+    pub fn with_component<T>(self, id: ComponentID) -> AgentResult<Self>
     where
         T: Any + Default + Send + 'static,
     {
-        if self
-            .signature
-            .try_has(id)
-            .map_err(|_| AgentError::invalid_component_id(id))?
-        {
-            return Err(AgentError::DuplicateComponent(id));
-        }
-        self.signature
-            .try_set(id)
-            .map_err(|_| AgentError::invalid_component_id(id))?;
-        self.defaults.insert(
-            id,
-            Box::new(|| Box::new(T::default()) as Box<dyn Any + Send>),
-        );
-        self.column_defaults.insert(
-            id,
-            Box::new(|count| {
-                let column: Vec<T> = (0..count).map(|_| T::default()).collect();
-                Box::new(column) as Box<dyn Any + Send>
-            }),
-        );
-        Ok(self)
+        self.with_component_factory(id, T::default)
     }
 
     /// Registers a component with an explicit typed factory closure.
@@ -258,7 +311,8 @@ impl AgentTemplateBuilder {
     ///
     /// The factory is typed (returns `T`, not a box) so the template can
     /// derive both the per-value default used by single spawns and the
-    /// columnar default (`Vec<T>`) used by batch spawns.
+    /// columnar default (`Vec<T>`) used by batch spawns. It is called only for
+    /// components whose value the caller did not supply.
     ///
     /// # Errors
     ///
@@ -279,19 +333,17 @@ impl AgentTemplateBuilder {
         self.signature
             .try_set(id)
             .map_err(|_| AgentError::invalid_component_id(id))?;
-        let factory = std::sync::Arc::new(factory);
-        let per_value = std::sync::Arc::clone(&factory);
-        self.defaults.insert(
-            id,
-            Box::new(move || Box::new(per_value()) as Box<dyn Any + Send>),
-        );
-        self.column_defaults.insert(
-            id,
-            Box::new(move |count| {
-                let column: Vec<T> = (0..count).map(|_| factory()).collect();
-                Box::new(column) as Box<dyn Any + Send>
+        let factory = Arc::new(factory);
+        let per_value = Arc::clone(&factory);
+        let default = ComponentDefault {
+            type_id: TypeId::of::<T>(),
+            type_name: std::any::type_name::<T>(),
+            value: Box::new(move || Box::new(per_value())),
+            column: Box::new(move |count| {
+                Box::new((0..count).map(|_| factory()).collect::<Vec<T>>())
             }),
-        );
+        };
+        self.defaults.insert(id, default);
         Ok(self)
     }
 
@@ -302,26 +354,28 @@ impl AgentTemplateBuilder {
         self
     }
 
-    /// Attaches a [`DespawnHook`] invoked before each agent of this class is
-    /// despawned.
+    /// Attaches a [`DespawnHook`] invoked after each agent of this class was
+    /// despawned, by whatever command.
     pub fn on_despawn(mut self, hook: DespawnHook) -> Self {
         self.on_despawn = Some(hook);
         self
     }
 
-    /// Attaches a batch spawn hook invoked once per template-id grouped spawn.
+    /// Attaches a hook invoked once per batch spawn of this template.
     pub fn on_spawn_batch(mut self, hook: SpawnBatchHook) -> Self {
         self.on_spawn_batch = Some(hook);
         self
     }
 
-    /// Attaches a batch despawn hook invoked once per template-id grouped despawn.
+    /// Attaches a hook invoked once per batch despawn command, with the agents
+    /// of this template that it removed.
     pub fn on_despawn_batch(mut self, hook: DespawnBatchHook) -> Self {
         self.on_despawn_batch = Some(hook);
         self
     }
 
-    /// Records an expected population size for this template.
+    /// Sets the expected population size. Storage for it is reserved when the
+    /// first agent is spawned from the template.
     pub fn with_capacity(mut self, expected_count: usize) -> Self {
         self.capacity = Some(expected_count);
         self
@@ -334,7 +388,6 @@ impl AgentTemplateBuilder {
             name: self.name,
             signature: self.signature,
             defaults: self.defaults,
-            column_defaults: self.column_defaults,
             on_spawn: self.on_spawn,
             on_despawn: self.on_despawn,
             on_spawn_batch: self.on_spawn_batch,
@@ -396,7 +449,7 @@ mod tests {
             .with_component::<Health>(0)
             .unwrap()
             .build();
-        let boxed = (tmpl.defaults[&0])();
+        let boxed = (tmpl.defaults[&0].value)();
         // Must downcast back to Health.
         assert!(boxed.downcast::<Health>().is_ok());
     }
@@ -408,7 +461,7 @@ mod tests {
             .unwrap()
             .build();
         assert!(tmpl.has_component(7).unwrap());
-        let boxed = (tmpl.defaults[&7])();
+        let boxed = (tmpl.defaults[&7].value)();
         let h = boxed.downcast::<Health>().unwrap();
         assert!((h.0 - 42.0).abs() < f32::EPSILON);
     }

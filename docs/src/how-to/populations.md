@@ -24,18 +24,27 @@ let model = ModelBuilder::new()
 
 For a multi-component template, call `with_agent_population` once per component,
 each with a `Vec` of the same length. The builder groups columns by template name
-and spawns each agent once with all of its columns.
+and spawns each agent once with all of its columns. A second population for the
+same component of a template is an error.
 
 ## Spawn and despawn at runtime
 
-At runtime, add or remove agents in **batches** keyed by template name, through
-the model's batch spawn and despawn methods. Batches are atomic: on error the
-whole batch rolls back, so a failure never leaves a partial cohort. Structural
-changes take effect at the scheduler boundary, after the current stage, which is
-also where lifecycle hooks fire.
+In a system, spawn agents through the handle that `register_agent_template`
+returns. The agents exist after the next scheduler boundary, which is also where
+lifecycle hooks run:
 
-A batch applies as one atomic change at a single point in the tick; prefer it
-over many single spawns.
+```rust,ignore
+let person = builder.register_agent_template(template)?;
+// in a system:
+person.batch(births)?.set_column(age, vec![0u32; births])?.spawn(ecs)?;
+person.despawn(ecs, entity)?;
+```
+
+Between ticks, `Model::spawn_agent_batch` and `Model::despawn_agent_batch` apply a
+batch at once. An error means that the batch was not applied.
+
+A batch is atomic: on error nothing of it remains. Prefer one batch over many
+single spawns.
 
 ## Choosing shard count
 

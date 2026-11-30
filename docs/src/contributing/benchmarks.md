@@ -1,8 +1,20 @@
 # Benchmarks
 
-The benchmarks in `benches/` use [Criterion] and cover the hot paths: spawning,
-iteration, ticking, reduction, query matching, scheduler packing, structural
-mutation, parallel scaling, and the GPU paths.
+The benchmarks in `benches/` use [Criterion]. Each target covers one area:
+
+| Target | Measures |
+|---|---|
+| `iterate`, `reduce`, `tick` | Steady-state queries, reductions and ticks over 1M agents. |
+| `core_paths` | Many partly filled archetypes, shuffled iteration, deferred commands, worker staging, component reads by entity. |
+| `spawn`, `structural` | Populating a world; draining structural commands. |
+| `scheduler` | Plan construction and the cost per system of running a plan. |
+| `messaging` | Emitting, finalising and reading messages. |
+| `environment`, `space` | Environment values; spatial index construction and queries. |
+| `model_agent` | Spawning, despawning and nested models through `Model`. |
+| `gpu` | Ticks with GPU systems and GPU messages; skipped without an adapter. |
+
+Benchmarks of parallel code run in thread pools of fixed size. The number of
+threads is the last part of the benchmark id (`iterate/for_each_w1_1M/8t`).
 
 ## Running
 
@@ -12,10 +24,21 @@ Compile all benchmarks without running (this is what CI checks):
 cargo bench --no-run --all-features
 ```
 
-Run a benchmark with the features it needs:
+Measure with the features a model uses. `--all-features` also enables
+`profiling`, which adds work to every system run, so use it only to check that
+the benchmarks compile:
 
 ```bash
-cargo bench --all-features --bench iterate
+cargo bench --features "model messaging_gpu" --bench iterate
+```
+
+Save a baseline and compare against it later. Criterion identifies a saved
+baseline by name only, so both runs must use the same features, toolchain and
+machine:
+
+```bash
+cargo bench --features "model messaging_gpu" -- --save-baseline before
+cargo bench --features "model messaging_gpu" -- --baseline before
 ```
 
 Some benchmark targets declare required features (for example, the environment,

@@ -339,7 +339,7 @@ impl fmt::Debug for ComponentRegistry {
 mod gpu_tests {
     use super::*;
 
-    #[derive(Clone, Copy)]
+    #[derive(bytemuck::Pod, bytemuck::Zeroable, Clone, Copy)]
     #[repr(C)]
     struct Heat(f32);
     // SAFETY: a single `f32`, `repr(C)`, no padding.

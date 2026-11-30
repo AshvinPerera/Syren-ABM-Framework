@@ -3,6 +3,7 @@ name = "syren"
 version = "0.6.0"
 edition = "2021"
 rust-version = "1.87"
+autobenches = false
 description = "A parallel Rust framework for agent-based models with ECS storage, scheduling, messaging, environments, and optional GPU execution."
 license = "MIT"
 repository = "https://github.com/AshvinPerera/Syren-ABM-Framework"
@@ -16,11 +17,15 @@ categories = ["science", "simulation"]
 # settings are never included.
 include = [
     "src/**/*.rs",
+    "src/**/*.wgsl",
     "examples/**/*.rs",
     "examples/**/*.yaml",
     "examples/**/*.md",
     "tests/**/*.rs",
     "benches/**/*.rs",
+    "docs/src/how-to/environment.md",
+    "docs/src/how-to/gpu.md",
+    "docs/src/how-to/space.md",
     "CHANGELOG.md",
     "README.md",
     "LICENSE",
@@ -30,6 +35,9 @@ include = [
 [lib]
 name = "syren"
 crate-type = ["rlib"]
+# The library has no benchmarks of its own; without this, `cargo bench` passes
+# Criterion's options to the libtest harness, which rejects them.
+bench = false
 
 [package.metadata.docs.rs]
 # docs.rs builds the full API surface, including the GPU layer. wgpu compiles
@@ -69,6 +77,10 @@ gpu_profiling = ["gpu", "profiling"]
 all = ["gpu", "agents", "environment", "profiling", "messaging", "messaging_gpu", "model"]
 
 [[bench]]
+name = "core_paths"
+harness = false
+
+[[bench]]
 name = "spawn"
 harness = false
 
@@ -77,34 +89,35 @@ name = "iterate"
 harness = false
 
 [[bench]]
-name = "tick"
-harness = false
-
-[[bench]]
 name = "reduce"
 harness = false
 
 [[bench]]
-name = "query_matching"
+name = "tick"
 harness = false
 
 [[bench]]
-name = "scheduler_packing"
+name = "scheduler"
 harness = false
 
 [[bench]]
-name = "environment_dirty_tracking"
+name = "structural"
+harness = false
+
+[[bench]]
+name = "environment"
 harness = false
 required-features = ["environment"]
 
 [[bench]]
-name = "messaging_finalisation"
+name = "space"
 harness = false
-required-features = ["messaging"]
+required-features = ["environment"]
 
 [[bench]]
-name = "structural_mutation"
+name = "messaging"
 harness = false
+required-features = ["messaging"]
 
 [[bench]]
 name = "model_agent"
@@ -112,52 +125,9 @@ harness = false
 required-features = ["model"]
 
 [[bench]]
-name = "scheduler_execution"
-harness = false
-
-[[bench]]
-name = "parallel_scaling"
-harness = false
-
-[[bench]]
-name = "message_specialisations"
-harness = false
-required-features = ["messaging"]
-
-[[bench]]
-name = "gpu_startup"
+name = "gpu"
 harness = false
 required-features = ["gpu"]
-
-[[bench]]
-name = "gpu_dispatch"
-harness = false
-required-features = ["gpu"]
-
-[[bench]]
-name = "gpu_tick"
-harness = false
-required-features = ["gpu"]
-
-[[bench]]
-name = "gpu_dispatch_poll"
-harness = false
-required-features = ["gpu"]
-
-[[bench]]
-name = "gpu_readback"
-harness = false
-required-features = ["gpu"]
-
-[[bench]]
-name = "gpu_bind_group_creation"
-harness = false
-required-features = ["gpu"]
-
-[[bench]]
-name = "gpu_message_finalisation"
-harness = false
-required-features = ["model", "messaging_gpu"]
 
 [[example]]
 name = "first_model"

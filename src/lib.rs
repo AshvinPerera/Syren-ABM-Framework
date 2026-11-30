@@ -24,8 +24,8 @@
 //! - `model` — the [`ModelBuilder`](model::ModelBuilder) layer (implies `agents`
 //!   and `environment`).
 //! - `messaging` — the four message specialisations.
-//! - `gpu`, `messaging_gpu` — GPU state mirroring and compute dispatch.
-//! - `profiling` — tracing spans and Chrome Trace output.
+//! - `gpu`, `messaging_gpu` — GPU systems and their messages.
+//! - `profiling` — records the spans of [`profiling`] as a Chrome Trace.
 //!
 //! ## Getting started
 //!
@@ -58,15 +58,7 @@ pub(crate) mod engine;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 
-/// Chrome Trace (flame-style) profiler for ECS execution.
-///
-/// This module provides a feature-gated, zero-overhead (when disabled)
-/// profiling API that emits Chrome Trace JSON compatible with:
-/// - chrome://tracing
-/// - <https://ui.perfetto.dev>
-///
-/// Enable with `--features profiling`.
-pub(crate) mod profiling;
+pub mod profiling;
 
 // -----------------------------------------------------------------------------
 // Re-exports (Public API)
@@ -75,7 +67,8 @@ pub(crate) mod profiling;
 // Core ECS manager and world access
 
 pub use engine::manager::{
-    BoundaryHandle, ECSManager, ECSReference, EntityQueryParam, QueryParam, Read, Write,
+    BoundaryHandle, ComponentReader, ECSManager, ECSReference, EntityQueryParam, QueryParam, Read,
+    Write,
 };
 
 // Entity types
@@ -87,7 +80,11 @@ pub use engine::entity::{Entity, EntityLocation};
 pub use engine::component::{Bundle, ComponentDesc, ComponentRegistry, DynamicBundle, Signature};
 
 #[cfg(feature = "gpu")]
+pub use bytemuck;
+#[cfg(feature = "gpu")]
 pub use engine::component::{register_gpu_component, GPUPod};
+#[cfg(feature = "gpu")]
+pub use engine::error::GpuLimit;
 
 // Reduction primitives
 
@@ -103,6 +100,8 @@ pub use engine::query::{BuiltQuery, QueryBuilder, QueryComponent, QuerySignature
 pub use engine::systems::GpuSystem;
 pub use engine::systems::System;
 pub use engine::systems::{AccessSets, FnSystem, SystemBackend};
+#[cfg(feature = "gpu")]
+pub use gpu::GPUResourceUse;
 
 // Channel-aware scheduling
 
@@ -131,6 +130,7 @@ pub use engine::error::{AccessKind, BoundaryAccessFailure, InvalidAccessReason};
 
 pub use engine::types::{
     AgentTemplateId, ArchetypeID, ChunkID, ComponentID, EntityID, SystemID, CHUNK_CAP,
+    DESPAWN_HOOK_SYSTEM_ID, FIRST_RESERVED_SYSTEM_ID, SPAWN_HOOK_SYSTEM_ID,
 };
 
 // Opaque scheduling identifiers.
@@ -140,16 +140,18 @@ pub use engine::types::{BoundaryID, ChannelID};
 pub use engine::types::{GPUAccessMode, GPUResourceID};
 
 pub use engine::activation::{ActivationOrder, RunContext};
-pub use engine::boundary::{BoundaryChannelProfile, BoundaryContext, BoundaryResource};
+pub use engine::boundary::{
+    BoundaryChannelProfile, BoundaryContext, BoundaryHandleId, BoundaryResource,
+};
 pub use engine::dot_export::DotExport;
 pub use engine::plan_display::PlanDisplay;
 pub use engine::random::DetRng;
 pub use engine::workers::{max_workers, worker_id};
 
-// Profiling public API
-pub use profiling::profiler::{
-    flush_thread, init, next_arg, shutdown, span, span_fmt, thread_name, try_init, Arg,
-    ProfilingError, SpanGuard, SpanName,
+// Former crate-root names of the profiling items.
+#[allow(deprecated)]
+pub use profiling::compat::{
+    flush_thread, init, shutdown, span, span_fmt, thread_name, try_init, Arg, ProfilingError,
 };
 
 /// Advanced extension APIs that expose storage and scheduling internals.
@@ -184,6 +186,18 @@ pub mod space;
 // -----------------------------------------------------------------------------
 // Prelude (Optional but recommended)
 // -----------------------------------------------------------------------------
+
+/// Guide pages whose examples are compiled and run as documentation tests.
+#[cfg(all(doctest, feature = "model"))]
+mod guide {
+    #[doc = include_str!("../docs/src/how-to/environment.md")]
+    mod environment {}
+    #[doc = include_str!("../docs/src/how-to/space.md")]
+    mod space {}
+    #[cfg(feature = "gpu")]
+    #[doc = include_str!("../docs/src/how-to/gpu.md")]
+    mod gpu {}
+}
 
 /// Commonly used ECS types.
 ///

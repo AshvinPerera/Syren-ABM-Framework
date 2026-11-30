@@ -34,6 +34,8 @@
 //! - [`Scheduler::set_activation_order`](crate::engine::scheduler::Scheduler::set_activation_order)
 //! - [`Scheduler::activation_order`](crate::engine::scheduler::Scheduler::activation_order)
 
+use crate::engine::systems::AccessSets;
+
 /// Controls the order in which entities are visited by a system's iteration.
 ///
 /// See the module-level documentation for a comparison of variants.
@@ -99,28 +101,32 @@ impl Default for ActivationContext {
 /// carried in the [`ECSReference`](crate::ECSReference) the system receives
 /// so that queries issued from threads the system spawns see it too.
 #[derive(Debug)]
-pub(crate) struct SystemContext {
+pub(crate) struct SystemContext<'s> {
     pub(crate) activation: ActivationContext,
     pub(crate) run: RunContext,
-    /// Declared component access, when the scheduler enforces it.
-    pub(crate) declared: Option<(crate::Signature, crate::Signature)>,
+    /// Declared access, when the scheduler enforces it.
+    pub(crate) declared: Option<&'s AccessSets>,
     owner: Owner,
+    /// World whose scheduler runs the system.
+    world: WorldId,
     /// Index of the next query the system issues.
     next_query: std::sync::atomic::AtomicU32,
 }
 
-impl SystemContext {
+impl<'s> SystemContext<'s> {
     pub(crate) fn new(
         activation: ActivationContext,
         run: RunContext,
-        declared: Option<(crate::Signature, crate::Signature)>,
+        declared: Option<&'s AccessSets>,
         owner: Owner,
+        world: WorldId,
     ) -> Self {
         Self {
             activation,
             run,
             declared,
             owner,
+            world,
             next_query: std::sync::atomic::AtomicU32::new(0),
         }
     }
@@ -144,7 +150,19 @@ impl SystemContext {
         ThreadPosition {
             key: OrderKey::system_body(self.run.system_id, self.peek_query()),
             owner: self.owner(),
+            world: self.world,
         }
+    }
+
+    /// Whether the system declared access of `kind` to the environment key
+    /// with channel `key`.
+    #[cfg(feature = "environment")]
+    #[inline]
+    pub(crate) fn allows_env(&self, key: crate::ChannelID, kind: crate::AccessKind) -> bool {
+        self.declared.is_none_or(|access| {
+            access.env_write.contains(key)
+                || (kind == crate::AccessKind::Read && access.env_read.contains(key))
+        })
     }
 
     /// Index the next query will receive.
@@ -373,11 +391,25 @@ impl OwnerRange {
     }
 }
 
-/// Where a thread is executing: its position and the system run it is in.
+/// Identity of one ECS world of the process; the default is no world.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WorldId(u64);
+
+impl WorldId {
+    /// Returns an id that no other world has.
+    pub(crate) fn unique() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+/// Where a thread is executing: its position, the system run it is in, and the
+/// world whose scheduler runs that system.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ThreadPosition {
     pub(crate) key: OrderKey,
     pub(crate) owner: Owner,
+    pub(crate) world: WorldId,
 }
 
 thread_local! {
@@ -385,6 +417,7 @@ thread_local! {
         const { std::cell::Cell::new(ThreadPosition {
             key: OrderKey { key: 0, sub: 0 },
             owner: Owner(0),
+            world: WorldId(0),
         }) };
 }
 
@@ -434,6 +467,21 @@ pub(crate) fn with_run_context<R>(context: RunContext, f: impl FnOnce() -> R) ->
     CURRENT_RUN_CONTEXT.with(|cell| {
         let _restore = RestoreOnDrop::install(cell, context);
         f()
+    })
+}
+
+/// Runs `f` as code outside every system: the thread's run context, activation
+/// context and position are the defaults while `f` runs, and are restored
+/// afterwards (also on unwind).
+///
+/// A thread that waits inside one world's system can be given a task that
+/// drives another world.
+#[cfg(feature = "agents")]
+pub(crate) fn with_outside_context<R>(f: impl FnOnce() -> R) -> R {
+    with_run_context(RunContext::default(), || {
+        with_activation_context(ActivationContext::default(), || {
+            with_position(ThreadPosition::default(), f)
+        })
     })
 }
 

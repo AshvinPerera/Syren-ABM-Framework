@@ -68,7 +68,7 @@ Because the message boundary owns a channel, the scheduler orders emitters befor
 consumers automatically, and the delivery order is independent of the thread
 count (see [messaging](../concepts/messaging.md)).
 
-For GPU-resident messages, see [add a GPU component and
+For messages of GPU systems, see [add a GPU component and
 system](gpu.md).
 
 [`MessageHandle`]: https://docs.rs/syren/latest/syren/messaging/struct.MessageHandle.html

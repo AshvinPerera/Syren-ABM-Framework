@@ -15,6 +15,8 @@ pub mod activation;
 pub mod archetype;
 pub mod borrow;
 pub mod boundary;
+#[cfg(any(feature = "environment", feature = "messaging"))]
+pub(crate) mod cell_grid;
 pub mod channel_allocator;
 pub mod commands;
 pub mod component;
@@ -35,4 +37,4 @@ pub mod worker_stage;
 pub mod workers;
 
 #[cfg(feature = "gpu")]
-pub mod dirty;
+pub(crate) mod dirty;

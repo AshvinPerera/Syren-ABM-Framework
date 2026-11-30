@@ -8,7 +8,7 @@ use syren::{
 };
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(bytemuck::Pod, bytemuck::Zeroable, Clone, Copy, Debug, PartialEq, Eq)]
 struct DispatchValue {
     value: u32,
 }
@@ -89,16 +89,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     fn entry_point(&self) -> &'static str {
         "main"
     }
-
-    fn workgroup_size(&self) -> u32 {
-        64
-    }
 }
 
 #[test]
 fn gpu_dispatch_params_match_each_archetype() {
     let result = run_gpu_dispatch_params_test();
     if let Err(ECSError::Execute(ExecutionError::GpuInitFailed { message })) = result {
+        assert!(std::env::var_os("SYREN_REQUIRE_GPU").is_none(), "{message}");
         eprintln!("skipping GPU dispatch params test: {message}");
         return;
     }

@@ -70,9 +70,19 @@ pub struct Entities {
     pub(super) free_store: Vec<IndexID>,
     alive: Vec<bool>,
     locations: Vec<EntityLocation>,
+    /// Highest version a slot has had.
+    max_version: VersionID,
 }
 
 impl Entities {
+    /// Largest number of live entities.
+    pub(super) const CAPACITY: usize = INDEX_CAP as usize + 1;
+
+    /// Number of entities that can be spawned.
+    pub(super) fn room(&self) -> usize {
+        self.free_store.len() + (Self::CAPACITY - self.versions.len())
+    }
+
     fn ensure_capacity(&mut self, additional_entities: EntityCount) -> Result<(), CapacityError> {
         if additional_entities == 0 {
             return Ok(());
@@ -223,6 +233,7 @@ impl Entities {
                 if *live == VersionID::MAX {
                     *live = 0;
                 }
+                self.max_version = self.max_version.max(*live);
                 self.alive[index] = false;
                 self.locations[index] = EntityLocation::default();
                 self.free_store.push(i);
@@ -251,8 +262,15 @@ impl Entities {
         }
     }
 
+    /// Number of slots and highest version of all entities so far.
+    #[cfg(feature = "messaging_gpu")]
+    pub(super) fn key_bounds(&self) -> (u32, VersionID) {
+        (self.versions.len() as u32, self.max_version)
+    }
+
     #[cfg(test)]
     pub(crate) fn doctor_version_for_test(&mut self, index: usize, version: VersionID) {
+        self.max_version = self.max_version.max(version);
         self.versions[index] = version;
     }
 

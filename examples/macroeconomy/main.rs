@@ -16,9 +16,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Chrome Trace output, viewable in chrome://tracing or Perfetto. The spans
     // compile to nothing unless the `profiling` feature is on, so an ordinary
     // run pays nothing for them.
-    if let Some(path) = &config.profile_path {
-        syren::init(path);
-    }
+    let profile = match &config.profile_path {
+        Some(path) => Some(syren::profiling::init(path)?),
+        None => None,
+    };
     let mut example = match config.mode {
         RunMode::TinyFixture => build_macroeconomy_model(config.clone(), FixtureDataProvider)?,
         RunMode::RealData => {
@@ -83,8 +84,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("wrote {} and {}", aggregates.display(), firms.display());
     }
     let state = macro_state(&example.model)?;
-    if config.profile_path.is_some() {
-        syren::shutdown();
+    if let Some(session) = profile {
+        session.finish()?;
     }
     eprintln!("completed {} quarters", state.quarter);
     eprintln!(

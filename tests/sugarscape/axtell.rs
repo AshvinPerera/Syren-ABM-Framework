@@ -40,6 +40,7 @@ impl Default for SugarscapeConfig {
 }
 
 #[repr(C)]
+#[cfg_attr(feature = "gpu", derive(bytemuck::Pod, bytemuck::Zeroable))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SugarAgent {
     pub id: u32,
@@ -472,10 +473,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#
     }
-
-    fn workgroup_size(&self) -> u32 {
-        64
-    }
 }
 
 pub struct ReplacementSystem {
@@ -711,7 +708,7 @@ pub fn build_model(
         ));
     }
 
-    let model = builder
+    let mut model = builder
         .with_system(ReplacementSystem::new(
             Arc::clone(&state),
             agent_id,
@@ -730,7 +727,7 @@ pub fn build_model(
             .spawn(world)
             .unwrap();
     }
-    model.ecs().apply_deferred_commands().unwrap();
+    model.apply_deferred_commands().unwrap();
     (model, state, agent_id)
 }
 

@@ -1,7 +1,8 @@
 //! The deferred-command drain: per-command application, coalesced runs, and
 //! the batched commands.
 
-use crate::engine::types::WordSet;
+use crate::engine::component::Bundle;
+use crate::engine::types::{AgentTemplateId, WordSet};
 
 /// `(source archetype, destination or `None` to despawn, targets)`.
 type RemovalGroup = (
@@ -29,22 +30,23 @@ impl ECSData {
         &mut self,
         commands: Vec<Command>,
     ) -> Result<CommandEvents, CommandDrainFailure> {
-        let mut events = CommandEvents::default();
         #[cfg(feature = "gpu")]
-        let mut touched: std::collections::BTreeSet<ArchetypeID> =
-            std::collections::BTreeSet::new();
+        if !commands.is_empty() {
+            if let Err(error) = self.sync_columns(None) {
+                return Err(CommandDrainFailure {
+                    error,
+                    unapplied: commands,
+                    events: CommandEvents::default(),
+                });
+            }
+        }
+        let mut events = CommandEvents::default();
         let mut iter = commands.into_iter().peekable();
 
         while let Some(command) = iter.next() {
             let command = match self.coalesce(command, &mut iter, &mut events) {
                 Coalesced::Applied(result) => {
-                    #[cfg(feature = "gpu")]
-                    if let Ok(ids) = &result {
-                        touched.extend(ids.iter().copied());
-                    }
                     if let Err(error) = result {
-                        #[cfg(feature = "gpu")]
-                        self.notify_touched_archetypes(&touched);
                         return Err(CommandDrainFailure {
                             error,
                             unapplied: iter.collect(),
@@ -56,200 +58,89 @@ impl ECSData {
                 Coalesced::Single(command) => command,
             };
             let result = match command {
-                Command::Spawn { bundle } => {
-                    let signature = bundle.signature();
-                    let archetype_id = match self.get_or_create_archetype(&signature) {
-                        Ok(id) => id,
-                        Err(error) => {
-                            #[cfg(feature = "gpu")]
-                            self.notify_touched_archetypes(&touched);
-                            return Err(CommandDrainFailure {
-                                error,
-                                unapplied: iter.collect(),
-                                events,
-                            });
-                        }
-                    };
-                    #[cfg(feature = "gpu")]
-                    touched.insert(archetype_id);
-                    let shard_id = self.pick_spawn_shard();
-                    let archetype = &mut self.archetypes[archetype_id as usize];
-                    archetype
-                        .spawn_on(&self.shards, shard_id, bundle)
-                        .map(|entity| {
-                            events.spawned.push(SpawnEvent::untagged(entity));
-                        })
-                }
+                Command::Spawn { bundle } => self.apply_spawn(bundle, None, &mut events),
 
-                Command::SpawnTagged { bundle, tag } => {
-                    let signature = bundle.signature();
-                    let archetype_id = match self.get_or_create_archetype(&signature) {
-                        Ok(id) => id,
-                        Err(error) => {
-                            #[cfg(feature = "gpu")]
-                            self.notify_touched_archetypes(&touched);
-                            return Err(CommandDrainFailure {
-                                error,
-                                unapplied: iter.collect(),
-                                events,
-                            });
-                        }
-                    };
-                    #[cfg(feature = "gpu")]
-                    touched.insert(archetype_id);
-                    let shard_id = self.pick_spawn_shard();
-                    let archetype = &mut self.archetypes[archetype_id as usize];
-                    archetype
-                        .spawn_on(&self.shards, shard_id, bundle)
-                        .map(|entity| {
-                            events.spawned.push(SpawnEvent::tagged(entity, tag));
-                        })
-                }
+                Command::SpawnTagged {
+                    bundle,
+                    template_id,
+                } => self.apply_spawn(bundle, Some(template_id), &mut events),
 
                 Command::SpawnBatchTagged { batch, template_id } => {
-                    match self.apply_spawn_batch(batch, template_id, &mut events) {
-                        Ok(_archetype_id) => {
-                            #[cfg(feature = "gpu")]
-                            touched.insert(_archetype_id);
-                            Ok(())
-                        }
-                        Err(error) => Err(error),
-                    }
+                    self.apply_spawn_batch(batch, template_id, &mut events)
                 }
 
-                Command::Despawn { entity } => {
-                    #[cfg(feature = "gpu")]
-                    self.touch_entity_archetype(entity, &mut touched);
-                    self.apply_despawn(entity, None, &mut events)
-                }
+                Command::Despawn { entity } => self.apply_despawn(entity, &mut events),
 
-                Command::DespawnTagged { entity, tag } => {
-                    #[cfg(feature = "gpu")]
-                    self.touch_entity_archetype(entity, &mut touched);
-                    self.apply_despawn(entity, Some(tag), &mut events)
+                Command::DespawnBatch { entities } => {
+                    self.apply_despawn_batch(entities, &mut events)
                 }
-
-                Command::DespawnBatchTagged {
-                    entities,
-                    template_id,
-                } => match self.apply_despawn_batch(entities, template_id, &mut events) {
-                    Ok(_archetype_ids) => {
-                        #[cfg(feature = "gpu")]
-                        touched.extend(_archetype_ids);
-                        Ok(())
-                    }
-                    Err(error) => Err(error),
-                },
 
                 Command::Add {
                     entity,
                     component_id,
                     value,
-                } => {
-                    #[cfg(feature = "gpu")]
-                    self.touch_entity_archetype(entity, &mut touched);
-                    let result = match self.require_component(component_id) {
-                        Err(error) => Err(error),
-                        Ok(()) if !self.shards.is_alive(entity).unwrap_or(false) => {
-                            let mut adds = events.stale.adds;
-                            let result = self.stale_command(&mut adds);
-                            events.stale.adds = adds;
-                            result
-                        }
-                        Ok(()) => self.add_component(entity, component_id, value),
-                    };
-                    #[cfg(feature = "gpu")]
-                    if result.is_ok() {
-                        self.touch_entity_archetype(entity, &mut touched);
+                } => match self.require_component(component_id) {
+                    Err(error) => Err(error),
+                    Ok(()) if !self.shards.is_alive(entity) => {
+                        let mut adds = events.stale.adds;
+                        let result = self.stale_command(&mut adds);
+                        events.stale.adds = adds;
+                        result
                     }
-                    result
-                }
+                    Ok(()) => self.add_component(entity, component_id, value),
+                },
 
                 Command::Remove {
                     entity,
                     component_id,
-                } => {
-                    #[cfg(feature = "gpu")]
-                    self.touch_entity_archetype(entity, &mut touched);
-                    let result = match self.require_component(component_id) {
-                        Err(error) => Err(error),
-                        Ok(()) if !self.shards.is_alive(entity).unwrap_or(false) => {
-                            let mut removes = events.stale.removes;
-                            let result = self.stale_command(&mut removes);
-                            events.stale.removes = removes;
-                            result
-                        }
-                        Ok(()) => {
-                            self.remove_component_outcome(entity, component_id)
-                                .map(|outcome| {
-                                    if outcome == RemoveOutcome::Despawned {
-                                        events.despawned.push(DespawnEvent::untagged(entity));
-                                    }
-                                })
-                        }
-                    };
-                    #[cfg(feature = "gpu")]
-                    if result.is_ok() {
-                        self.touch_entity_archetype(entity, &mut touched);
+                } => match self.require_component(component_id) {
+                    Err(error) => Err(error),
+                    Ok(()) if !self.shards.is_alive(entity) => {
+                        let mut removes = events.stale.removes;
+                        let result = self.stale_command(&mut removes);
+                        events.stale.removes = removes;
+                        result
                     }
-                    result
-                }
+                    Ok(()) => self
+                        .remove_component_outcome(entity, component_id)
+                        .map(|outcome| {
+                            if outcome == RemoveOutcome::Despawned {
+                                events.despawned.push(DespawnEvent { entity });
+                            }
+                        }),
+                },
 
                 Command::AddComponentBatch {
                     entities,
                     component_id,
                     values,
                     len,
-                } => match self.apply_add_component_batch(
-                    entities,
-                    component_id,
-                    values,
-                    len,
-                    &mut events,
-                ) {
-                    Ok(_touched) => {
-                        #[cfg(feature = "gpu")]
-                        touched.extend(_touched);
-                        Ok(())
-                    }
-                    Err(error) => Err(error),
-                },
+                } => {
+                    self.apply_add_component_batch(entities, component_id, values, len, &mut events)
+                }
 
                 Command::RemoveComponentBatch {
                     entities,
                     component_id,
-                } => match self.apply_remove_component_batch(entities, component_id, &mut events) {
-                    Ok(_touched) => {
-                        #[cfg(feature = "gpu")]
-                        touched.extend(_touched);
-                        Ok(())
-                    }
-                    Err(error) => Err(error),
-                },
+                } => self.apply_remove_component_batch(entities, component_id, &mut events),
 
                 Command::Set {
                     entity,
                     component_id,
                     value,
-                } => {
-                    #[cfg(feature = "gpu")]
-                    self.touch_entity_archetype(entity, &mut touched);
-                    match self.require_component(component_id) {
-                        Err(error) => Err(error),
-                        Ok(()) if !self.shards.is_alive(entity).unwrap_or(false) => {
-                            let mut sets = events.stale.sets;
-                            let result = self.stale_command(&mut sets);
-                            events.stale.sets = sets;
-                            result
-                        }
-                        Ok(()) => self.apply_set_command(entity, component_id, value),
+                } => match self.require_component(component_id) {
+                    Err(error) => Err(error),
+                    Ok(()) if !self.shards.is_alive(entity) => {
+                        let mut sets = events.stale.sets;
+                        let result = self.stale_command(&mut sets);
+                        events.stale.sets = sets;
+                        result
                     }
-                }
+                    Ok(()) => self.apply_set_command(entity, component_id, value),
+                },
             };
 
             if let Err(error) = result {
-                #[cfg(feature = "gpu")]
-                self.notify_touched_archetypes(&touched);
                 return Err(CommandDrainFailure {
                     error,
                     unapplied: iter.collect(),
@@ -257,9 +148,6 @@ impl ECSData {
                 });
             }
         }
-
-        #[cfg(feature = "gpu")]
-        self.notify_touched_archetypes(&touched);
 
         Ok(events)
     }
@@ -338,7 +226,7 @@ impl ECSData {
                     component_id,
                     true,
                     &targets,
-                    vec![crate::engine::archetype::AddedValues::Boxed {
+                    vec![AddedValues::Boxed {
                         component_id,
                         values: values
                             .into_iter()
@@ -395,9 +283,10 @@ impl ECSData {
                 ))
             }
             Command::Spawn { bundle } => self.coalesce_spawns(bundle, None, rest, events),
-            Command::SpawnTagged { bundle, tag } => {
-                self.coalesce_spawns(bundle, Some(tag), rest, events)
-            }
+            Command::SpawnTagged {
+                bundle,
+                template_id,
+            } => self.coalesce_spawns(bundle, Some(template_id), rest, events),
             other => Coalesced::Single(other),
         }
     }
@@ -426,7 +315,7 @@ impl ECSData {
         component_id: ComponentID,
         add: bool,
     ) -> Option<EntityLocation> {
-        let location = self.shards.get_location(entity).ok()??;
+        let location = self.shards.get_location(entity)?;
         let signature = self.archetypes[location.archetype as usize].signature();
         let has = signature.try_has(component_id).ok()?;
         if add {
@@ -447,26 +336,22 @@ impl ECSData {
         component_id: ComponentID,
         add: bool,
         targets: &[(Entity, ChunkID, RowID)],
-        added: Vec<crate::engine::archetype::AddedValues>,
-    ) -> ECSResult<Vec<ArchetypeID>> {
+        added: Vec<AddedValues>,
+    ) -> ECSResult<()> {
         let destination_id = self.destination_for(source, component_id, add)?;
-        let shards = &self.shards;
-        let (from, to) =
-            Self::get_archetype_pair_mut(&mut self.archetypes, source, destination_id)?;
-        from.migrate_rows_batch(to, shards, targets, added)?;
-        Ok(vec![source, destination_id])
+        self.migrate_rows(source, destination_id, targets, added)
     }
 
     /// Coalesces a run of spawns that share `first`'s signature.
     fn coalesce_spawns(
         &mut self,
-        first: crate::engine::component::Bundle,
-        first_tag: Option<String>,
+        first: Bundle,
+        first_template: Option<AgentTemplateId>,
         rest: &mut std::iter::Peekable<std::vec::IntoIter<Command>>,
         events: &mut CommandEvents,
     ) -> Coalesced {
         let signature = first.signature();
-        let spawnable = |data: &Self, bundle: &crate::engine::component::Bundle| -> bool {
+        let spawnable = |data: &Self, bundle: &Bundle| -> bool {
             if bundle.signature() != signature || signature.components.iter().all(|&w| w == 0) {
                 return false;
             }
@@ -486,73 +371,118 @@ impl ECSData {
             _ => false,
         };
         if !spawnable(self, &first) || !next_is_run(self, rest.peek()) {
-            return Coalesced::Single(match first_tag {
-                Some(tag) => Command::SpawnTagged { bundle: first, tag },
+            return Coalesced::Single(match first_template {
+                Some(template_id) => Command::SpawnTagged {
+                    bundle: first,
+                    template_id,
+                },
                 None => Command::Spawn { bundle: first },
             });
         }
         let mut bundles = vec![first];
-        let mut tags = vec![first_tag];
+        let mut templates = vec![first_template];
         while next_is_run(self, rest.peek()) {
             match rest.next() {
                 Some(Command::Spawn { bundle }) => {
                     bundles.push(bundle);
-                    tags.push(None);
+                    templates.push(None);
                 }
-                Some(Command::SpawnTagged { bundle, tag }) => {
+                Some(Command::SpawnTagged {
+                    bundle,
+                    template_id,
+                }) => {
                     bundles.push(bundle);
-                    tags.push(Some(tag));
+                    templates.push(Some(template_id));
                 }
                 _ => unreachable!("peeked a spawn"),
             }
         }
         let result = (|| {
             let archetype_id = self.get_or_create_archetype(&signature)?;
+            for template in templates.iter().copied().flatten() {
+                self.reserve_expected_rows(archetype_id, template)?;
+            }
             let shard_ids: Vec<ShardID> = (0..bundles.len())
                 .map(|_| self.pick_spawn_shard())
                 .collect();
+            self.mark_new_rows(archetype_id, bundles.len())?;
             let entities = self.archetypes[archetype_id as usize].spawn_bundles(
-                &self.shards,
+                &mut self.shards,
                 &shard_ids,
                 bundles,
             )?;
-            events.spawned.reserve(entities.len());
-            for (entity, tag) in entities.into_iter().zip(tags) {
-                events.spawned.push(match tag {
-                    Some(tag) => SpawnEvent::tagged(entity, tag),
-                    None => SpawnEvent::untagged(entity),
-                });
-            }
-            Ok(vec![archetype_id])
+            events
+                .spawned
+                .extend(
+                    entities
+                        .into_iter()
+                        .zip(templates)
+                        .map(|(entity, template_id)| SpawnEvent {
+                            entity,
+                            template_id,
+                        }),
+                );
+            Ok(())
         })();
         Coalesced::Applied(result)
     }
 
-    /// Applies one `Despawn` / `DespawnTagged`; a dead entity is a counted
-    /// no-op.
-    fn apply_despawn(
+    /// Applies one spawn.
+    fn apply_spawn(
         &mut self,
-        entity: Entity,
-        tag: Option<String>,
+        bundle: Bundle,
+        template_id: Option<AgentTemplateId>,
         events: &mut CommandEvents,
     ) -> ECSResult<()> {
-        let Some(location) = self.shards.get_location(entity)? else {
+        let archetype_id = self.get_or_create_archetype(&bundle.signature())?;
+        if let Some(template) = template_id {
+            self.reserve_expected_rows(archetype_id, template)?;
+        }
+        self.mark_new_rows(archetype_id, 1)?;
+        let shard_id = self.pick_spawn_shard();
+        let entity =
+            self.archetypes[archetype_id as usize].spawn_on(&mut self.shards, shard_id, bundle)?;
+        events.spawned.push(SpawnEvent {
+            entity,
+            template_id,
+        });
+        Ok(())
+    }
+
+    /// Reserves storage for the expected population of `template` the first
+    /// time an agent is spawned from it.
+    fn reserve_expected_rows(
+        &mut self,
+        archetype_id: ArchetypeID,
+        template: AgentTemplateId,
+    ) -> ECSResult<()> {
+        let expected = self.expected_rows.get_mut(template.0 as usize);
+        match expected.map(std::mem::take) {
+            None | Some(0) => Ok(()),
+            Some(rows) => {
+                let archetype = &mut self.archetypes[archetype_id as usize];
+                let missing = rows.saturating_sub(archetype.length()?);
+                archetype.reserve_additional_rows(missing)
+            }
+        }
+    }
+
+    /// Applies one `Despawn`; a dead entity is a counted no-op.
+    fn apply_despawn(&mut self, entity: Entity, events: &mut CommandEvents) -> ECSResult<()> {
+        let Some(location) = self.shards.get_location(entity) else {
             let mut despawns = events.stale.despawns;
             let result = self.stale_command(&mut despawns);
             events.stale.despawns = despawns;
             return result;
         };
-        self.archetypes[location.archetype as usize].despawn_on(&self.shards, entity)?;
-        events.despawned.push(match tag {
-            Some(tag) => DespawnEvent::tagged(entity, tag),
-            None => DespawnEvent::untagged(entity),
-        });
+        self.mark_removed_rows(location.archetype, [(location.chunk, location.row)]);
+        self.archetypes[location.archetype as usize].despawn_on(&mut self.shards, entity)?;
+        events.despawned.push(DespawnEvent { entity });
         Ok(())
     }
 
     /// Applies one columnar spawn batch: bulk column appends, bulk entity
-    /// allocation, and a single metadata commit. Returns the archetype the
-    /// batch spawned into.
+    /// allocation, and a single metadata commit.
     ///
     /// ## Failure semantics
     /// The batch is atomic: on any error, appended column data is truncated
@@ -563,7 +493,7 @@ impl ECSData {
         batch: SpawnBatch,
         template_id: AgentTemplateId,
         events: &mut CommandEvents,
-    ) -> ECSResult<ArchetypeID> {
+    ) -> ECSResult<()> {
         let count = batch.count;
         let archetype_id = self.get_or_create_archetype(&batch.signature)?;
 
@@ -572,10 +502,11 @@ impl ECSData {
                 template_id,
                 entities: Vec::new(),
             });
-            return Ok(archetype_id);
+            return Ok(());
         }
 
-        let start = self.archetypes[archetype_id as usize].length()?;
+        self.reserve_expected_rows(archetype_id, template_id)?;
+        let start = self.mark_new_rows(archetype_id, count)?;
         self.archetypes[archetype_id as usize].reserve_additional_rows(count)?;
 
         let column_ids: Vec<ComponentID> = batch
@@ -612,20 +543,14 @@ impl ECSData {
             return Err(error);
         }
 
-        events.spawned.reserve(entities.len());
-        for &entity in &entities {
-            events
-                .spawned
-                .push(SpawnEvent::template_tagged(entity, template_id));
-        }
         events.spawned_batches.push(TemplateLifecycleBatch {
             template_id,
             entities,
         });
-        Ok(archetype_id)
+        Ok(())
     }
 
-    /// Applies one batched despawn. Returns the archetypes it touched.
+    /// Applies one batched despawn.
     ///
     /// Dead entities, including repeats of an entity earlier in the batch,
     /// are counted no-ops (an error in strict mode); the live ones are
@@ -633,9 +558,8 @@ impl ECSData {
     fn apply_despawn_batch(
         &mut self,
         entities: Vec<Entity>,
-        template_id: AgentTemplateId,
         events: &mut CommandEvents,
-    ) -> ECSResult<Vec<ArchetypeID>> {
+    ) -> ECSResult<()> {
         let mut by_archetype: std::collections::BTreeMap<
             ArchetypeID,
             Vec<(Entity, ChunkID, RowID)>,
@@ -645,7 +569,7 @@ impl ECSData {
             std::collections::HashSet::with_capacity(entities.len());
         let mut stale = 0usize;
         for &entity in &entities {
-            match self.shards.get_location(entity)? {
+            match self.shards.get_location(entity) {
                 Some(location) if seen.insert(entity) => {
                     by_archetype.entry(location.archetype).or_default().push((
                         entity,
@@ -659,7 +583,6 @@ impl ECSData {
         }
         events.stale.despawns += stale;
 
-        let archetype_ids: Vec<ArchetypeID> = by_archetype.keys().copied().collect();
         for (archetype_id, mut targets) in by_archetype {
             // Descending linear index: each swap-remove's moved row (the
             // current last) can never itself be a pending target, so the
@@ -667,24 +590,14 @@ impl ECSData {
             targets.sort_by_key(|&(_, chunk, row)| {
                 std::cmp::Reverse(chunk as usize * CHUNK_CAP + row as usize)
             });
-            self.archetypes[archetype_id as usize].despawn_rows_batch(&self.shards, &targets)?;
+            self.despawn_rows(archetype_id, &targets)?;
         }
 
-        events.despawned.reserve(live.len());
-        for &entity in &live {
-            events
-                .despawned
-                .push(DespawnEvent::template_tagged(entity, template_id));
-        }
-        events.despawned_batches.push(TemplateLifecycleBatch {
-            template_id,
-            entities: live,
-        });
-        Ok(archetype_ids)
+        events.despawned_batches.push(live);
+        Ok(())
     }
 
-    /// Applies one columnar add-component batch. Returns the touched
-    /// archetypes (source, destination) for GPU dirty tracking.
+    /// Applies one columnar add-component batch.
     ///
     /// ## Failure semantics
     /// Dead entities, and their values, are skipped and counted (an error in
@@ -699,7 +612,7 @@ impl ECSData {
         values: Box<dyn std::any::Any + Send>,
         len: usize,
         events: &mut CommandEvents,
-    ) -> ECSResult<Vec<ArchetypeID>> {
+    ) -> ECSResult<()> {
         {
             let registry = self
                 .registry
@@ -722,7 +635,7 @@ impl ECSData {
         let mut source_id: Option<ArchetypeID> = None;
         let mut stale = 0usize;
         for (input_index, &entity) in entities.iter().enumerate() {
-            let Some(location) = self.shards.get_location(entity)? else {
+            let Some(location) = self.shards.get_location(entity) else {
                 self.stale_command(&mut stale)?;
                 continue;
             };
@@ -741,7 +654,7 @@ impl ECSData {
         }
         let Some(source_id) = source_id else {
             events.stale.adds += stale;
-            return Ok(Vec::new());
+            return Ok(());
         };
 
         if self.archetypes[source_id as usize]
@@ -771,14 +684,11 @@ impl ECSData {
             .map(|&(_, entity, location)| (entity, location.chunk, location.row))
             .collect();
 
-        let shards = &self.shards;
-        let (source, destination) =
-            Self::get_archetype_pair_mut(&mut self.archetypes, source_id, destination_id)?;
-        source.migrate_rows_batch(
-            destination,
-            shards,
+        self.migrate_rows(
+            source_id,
+            destination_id,
             &targets,
-            vec![crate::engine::archetype::AddedValues::Column {
+            vec![AddedValues::Column {
                 component_id,
                 values,
                 supplied: len,
@@ -786,12 +696,10 @@ impl ECSData {
             }],
         )?;
         events.stale.adds += stale;
-
-        Ok(vec![source_id, destination_id])
+        Ok(())
     }
 
-    /// Applies one columnar remove-component batch. Returns the touched
-    /// archetypes.
+    /// Applies one columnar remove-component batch.
     ///
     /// Entities may span archetypes; those without the component are
     /// skipped, and those left with no component are despawned with a
@@ -804,10 +712,10 @@ impl ECSData {
         entities: Vec<Entity>,
         component_id: ComponentID,
         events: &mut CommandEvents,
-    ) -> ECSResult<Vec<ArchetypeID>> {
+    ) -> ECSResult<()> {
         self.require_component(component_id)?;
         if entities.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
 
         // ------------------------------------------------ preflight
@@ -817,7 +725,7 @@ impl ECSData {
         > = std::collections::BTreeMap::new();
         let mut stale = 0usize;
         for &entity in &entities {
-            let Some(location) = self.shards.get_location(entity)? else {
+            let Some(location) = self.shards.get_location(entity) else {
                 self.stale_command(&mut stale)?;
                 continue;
             };
@@ -857,53 +765,20 @@ impl ECSData {
         }
 
         // ------------------------------------------------ apply
-        let mut touched: Vec<ArchetypeID> = Vec::new();
         for (source_id, destination, targets) in groups {
-            touched.push(source_id);
             match destination {
                 None => {
-                    self.archetypes[source_id as usize]
-                        .despawn_rows_batch(&self.shards, &targets)?;
+                    self.despawn_rows(source_id, &targets)?;
                     for &(entity, _, _) in &targets {
-                        events.despawned.push(DespawnEvent::untagged(entity));
+                        events.despawned.push(DespawnEvent { entity });
                     }
                 }
                 Some(destination_id) => {
-                    let shards = &self.shards;
-                    let (source, destination) = Self::get_archetype_pair_mut(
-                        &mut self.archetypes,
-                        source_id,
-                        destination_id,
-                    )?;
-                    source.migrate_rows_batch(destination, shards, &targets, Vec::new())?;
-                    touched.push(destination_id);
+                    self.migrate_rows(source_id, destination_id, &targets, Vec::new())?;
                 }
             }
         }
         events.stale.removes += stale;
-        Ok(touched)
-    }
-
-    /// Records the archetype currently holding `entity` in the GPU dirty set.
-    #[cfg(feature = "gpu")]
-    fn touch_entity_archetype(
-        &self,
-        entity: Entity,
-        touched: &mut std::collections::BTreeSet<ArchetypeID>,
-    ) {
-        if let Ok(Some(location)) = self.shards.get_location(entity) {
-            touched.insert(location.archetype);
-        }
-    }
-
-    /// Marks every chunk of each touched archetype dirty for GPU re-upload.
-    ///
-    /// Only archetypes a command actually touched are re-uploaded at the next
-    /// GPU sync.
-    #[cfg(feature = "gpu")]
-    fn notify_touched_archetypes(&self, touched: &std::collections::BTreeSet<ArchetypeID>) {
-        for &archetype_id in touched {
-            self.gpu_dirty_chunks.notify_archetype_changed(archetype_id);
-        }
+        Ok(())
     }
 }

@@ -85,7 +85,7 @@ impl Archetype {
     /// have completed, respecting the global lock ordering contract.
     pub fn spawn_on(
         &mut self,
-        shards: &EntityShards,
+        shards: &mut EntityShards,
         shard_id: ShardID,
         mut bundle: impl DynamicBundle,
     ) -> ECSResult<Entity> {
@@ -228,8 +228,8 @@ impl Archetype {
     /// Column locks are acquired in ascending component order. The metadata
     /// lock is acquired only *after* all column removals and the entity
     /// despawn have completed, and released before the values are dropped.
-    pub fn despawn_on(&mut self, shards: &EntityShards, entity: Entity) -> ECSResult<()> {
-        let Some(location) = shards.get_location(entity)? else {
+    pub fn despawn_on(&mut self, shards: &mut EntityShards, entity: Entity) -> ECSResult<()> {
+        let Some(location) = shards.get_location(entity) else {
             return Err(SpawnError::StaleEntity(StaleEntityError).into());
         };
 
@@ -266,8 +266,7 @@ impl Archetype {
         // Despawn the entity handle.
         // Component data has already been cleaned up, so even if this fails
         // the archetype columns are consistent.
-        let ok = shards.despawn(entity)?;
-        if !ok {
+        if !shards.despawn(entity) {
             return Err(SpawnError::StaleEntity(StaleEntityError).into());
         }
 
@@ -326,7 +325,7 @@ impl Archetype {
     /// bundles one at a time. On failure nothing is spawned.
     pub(crate) fn spawn_bundles(
         &mut self,
-        shards: &EntityShards,
+        shards: &mut EntityShards,
         shard_ids: &[ShardID],
         mut bundles: Vec<crate::engine::component::Bundle>,
     ) -> ECSResult<Vec<Entity>> {
@@ -570,7 +569,7 @@ impl Archetype {
     /// up to date.
     pub(crate) fn despawn_rows_batch(
         &mut self,
-        shards: &EntityShards,
+        shards: &mut EntityShards,
         targets: &[(Entity, ChunkID, RowID)],
     ) -> ECSResult<()> {
         if targets.is_empty() {
@@ -643,11 +642,11 @@ impl Archetype {
         drop(meta);
 
         shards
-            .set_locations_grouped(&pending_moves)
+            .set_locations(&pending_moves)
             .map_err(ECSError::from)?;
         let despawn_targets: Vec<Entity> = targets.iter().map(|&(entity, _, _)| entity).collect();
         shards
-            .despawn_grouped(&despawn_targets)
+            .despawn_all(&despawn_targets)
             .map_err(ECSError::from)?;
 
         for (_, guard) in guards.iter_mut() {

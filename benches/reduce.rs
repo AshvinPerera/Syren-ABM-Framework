@@ -1,46 +1,39 @@
-use criterion::*;
+//! Steady-state reductions over one large archetype.
+
 use std::hint::black_box;
+
+use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 
 mod common;
 use common::*;
 
 fn reduce_benchmark(c: &mut Criterion) {
-    let (registry, pos_id, wealth_id, prod_id) = make_registry();
+    let components = Components::new();
+    let world = components.world(AGENTS);
+    let query = components
+        .query()
+        .read::<Wealth>()
+        .unwrap()
+        .build()
+        .unwrap();
 
     let mut group = c.benchmark_group("reduce");
-
-    group.bench_function("reduce_sum_wealth_1M", |b| {
-        let registry = registry.clone();
-        b.iter_batched(
-            || {
-                let ecs = make_world(4, registry.clone());
-                populate(&ecs, AGENTS_MED, pos_id, wealth_id, prod_id).unwrap();
-
-                let q = query_builder(&registry)
-                    .read::<Wealth>()
-                    .unwrap()
-                    .build()
-                    .unwrap();
-
-                (ecs, q)
-            },
-            |(ecs, q)| {
-                let total = ecs
-                    .world_ref()
-                    .reduce_read::<Wealth, f32>(
-                        q,
-                        || 0.0f32,
-                        |acc, w| *acc += w.value,
-                        |acc, other| *acc += other,
-                    )
-                    .unwrap();
-
-                black_box(total);
-            },
-            BatchSize::LargeInput,
-        );
+    group.throughput(Throughput::Elements(AGENTS as u64));
+    bench_threads(&mut group, "sum_wealth_1M", &thread_counts(), |b| {
+        b.iter(|| {
+            let total = world
+                .world_ref()
+                .reduce_read::<Wealth, f32>(
+                    query.clone(),
+                    || 0.0,
+                    |acc, w| *acc += w.value,
+                    |acc, other| *acc += other,
+                )
+                .unwrap();
+            assert!(total > 0.0);
+            black_box(total)
+        });
     });
-
     group.finish();
 }
 

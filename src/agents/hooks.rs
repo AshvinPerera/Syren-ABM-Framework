@@ -9,9 +9,8 @@
 //! available.
 //!
 //! Hook invocation is wired through the model-owned
-//! [`AgentRegistry`](super::registry::AgentRegistry). The model flushes spawn
-//! and despawn hooks after each deferred command drain reports the entities it
-//! created or removed.
+//! [`AgentRegistry`](super::registry::AgentRegistry): the model runs the hooks
+//! after each drain of deferred commands.
 //!
 //! ## Constraints
 //!
@@ -25,32 +24,28 @@
 use crate::engine::entity::Entity;
 use crate::engine::manager::ECSReference;
 
-/// Called after an agent entity is resolved from a `Command::Spawn`.
+/// Called for each new agent of a template.
 ///
-/// Receives a shared [`ECSReference`] (for deferred commands or reads) and
-/// the freshly resolved [`Entity`] handle.
+/// Hooks run after the drain of deferred commands that spawned the agent, as
+/// code outside every system. [`ECSReference::run_context`] holds the model's
+/// seed and tick and the id
+/// [`SPAWN_HOOK_SYSTEM_ID`](crate::SPAWN_HOOK_SYSTEM_ID), so random numbers
+/// drawn with [`DetRng::from_context`](crate::DetRng::from_context) depend on
+/// the model's seed. Commands a hook defers are applied by the next drain.
 ///
-/// # Timing
-///
-/// Invoked by `AgentRegistry::flush_spawn_hooks` **after**
-/// `apply_deferred_commands` returns.  Never called inside a running system.
+/// A panic in a hook propagates; the calls that had not started stay queued and
+/// run after the next drain.
 pub type SpawnHook = Box<dyn Fn(ECSReference<'_>, Entity) + Send + Sync>;
 
-/// Called after a batch of agent entities is resolved from a batch spawn.
+/// Called once per batch spawn with all its agents; see [`SpawnHook`].
 pub type SpawnBatchHook = Box<dyn Fn(ECSReference<'_>, &[Entity]) + Send + Sync>;
 
-/// Called after a tagged despawn command is applied.
-///
-/// Receives an [`ECSReference`] and the entity that was destroyed. The hook may
-/// enqueue additional commands via [`ECSReference::defer`] but must not perform
-/// immediate structural mutations.
-///
-/// # Timing
-///
-/// Invoked by `AgentRegistry::flush_despawn_hooks` after
-/// `apply_deferred_commands` reports a tagged despawn. Never called inside a
-/// running system.
-pub type DespawnHook = Box<dyn Fn(ECSReference<'_>, Entity) + Send + Sync>;
+/// Called for each agent of a template that was removed, after the drain that
+/// removed it, by whatever command; see [`SpawnHook`]. The entity no longer
+/// exists. The run context has the id
+/// [`DESPAWN_HOOK_SYSTEM_ID`](crate::DESPAWN_HOOK_SYSTEM_ID).
+pub type DespawnHook = SpawnHook;
 
-/// Called after a batch of tagged agent despawns is applied.
-pub type DespawnBatchHook = Box<dyn Fn(ECSReference<'_>, &[Entity]) + Send + Sync>;
+/// Called once per batch despawn command with the agents of the template that
+/// it removed; see [`DespawnHook`].
+pub type DespawnBatchHook = SpawnBatchHook;

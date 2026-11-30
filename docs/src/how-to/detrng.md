@@ -35,10 +35,15 @@ is visited:
 
 ```rust,ignore
 ecs.for_each_entity_w1::<Position>(query, move |entity, pos| {
-    let mut rng = DetRng::from_context(context, u64::from(entity.index()));
+    let mut rng = DetRng::from_context(context, entity.to_raw());
     pos.x += if rng.next_below(2) == 0 { -1 } else { 1 };
 })?;
 ```
+
+Use `to_raw()`, not `index()`: an index is unique only within one entity shard,
+so with the default 64 shards about 64 agents would share each stream. A system
+id may be used once per model, also across sub-schedulers, so two systems never
+share a stream.
 
 The `first_model` example uses this pattern, which keeps its walk identical at
 one and eight threads.

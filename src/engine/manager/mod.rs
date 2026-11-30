@@ -45,6 +45,7 @@
 //! Violating these invariants results in undefined behaviour.
 
 mod command_stage;
+mod component_reader;
 mod data;
 mod ecs_manager;
 mod ecs_reference;
@@ -53,6 +54,9 @@ mod phase;
 mod query_executor;
 mod query_param;
 
+pub use component_reader::ComponentReader;
+#[cfg(feature = "gpu")]
+pub(crate) use data::DeviceParts;
 pub use data::ECSData;
 pub use ecs_manager::ECSManager;
 pub use ecs_reference::{BoundaryHandle, ECSReference};

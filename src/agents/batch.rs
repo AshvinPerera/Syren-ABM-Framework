@@ -46,46 +46,31 @@ impl<'t> AgentBatch<'t> {
     /// The vector is stored whole (one allocation for the column); its
     /// element type must match the storage type registered for
     /// `component_id`.
+    ///
+    /// # Errors
+    /// - [`AgentError::MissingComponent`] if the template does not have the
+    ///   component.
+    /// - [`AgentError::DuplicateComponent`] if the column is already set.
+    /// - [`AgentError::BatchLengthMismatch`] if `values` does not have one value
+    ///   per agent.
     pub fn set_column<T: Any + Send + 'static>(
-        mut self,
+        self,
         component_id: ComponentID,
         values: Vec<T>,
     ) -> AgentResult<Self> {
-        if !self
-            .template
-            .signature
-            .try_has(component_id)
-            .map_err(|_| AgentError::invalid_component_id(component_id))?
-        {
-            return Err(AgentError::MissingComponent(component_id));
-        }
-        if values.len() != self.count {
-            return Err(AgentError::BatchLengthMismatch {
-                component_id,
-                expected: self.count,
-                actual: values.len(),
-            });
-        }
         let len = values.len();
-        self.columns.insert(component_id, (Box::new(values), len));
-        Ok(self)
+        self.set_erased_column(component_id, Box::new(values), len)
     }
 
-    /// Sets a pre-erased column (`Box<dyn Any + Send>` containing a `Vec<T>`).
-    ///
-    /// Used by model-level plumbing that has already erased the column type.
+    /// Sets a column given as a `Box<dyn Any + Send>` that contains a `Vec<T>`
+    /// of `len` values.
     pub(crate) fn set_erased_column(
         mut self,
         component_id: ComponentID,
         values: Box<dyn Any + Send>,
         len: usize,
     ) -> AgentResult<Self> {
-        if !self
-            .template
-            .signature
-            .try_has(component_id)
-            .map_err(|_| AgentError::invalid_component_id(component_id))?
-        {
+        if !self.template.has_component(component_id)? {
             return Err(AgentError::MissingComponent(component_id));
         }
         if len != self.count {
@@ -95,7 +80,9 @@ impl<'t> AgentBatch<'t> {
                 actual: len,
             });
         }
-        self.columns.insert(component_id, (values, len));
+        if self.columns.insert(component_id, (values, len)).is_some() {
+            return Err(AgentError::DuplicateComponent(component_id));
+        }
         Ok(self)
     }
 
@@ -107,8 +94,8 @@ impl<'t> AgentBatch<'t> {
         let mut columns = Vec::new();
         for component_id in self.template.signature.iterate_over_components() {
             let (values, len) = self.columns.remove(&component_id).unwrap_or_else(|| {
-                let factory = &self.template.column_defaults[&component_id];
-                (factory(self.count), self.count)
+                let default = &self.template.defaults[&component_id];
+                ((default.column)(self.count), self.count)
             });
             columns.push(BatchColumn {
                 component_id,
@@ -160,6 +147,25 @@ mod tests {
             Err(err) => assert_eq!(err, AgentError::invalid_component_id(invalid)),
             Ok(_) => panic!("expected invalid component id error"),
         }
+    }
+
+    #[test]
+    fn set_column_rejects_a_repeated_column() {
+        let mut registry = AgentRegistry::new();
+        let template = AgentTemplate::builder("Sheep")
+            .with_component::<u32>(0)
+            .unwrap()
+            .build();
+        let template = registry.register(template).unwrap();
+        let batch = template
+            .batch(1)
+            .unwrap()
+            .set_column(0, vec![1u32])
+            .unwrap();
+        assert_eq!(
+            batch.set_column(0, vec![2u32]).err(),
+            Some(AgentError::DuplicateComponent(0))
+        );
     }
 
     #[test]

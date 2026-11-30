@@ -71,6 +71,15 @@ pub type EntityCount = u32;
 /// Unique identifier for a system.
 pub type SystemID = u16;
 
+/// Smallest system id that systems may not use.
+pub const FIRST_RESERVED_SYSTEM_ID: SystemID = SystemID::MAX - 1;
+
+/// System id of the run context in which despawn hooks of agents run.
+pub const DESPAWN_HOOK_SYSTEM_ID: SystemID = SystemID::MAX - 1;
+
+/// System id of the run context in which spawn hooks of agents run.
+pub const SPAWN_HOOK_SYSTEM_ID: SystemID = SystemID::MAX;
+
 /// Total number of bits in an [`EntityID`].
 pub const ENTITY_BITS: Bits = 64;
 /// Number of bits reserved for shard identification.

@@ -13,7 +13,7 @@ additive: enabling one never removes capability, and combinations compose.
 | `messaging` | The four message specialisations. | — |
 | `model` | The `ModelBuilder` layer. | `agents`, `environment` |
 | `gpu` | GPU state mirroring and compute dispatch (wgpu). | — |
-| `messaging_gpu` | GPU-resident message buffers. | `messaging`, `gpu` |
+| `messaging_gpu` | Messages of GPU systems. | `messaging`, `gpu` |
 | `profiling` | Tracing spans and Chrome Trace output. | — |
 | `gpu_profiling` | Convenience aggregate. | `gpu`, `profiling` |
 | `all` | Everything above. | all |
@@ -33,6 +33,8 @@ The continuous-integration pipeline checks each of these explicitly:
 - `model messaging`
 - `gpu`
 - `model messaging_gpu`
+- `profiling`
+- `gpu_profiling`
 - `all`
 
 Test runs cover the no-features build, `model messaging`, and the all-features

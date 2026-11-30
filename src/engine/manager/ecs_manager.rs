@@ -60,12 +60,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use parking_lot::RwLock as ResourceLock;
+use smallvec::SmallVec;
 
 use super::command_stage::{CommandKey, CommandStage, StageRun};
 use super::data::ECSData;
 use super::ecs_reference::ECSReference;
 use super::phase::{PhaseRead, PhaseWrite};
-use crate::engine::activation::{reset_outside_position, Owner};
+use crate::engine::activation::{reset_outside_position, Owner, WorldId};
 use crate::engine::borrow::BorrowTracker;
 use crate::engine::boundary::{BoundaryChannelProfile, BoundaryContext, BoundaryResource};
 use crate::engine::commands::{Command, CommandEvents};
@@ -99,6 +100,19 @@ impl BoundaryRegistry {
             slots: Vec::new(),
             channel_owner: HashMap::new(),
         }
+    }
+
+    /// Resources that own at least one of `channels`, in registration order.
+    fn owners(&self, channels: &[ChannelID]) -> SmallVec<[BoundarySlot; 4]> {
+        let mut ids: SmallVec<[BoundaryID; 8]> = channels
+            .iter()
+            .filter_map(|channel| self.channel_owner.get(channel).copied())
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids.iter()
+            .map(|&id| Arc::clone(&self.slots[id as usize]))
+            .collect()
     }
 }
 
@@ -160,6 +174,16 @@ pub struct ECSManager {
     /// hold a per-resource read guard rather than blocking the whole
     /// registry.
     pub(super) boundary_resources: Mutex<BoundaryRegistry>,
+
+    /// Events of drains that the owning model did not observe; initialised
+    /// if a model owns the manager.
+    undelivered: std::sync::OnceLock<Mutex<Vec<CommandEvents>>>,
+
+    /// Identity of this world.
+    pub(super) world: WorldId,
+    /// Environment returned by [`ECSReference::env`].
+    #[cfg(feature = "environment")]
+    pub(super) environment: std::sync::OnceLock<Arc<crate::environment::Environment>>,
 }
 
 // SAFETY: `ECSManager` is `Sync` because:
@@ -193,6 +217,10 @@ impl ECSManager {
             pending: Mutex::new(Vec::new()),
             registry,
             boundary_resources: Mutex::new(BoundaryRegistry::new()),
+            undelivered: std::sync::OnceLock::new(),
+            world: WorldId::unique(),
+            #[cfg(feature = "environment")]
+            environment: std::sync::OnceLock::new(),
         }
     }
 
@@ -206,19 +234,7 @@ impl ECSManager {
         shards: crate::engine::entity::EntityShards,
         registry: Arc<RwLock<ComponentRegistry>>,
     ) -> Self {
-        let data = ECSData::new(shards, registry.clone());
-        Self {
-            inner: UnsafeCell::new(data),
-            phase: RwLock::new(()),
-            borrows: BorrowTracker::new(),
-            active_iters: AtomicUsize::new(0),
-            deferred: WorkerSlots::new(),
-            shared: Mutex::new(CommandStage::default()),
-            stage_runs: Mutex::new(Vec::new()),
-            pending: Mutex::new(Vec::new()),
-            registry,
-            boundary_resources: Mutex::new(BoundaryRegistry::new()),
-        }
+        Self::new(ECSData::new(shards, registry))
     }
 
     /// Returns a clone of the instance-owned component registry.
@@ -242,6 +258,25 @@ impl ECSManager {
             manager: self,
             context: None,
         }
+    }
+
+    /// Makes `environment` the environment of this world, which systems access
+    /// through [`ECSReference::env`].
+    ///
+    /// # Errors
+    /// [`EnvironmentError::AlreadyAttached`](crate::environment::EnvironmentError::AlreadyAttached)
+    /// if this world has another environment or the environment belongs to
+    /// another world.
+    #[cfg(feature = "environment")]
+    pub fn attach_environment(
+        &self,
+        environment: Arc<crate::environment::Environment>,
+    ) -> ECSResult<()> {
+        let current = self.environment.get_or_init(|| Arc::clone(&environment));
+        if !Arc::ptr_eq(current, &environment) {
+            return Err(crate::environment::EnvironmentError::AlreadyAttached.into());
+        }
+        Ok(environment.attach_to(self.world)?)
     }
 
     /// Runs the given scheduler for one full tick.
@@ -282,9 +317,75 @@ impl ECSManager {
     /// # Errors
     /// [`ExecutionError::StructuralMutationDuringIteration`] if any query or
     /// read phase is active; the call never blocks waiting for readers.
+    ///
+    /// On the manager of a model (`Model::ecs`), the events are also kept for
+    /// the model, which registers the agents and calls their hooks at its next
+    /// drain. Use `Model::apply_deferred_commands` to have that done at once.
     pub fn apply_deferred_commands(&self) -> ECSResult<CommandEvents> {
-        self.apply_deferred_commands_with_events()
-            .map_err(|failure| failure.error)
+        match self.apply_deferred_commands_with_events() {
+            Ok(events) => {
+                self.keep_undelivered(&events);
+                Ok(events)
+            }
+            Err(failure) => {
+                self.keep_undelivered(&failure.events);
+                Err(failure.error)
+            }
+        }
+    }
+
+    /// Keeps the events of a drain that no model observed, if a model owns
+    /// this manager.
+    pub(crate) fn keep_undelivered(&self, events: &CommandEvents) {
+        if let Some(undelivered) = self.undelivered.get() {
+            if !events.is_empty() {
+                undelivered
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(events.clone());
+            }
+        }
+    }
+
+    /// Makes the manager keep the events of drains its model does not observe.
+    #[cfg(feature = "model")]
+    pub(crate) fn collect_undelivered_events(&self) {
+        self.undelivered.get_or_init(Mutex::default);
+    }
+
+    /// Takes the events kept by [`keep_undelivered`](Self::keep_undelivered).
+    #[cfg(feature = "model")]
+    pub(crate) fn take_undelivered_events(&self) -> Vec<CommandEvents> {
+        self.undelivered
+            .get()
+            .map(|undelivered| {
+                std::mem::take(&mut *undelivered.lock().unwrap_or_else(|p| p.into_inner()))
+            })
+            .unwrap_or_default()
+    }
+
+    /// Applies `command` at once, without draining the queued commands. A
+    /// command that fails is not queued.
+    #[cfg(feature = "model")]
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn apply_now(&self, command: Command) -> Result<CommandEvents, CommandDrainError> {
+        let failed = |error| CommandDrainError {
+            error,
+            events: CommandEvents::default(),
+        };
+        if self.active_iters.load(Ordering::Acquire) != 0 {
+            return Err(failed(
+                ExecutionError::StructuralMutationDuringIteration.into(),
+            ));
+        }
+        let phase = self.try_phase_write().map_err(failed)?;
+        // SAFETY: We hold the exclusive phase lock (`phase`).
+        let data = unsafe { self.data_mut_unchecked(&phase) };
+        data.apply_deferred_commands_partial(vec![command])
+            .map_err(|failure| CommandDrainError {
+                error: failure.error,
+                events: failure.events,
+            })
     }
 
     // CommandDrainError intentionally carries committed lifecycle events so
@@ -293,6 +394,7 @@ impl ECSManager {
     pub(crate) fn apply_deferred_commands_with_events(
         &self,
     ) -> Result<CommandEvents, CommandDrainError> {
+        let _span = crate::span!("ECS::apply_deferred_commands");
         if self.active_iters.load(Ordering::Acquire) != 0 {
             return Err(CommandDrainError {
                 error: ECSError::from(ExecutionError::StructuralMutationDuringIteration),
@@ -500,6 +602,7 @@ impl ECSManager {
     /// inside a parallel stage; phase discipline guarantees no system holds
     /// any handle when the manager calls into a lifecycle method).
     pub fn begin_tick(&self) -> ECSResult<()> {
+        let _span = crate::span!("ECS::begin_tick");
         let slots = self.snapshot_slots("boundary_resources (begin_tick)")?;
         self.with_boundary_context(&[], |ctx| {
             for slot in &slots {
@@ -512,6 +615,7 @@ impl ECSManager {
     /// Called by `Model::tick` after the last stage and final
     /// `apply_deferred_commands`.
     pub fn end_tick(&self) -> ECSResult<()> {
+        let _span = crate::span!("ECS::end_tick");
         let slots = self.snapshot_slots("boundary_resources (end_tick)")?;
         self.with_boundary_context(&[], |ctx| {
             for slot in &slots {
@@ -535,31 +639,21 @@ impl ECSManager {
         if channels.is_empty() {
             return Ok(());
         }
+        let _span = crate::span!("Boundary::finalise", channels = channels.len());
 
-        // Collect the unique set of resources whose owned channels
-        // intersect `channels`, preserving registration order.
-        let (slots, channel_owner) = {
-            let guard = self.boundary_resources.lock().map_err(|_| {
+        let targets = self
+            .boundary_resources
+            .lock()
+            .map_err(|_| {
                 ECSError::from(ExecutionError::LockPoisoned {
                     what: "boundary_resources (finalise)",
                 })
-            })?;
-            (guard.slots.clone(), guard.channel_owner.clone())
-        };
-
-        let mut targets: Vec<BoundaryID> = Vec::new();
-        for &cid in channels {
-            if let Some(&id) = channel_owner.get(&cid) {
-                if !targets.contains(&id) {
-                    targets.push(id);
-                }
-            }
-        }
-        targets.sort_unstable();
+            })?
+            .owners(channels);
 
         self.with_boundary_context(profiles, |ctx| {
-            for id in targets {
-                slots[id as usize].write().finalise(ctx, channels)?;
+            for slot in &targets {
+                slot.write().finalise(ctx, channels)?;
             }
             Ok(())
         })
@@ -595,8 +689,13 @@ impl ECSManager {
         let phase = self.try_phase_write()?;
         // SAFETY: We hold the exclusive phase lock.
         let data = unsafe { self.data_mut_unchecked(&phase) };
-        let mut ctx =
-            BoundaryContext::with_gpu_resources_and_profiles(data.gpu_resources_mut(), profiles);
+        let parts = data.boundary_parts();
+        let mut ctx = BoundaryContext::with_gpu_resources_and_profiles(
+            parts.0,
+            #[cfg(feature = "messaging_gpu")]
+            parts.1,
+            profiles,
+        );
         f(&mut ctx)
     }
 
@@ -692,6 +791,7 @@ mod tests {
     use crate::engine::error::{ECSError, ExecutionError, InvalidAccessReason, RegistryError};
     use crate::engine::reduce::Count;
     use crate::engine::types::{ComponentID, COMPONENT_CAP};
+    use crate::AgentTemplateId;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, RwLock};
 
@@ -918,7 +1018,7 @@ mod tests {
         world
             .defer(Command::SpawnTagged {
                 bundle: marker_bundle(marker_id, 1),
-                tag: "prefix".to_string(),
+                template_id: AgentTemplateId(1),
             })
             .unwrap();
         world
@@ -931,7 +1031,7 @@ mod tests {
         world
             .defer(Command::SpawnTagged {
                 bundle: marker_bundle(marker_id, 2),
-                tag: "tail".to_string(),
+                template_id: AgentTemplateId(2),
             })
             .unwrap();
 
@@ -941,17 +1041,16 @@ mod tests {
         world
             .defer(Command::SpawnTagged {
                 bundle: marker_bundle(marker_id, 3),
-                tag: "new".to_string(),
+                template_id: AgentTemplateId(3),
             })
             .unwrap();
 
         let events = ecs.apply_deferred_commands().unwrap();
-        let tags: Vec<_> = events
-            .spawned
-            .iter()
-            .map(|event| event.tag.as_deref())
-            .collect();
-        assert_eq!(tags, vec![Some("tail"), Some("new")]);
+        let templates: Vec<_> = events.spawned.iter().map(|e| e.template_id).collect();
+        assert_eq!(
+            templates,
+            [Some(AgentTemplateId(2)), Some(AgentTemplateId(3))]
+        );
         assert_eq!(count_markers(&ecs), 4);
     }
 
@@ -1075,15 +1174,10 @@ mod tests {
         world
             .defer(Command::SpawnTagged {
                 bundle: marker_bundle(marker_id, 1),
-                tag: "spawned".to_string(),
+                template_id: AgentTemplateId(4),
             })
             .unwrap();
-        world
-            .defer(Command::DespawnTagged {
-                entity: base,
-                tag: "despawned".to_string(),
-            })
-            .unwrap();
+        world.defer(Command::Despawn { entity: base }).unwrap();
         world
             .defer(Command::Set {
                 entity: base,
@@ -1097,11 +1191,11 @@ mod tests {
             Err(failure) => failure,
         };
 
-        assert_eq!(failure.events.spawned[0].tag.as_deref(), Some("spawned"));
         assert_eq!(
-            failure.events.despawned[0].tag.as_deref(),
-            Some("despawned")
+            failure.events.spawned[0].template_id,
+            Some(AgentTemplateId(4))
         );
+        assert_eq!(failure.events.despawned[0].entity, base);
         assert_eq!(count_markers(&ecs), 1);
     }
 }

@@ -51,9 +51,10 @@ consumers automatically.
 
 ## GPU messaging
 
-With `messaging_gpu`, message buffers can live on the GPU so a GPU system both
-produces and consumes messages without a round trip to the CPU. See [add a GPU
-component and system](../how-to/gpu.md).
+With `messaging_gpu`, GPU systems can produce and consume messages, also together
+with CPU systems. The messages of CPU systems are delivered first, then those of GPU
+systems by system id, archetype and row. Large channels between GPU systems are
+finalised on the device. See [add a GPU component and system](../how-to/gpu.md).
 
 For worked examples of each specialisation, see [use each message
 specialisation](../how-to/messaging.md).

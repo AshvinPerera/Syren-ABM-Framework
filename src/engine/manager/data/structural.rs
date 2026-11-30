@@ -34,7 +34,7 @@ impl ECSData {
             registry.require_component_id(added_component_id)?;
         }
 
-        let Some(location) = self.shards.get_location(entity)? else {
+        let Some(location) = self.shards.get_location(entity) else {
             return Err(SpawnError::StaleEntity(StaleEntityError).into());
         };
         let source_id = location.archetype;
@@ -50,19 +50,15 @@ impl ECSData {
         }
 
         let destination_id = self.destination_for(source_id, added_component_id, true)?;
-        let shards = &self.shards;
-        let (source, destination) =
-            Self::get_archetype_pair_mut(&mut self.archetypes, source_id, destination_id)?;
-
-        source.move_row_to_archetype(
-            destination,
-            shards,
-            entity,
-            (location.chunk, location.row),
-            vec![(added_component_id, added_value)],
-        )?;
-
-        Ok(())
+        self.migrate_rows(
+            source_id,
+            destination_id,
+            &[(entity, location.chunk, location.row)],
+            vec![AddedValues::Boxed {
+                component_id: added_component_id,
+                values: vec![added_value],
+            }],
+        )
     }
 
     /// Removes a component from an existing entity.
@@ -108,7 +104,7 @@ impl ECSData {
             registry.require_component_id(removed_component_id)?;
         }
 
-        let Some(location) = self.shards.get_location(entity)? else {
+        let Some(location) = self.shards.get_location(entity) else {
             return Err(SpawnError::StaleEntity(StaleEntityError).into());
         };
         let source_id = location.archetype;
@@ -124,20 +120,16 @@ impl ECSData {
         new_signature.try_clear(removed_component_id)?;
 
         if new_signature.components.iter().all(|&bits| bits == 0) {
-            self.archetypes[source_id as usize].despawn_on(&self.shards, entity)?;
+            self.mark_removed_rows(source_id, [(location.chunk, location.row)]);
+            self.archetypes[source_id as usize].despawn_on(&mut self.shards, entity)?;
             return Ok(RemoveOutcome::Despawned);
         }
 
         let destination_id = self.destination_for(source_id, removed_component_id, false)?;
-        let shards = &self.shards;
-        let (source_arch, dest_arch) =
-            Self::get_archetype_pair_mut(&mut self.archetypes, source_id, destination_id)?;
-
-        source_arch.move_row_to_archetype(
-            dest_arch,
-            shards,
-            entity,
-            (location.chunk, location.row),
+        self.migrate_rows(
+            source_id,
+            destination_id,
+            &[(entity, location.chunk, location.row)],
             Vec::new(),
         )?;
 
@@ -182,7 +174,7 @@ impl ECSData {
         // 1. Resolve entity location.
         let location = self
             .shards
-            .get_location(entity)?
+            .get_location(entity)
             .ok_or(ECSError::from(SpawnError::StaleEntity(StaleEntityError)))?;
 
         // 2. Verify archetype contains the component.
@@ -209,6 +201,13 @@ impl ECSData {
                 what: "component column (set)",
             })
         })?;
+
+        #[cfg(feature = "gpu")]
+        {
+            let row = location.chunk as usize * CHUNK_CAP + location.row as usize;
+            self.dirty
+                .mark_rows(location.archetype, component_id, row..row + 1);
+        }
 
         // 4. Delegate the actual replace to the storage layer, which:
         //    - type-checks the incoming value against the column,

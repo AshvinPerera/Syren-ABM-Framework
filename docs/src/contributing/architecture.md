@@ -10,8 +10,9 @@ main thing to understand when reading the code.
 - **`ComponentRegistry`** maps component types to identifiers and is **frozen**
   before the world runs. Freezing fixes storage layouts and query resolution
   once.
-- **`EntityShards`** owns entity allocation, partitioned into shards (typically
-  one per worker) so spawns and despawns do not contend on a single structure.
+- **`EntityShards`** owns entity allocation, partitioned into shards that each
+  have their own index space. It changes only in the exclusive phase; lookups take
+  no lock.
 - **Archetypes** own the columnar storage: one chunked attribute per component.
   An entity's components live in the archetype for its exact component set;
   changing that set migrates the entity.
@@ -19,7 +20,7 @@ main thing to understand when reading the code.
   `ECSReference` to systems.
 - **`Scheduler`** owns the execution plan: it packs systems into stages from
   their declared access and channel constraints, and runs them.
-- **Boundaries** (environment, message buffers) are model-owned resources written
+- **Boundaries** (message buffers, spaces) are model-owned resources written
   during a stage and finalised at the stage edge.
 
 ## The tick
@@ -36,7 +37,7 @@ The framework is designed to be deterministic. Three mechanisms provide this:
 - The scheduler produces the same stages and activation order every run.
 - `DetRng` keys draws on `(seed, tick, system_id, salt)` rather than a shared
   stream, so work stealing does not change results.
-- Parallel accumulation combines per-worker partials in a fixed order.
+- Parallel accumulation combines the partials of data blocks in block order.
 
 The reproducibility guarantee rests on these invariants; see
 [reproducibility](../reproducibility/guarantees.md) and [safety

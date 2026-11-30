@@ -135,7 +135,7 @@ impl Archetype {
     pub fn move_row_to_archetype(
         &mut self,
         destination: &mut Archetype,
-        shards: &EntityShards,
+        shards: &mut EntityShards,
         entity: Entity,
         source_position: (ChunkID, RowID),
         added_components: Vec<(ComponentID, Box<dyn Any>)>,
@@ -170,7 +170,7 @@ impl Archetype {
     pub(crate) fn migrate_rows_batch(
         &mut self,
         destination: &mut Archetype,
-        shards: &EntityShards,
+        shards: &mut EntityShards,
         targets: &[(Entity, ChunkID, RowID)],
         mut added: Vec<AddedValues>,
     ) -> ECSResult<()> {
@@ -432,7 +432,7 @@ impl Archetype {
             ));
         }
         shards
-            .set_locations_grouped(&pending_moves)
+            .set_locations(&pending_moves)
             .map_err(ECSError::from)?;
 
         // Removed and unused values are dropped last, once the world is

@@ -145,7 +145,7 @@ fn archetype_borrow_exposes_soa_columns_with_independent_addresses() {
     let mut arch = Archetype::new(0 as ArchetypeID, sig, &reg).unwrap();
 
     // spawn_on requires &EntityShards, ShardID, and a DynamicBundle (Bundle implements it)
-    let shards = EntityShards::new(1).unwrap();
+    let mut shards = EntityShards::new(1).unwrap();
 
     // Spawn enough to ensure chunk 0 has some data
     for i in 0..1024usize {
@@ -164,7 +164,7 @@ fn archetype_borrow_exposes_soa_columns_with_independent_addresses() {
                 dy: i as f32,
             },
         );
-        let _ = arch.spawn_on(&shards, 0, b).unwrap();
+        let _ = arch.spawn_on(&mut shards, 0, b).unwrap();
     }
 
     let borrow = arch.borrow_chunk_for(0, &[pos_id, vel_id], &[]).unwrap();
@@ -220,13 +220,13 @@ fn archetype_bytes_per_row_matches_component_sizes() {
     sig.set(b);
 
     let mut arch = Archetype::new(0 as ArchetypeID, sig, &reg).unwrap();
-    let shards = EntityShards::new(1).unwrap();
+    let mut shards = EntityShards::new(1).unwrap();
 
     for i in 0..256u32 {
         let mut bundle = Bundle::new();
         bundle.insert(a, A(i as u64));
         bundle.insert(b, B(i));
-        let _ = arch.spawn_on(&shards, 0, bundle).unwrap();
+        let _ = arch.spawn_on(&mut shards, 0, bundle).unwrap();
     }
 
     let borrow = arch.borrow_chunk_for(0, &[a, b], &[]).unwrap();
@@ -250,7 +250,7 @@ fn archetype_chunk_pointer_is_stable_across_borrows() {
     sig.set(pos_id);
 
     let mut arch = Archetype::new(1 as ArchetypeID, sig, &reg).unwrap();
-    let shards = EntityShards::new(1).unwrap();
+    let mut shards = EntityShards::new(1).unwrap();
 
     for i in 0..(CHUNK_CAP / 2) {
         let mut b = Bundle::new();
@@ -261,7 +261,7 @@ fn archetype_chunk_pointer_is_stable_across_borrows() {
                 y: 0.0,
             },
         );
-        let _ = arch.spawn_on(&shards, 0, b).unwrap();
+        let _ = arch.spawn_on(&mut shards, 0, b).unwrap();
     }
 
     let b1 = arch.borrow_chunk_for(0, &[pos_id], &[]).unwrap();

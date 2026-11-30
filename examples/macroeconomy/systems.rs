@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use syren::advanced::WorkerStage;
-use syren::environment::{EnvKey, EnvironmentBoundary};
+use syren::environment::EnvKey;
 use syren::messaging::{Capacity, MessageBufferSet, MessageHandle};
 use syren::model::ModelBuilder;
 use syren::{AccessSets, ComponentID, ECSReference, ECSResult, FnSystem, Read, Write};
@@ -20,9 +20,7 @@ use super::forecasting::{
     ardl_error_correction_delta_rate, fit_ar1_log_level_forecast, ArdlErrorCorrectionInput,
 };
 use super::messages::*;
-use super::state::{
-    rng_salt, FirmProbe, MacroAggregates, MacroEnvironment, MacroRng, NplRatios, MACRO_ENV_KEY,
-};
+use super::state::{rng_salt, FirmProbe, MacroAggregates, MacroEnvironment, MacroRng, NplRatios};
 
 /// Quarters in a year. A.30's loan-to-income multiple is an annual figure
 /// applied to a quarterly income series.
@@ -112,6 +110,16 @@ pub struct PhaseKeys {
     pub housing_completion_done: EnvKey<u64>,
     pub goods_done: EnvKey<u64>,
     pub accounting_done: EnvKey<u64>,
+    pub state: EnvKey<MacroEnvironment>,
+}
+
+impl PhaseKeys {
+    /// Declares that a system updates the macro state and ends `phase`.
+    fn declare_end_of_phase(self, access: &mut AccessSets, phase: EnvKey<u64>) {
+        access.produces.insert(phase.channel_id());
+        access.env_write.insert(phase.channel_id());
+        access.env_write.insert(self.state.channel_id());
+    }
 }
 
 pub fn register_message_handles(
@@ -151,60 +159,47 @@ pub fn add_macroeconomy_systems(
     messages: MacroMessageHandles,
     phases: PhaseKeys,
 ) -> ModelBuilder {
-    let env_boundary = builder.environment_boundary_id();
     let message_boundary = builder.message_boundary_id();
 
     builder
-        .with_system(aggregate_previous_state_system(ids, phases, env_boundary))
-        .with_system(refit_expectations_system(phases, env_boundary))
-        .with_system(target_setting_system(ids, phases, env_boundary))
+        .with_system(aggregate_previous_state_system(ids, phases))
+        .with_system(refit_expectations_system(phases))
+        .with_system(target_setting_system(ids, phases))
         .with_system(labour_market_system(
             ids,
             messages,
             phases,
-            env_boundary,
             message_boundary,
         ))
         .with_system(planning_and_production_system(
             ids,
             messages,
             phases,
-            env_boundary,
             message_boundary,
         ))
         .with_system(housing_preclear_system(
             ids,
             messages,
             phases,
-            env_boundary,
             message_boundary,
         ))
         .with_system(credit_market_system(
             ids,
             messages,
             phases,
-            env_boundary,
             message_boundary,
         ))
         .with_system(housing_completion_system(
             ids,
             messages,
             phases,
-            env_boundary,
             message_boundary,
         ))
-        .with_system(goods_market_system(
-            ids,
-            messages,
-            phases,
-            env_boundary,
-            message_boundary,
-        ))
+        .with_system(goods_market_system(ids, messages, phases, message_boundary))
         .with_system(realised_accounting_system(
             ids,
             messages,
             phases,
-            env_boundary,
             message_boundary,
         ))
 }
@@ -212,7 +207,6 @@ pub fn add_macroeconomy_systems(
 fn aggregate_previous_state_system(
     ids: MacroComponentIds,
     phases: PhaseKeys,
-    env_boundary: syren::BoundaryID,
 ) -> FnSystem<impl Fn(ECSReference<'_>) -> ECSResult<()> + Send + Sync + 'static> {
     let mut access = AccessSets::default();
     access.read.set(ids.firm);
@@ -222,7 +216,7 @@ fn aggregate_previous_state_system(
     access.read.set(ids.government_account);
     access.read.set(ids.property);
     access.read.set(ids.rest_of_world);
-    access.produces.insert(phases.aggregate_done.channel_id());
+    phases.declare_end_of_phase(&mut access, phases.aggregate_done);
     FnSystem::new(10, "macro::aggregate_previous_state", access, move |ecs| {
         // Eqs. A.1-A.15: previous-quarter aggregates and GDP identity inputs.
         let firms = collect_rows_by(ecs, |row: &Firm| row.id)?;
@@ -232,7 +226,7 @@ fn aggregate_previous_state_system(
         let accounts = collect_rows_by(ecs, |row: &GovernmentAccount| row.id)?;
         let properties = collect_rows_by(ecs, |row: &Property| row.id)?;
         let row = collect_rows_by(ecs, |row: &RestOfWorld| row.id)?;
-        let mut state = macro_state(ecs, env_boundary)?;
+        let mut state = macro_state(ecs, phases)?;
         let aggregates = compute_aggregates(
             &state,
             &firms,
@@ -246,22 +240,19 @@ fn aggregate_previous_state_system(
         state.previous_aggregates = state.aggregates;
         state.aggregates = aggregates;
         state.push_phase("aggregate_previous_state");
-        set_phase_and_state(ecs, env_boundary, phases.aggregate_done, state)
+        set_phase_and_state(ecs, phases, phases.aggregate_done, state)
     })
 }
 
 fn refit_expectations_system(
     phases: PhaseKeys,
-    env_boundary: syren::BoundaryID,
 ) -> FnSystem<impl Fn(ECSReference<'_>) -> ECSResult<()> + Send + Sync + 'static> {
     let mut access = AccessSets::default();
     access.consumes.insert(phases.aggregate_done.channel_id());
-    access
-        .produces
-        .insert(phases.expectations_done.channel_id());
+    phases.declare_end_of_phase(&mut access, phases.expectations_done);
     FnSystem::new(20, "macro::refit_expectations", access, move |ecs| {
         // Eqs. A.16-A.21 / thesis Ch. 6 pp. 156-157: deterministic AR(1) on log levels through t-1.
-        let mut state = macro_state(ecs, env_boundary)?;
+        let mut state = macro_state(ecs, phases)?;
         let y_fit = fit_ar1_log_level_forecast(
             &state.history.production,
             state.aggregates.production.max(1.0),
@@ -316,14 +307,13 @@ fn refit_expectations_system(
             }
         }
         state.push_phase("refit_expectations");
-        set_phase_and_state(ecs, env_boundary, phases.expectations_done, state)
+        set_phase_and_state(ecs, phases, phases.expectations_done, state)
     })
 }
 
 fn target_setting_system(
     ids: MacroComponentIds,
     phases: PhaseKeys,
-    env_boundary: syren::BoundaryID,
 ) -> FnSystem<impl Fn(ECSReference<'_>) -> ECSResult<()> + Send + Sync + 'static> {
     let mut access = AccessSets::default();
     access.write.set(ids.firm);
@@ -334,10 +324,10 @@ fn target_setting_system(
     access
         .consumes
         .insert(phases.expectations_done.channel_id());
-    access.produces.insert(phases.targets_done.channel_id());
+    phases.declare_end_of_phase(&mut access, phases.targets_done);
     FnSystem::new(30, "macro::firm_individual_targets", access, move |ecs| {
         // Eqs. A.59-A.68 and A.129-A.132: firm targets and individual supply/income targets.
-        let mut state = macro_state(ecs, env_boundary)?;
+        let mut state = macro_state(ecs, phases)?;
 
         // Read-only: A.77's previous sectoral prices, taken before this tick's
         // targets are set. The firm rows themselves are written in place.
@@ -595,7 +585,7 @@ fn target_setting_system(
         )?;
 
         state.push_phase("target_setting");
-        set_phase_and_state(ecs, env_boundary, phases.targets_done, state)
+        set_phase_and_state(ecs, phases, phases.targets_done, state)
     })
 }
 
@@ -603,7 +593,6 @@ fn labour_market_system(
     ids: MacroComponentIds,
     messages: MacroMessageHandles,
     phases: PhaseKeys,
-    env_boundary: syren::BoundaryID,
     message_boundary: syren::BoundaryID,
 ) -> FnSystem<impl Fn(ECSReference<'_>) -> ECSResult<()> + Send + Sync + 'static> {
     let mut access = AccessSets::default();
@@ -613,11 +602,11 @@ fn labour_market_system(
     access.consumes.insert(phases.targets_done.channel_id());
     access.produces.insert(messages.labour_offer.channel_id());
     access.produces.insert(messages.wage_payment.channel_id());
-    access.produces.insert(phases.labour_done.channel_id());
+    phases.declare_end_of_phase(&mut access, phases.labour_done);
     FnSystem::new(40, "macro::labour_market", access, move |ecs| {
         // Eqs. A.141-A.142: all firing before all hiring.
         let buffers = ecs.boundary::<MessageBufferSet>(message_boundary)?;
-        let mut state = macro_state(ecs, env_boundary)?;
+        let mut state = macro_state(ecs, phases)?;
         let mut rng = state.rng(ecs.run_context(), rng_salt::LABOUR_MARKET);
         let mut firms = collect_rows_by(ecs, |row: &Firm| row.id)?;
         let mut firm_stocks = collect_rows_by(ecs, |row: &FirmStocks| row.id)?;
@@ -791,7 +780,7 @@ fn labour_market_system(
         write_rows(ecs, individuals, |individual: &Individual| individual.id)?;
         state.audit.labour_fired_before_hiring = true;
         state.push_phase("labour_market");
-        set_phase_and_state(ecs, env_boundary, phases.labour_done, state)
+        set_phase_and_state(ecs, phases, phases.labour_done, state)
     })
 }
 
@@ -799,7 +788,6 @@ fn planning_and_production_system(
     ids: MacroComponentIds,
     messages: MacroMessageHandles,
     phases: PhaseKeys,
-    env_boundary: syren::BoundaryID,
     message_boundary: syren::BoundaryID,
 ) -> FnSystem<impl Fn(ECSReference<'_>) -> ECSResult<()> + Send + Sync + 'static> {
     let mut access = AccessSets::default();
@@ -823,12 +811,12 @@ fn planning_and_production_system(
     access
         .produces
         .insert(messages.credit_application.channel_id());
-    access.produces.insert(phases.planning_done.channel_id());
+    phases.declare_end_of_phase(&mut access, phases.planning_done);
     FnSystem::new(50, "macro::planning_and_production", access, move |ecs| {
         // Eqs. A.45, A.72-A.82, A.95-A.106, A.134-A.139.
         let buffers = ecs.boundary::<MessageBufferSet>(message_boundary)?;
         let wages: Vec<WagePayment> = buffers.brute_force(messages.wage_payment)?.collect();
-        let mut state = macro_state(ecs, env_boundary)?;
+        let mut state = macro_state(ecs, phases)?;
         // Read-only: A.77's previous sectoral prices and the employment count
         // are both taken before production is recomputed. The firm rows
         // themselves are written in place below, so they are never collected.
@@ -1487,7 +1475,7 @@ fn planning_and_production_system(
         })?;
         write_rows(ecs, rows, |row: &RestOfWorld| row.id)?;
         state.push_phase("planning_and_production");
-        set_phase_and_state(ecs, env_boundary, phases.planning_done, state)
+        set_phase_and_state(ecs, phases, phases.planning_done, state)
     })
 }
 
@@ -1495,7 +1483,6 @@ fn housing_preclear_system(
     ids: MacroComponentIds,
     messages: MacroMessageHandles,
     phases: PhaseKeys,
-    env_boundary: syren::BoundaryID,
     message_boundary: syren::BoundaryID,
 ) -> FnSystem<impl Fn(ECSReference<'_>) -> ECSResult<()> + Send + Sync + 'static> {
     let mut access = AccessSets::default();
@@ -1510,13 +1497,11 @@ fn housing_preclear_system(
         .produces
         .insert(messages.tentative_rental.channel_id());
     access.produces.insert(messages.mortgage_need.channel_id());
-    access
-        .produces
-        .insert(phases.housing_preclear_done.channel_id());
+    phases.declare_end_of_phase(&mut access, phases.housing_preclear_done);
     FnSystem::new(60, "macro::housing_preclear", access, move |ecs| {
         // Eqs. A.107-A.116 plus Appendix A.13 purchase-before-rental clearing.
         let buffers = ecs.boundary::<MessageBufferSet>(message_boundary)?;
-        let mut state = macro_state(ecs, env_boundary)?;
+        let mut state = macro_state(ecs, phases)?;
         let mut rng = state.rng(ecs.run_context(), rng_salt::HOUSING_PRECLEAR);
         let mut households = collect_rows_by(ecs, |row: &Household| row.id)?;
         let mut properties = collect_rows_by(ecs, |row: &Property| row.id)?;
@@ -1821,7 +1806,7 @@ fn housing_preclear_system(
         write_rows(ecs, households, |household: &Household| household.id)?;
         write_rows(ecs, properties, |property: &Property| property.id)?;
         state.push_phase("housing_preclear");
-        set_phase_and_state(ecs, env_boundary, phases.housing_preclear_done, state)
+        set_phase_and_state(ecs, phases, phases.housing_preclear_done, state)
     })
 }
 
@@ -1829,7 +1814,6 @@ fn credit_market_system(
     ids: MacroComponentIds,
     messages: MacroMessageHandles,
     phases: PhaseKeys,
-    env_boundary: syren::BoundaryID,
     message_boundary: syren::BoundaryID,
 ) -> FnSystem<impl Fn(ECSReference<'_>) -> ECSResult<()> + Send + Sync + 'static> {
     let mut access = AccessSets::default();
@@ -1851,11 +1835,11 @@ fn credit_market_system(
     access.produces.insert(messages.goods_demand.channel_id());
     access.produces.insert(messages.credit_grant.channel_id());
     access.produces.insert(messages.credit_failure.channel_id());
-    access.produces.insert(phases.credit_done.channel_id());
+    phases.declare_end_of_phase(&mut access, phases.credit_done);
     FnSystem::new(70, "macro::credit_market", access, move |ecs| {
         // Eqs. A.25-A.39 and A.117-A.118: credit caps, supply, and post-credit demand.
         let buffers = ecs.boundary::<MessageBufferSet>(message_boundary)?;
-        let mut state = macro_state(ecs, env_boundary)?;
+        let mut state = macro_state(ecs, phases)?;
         let mut rng = state.rng(ecs.run_context(), rng_salt::CREDIT_MARKET);
         let mut banks = collect_rows_by(ecs, |row: &Bank| row.id)?;
         let mut firms = collect_rows_by(ecs, |row: &Firm| row.id)?;
@@ -2239,7 +2223,7 @@ fn credit_market_system(
         write_rows(ecs, households, |household: &Household| household.id)?;
         write_rows(ecs, household_demands, |row: &HouseholdDemand| row.id)?;
         state.push_phase("credit_market");
-        set_phase_and_state(ecs, env_boundary, phases.credit_done, state)
+        set_phase_and_state(ecs, phases, phases.credit_done, state)
     })
 }
 
@@ -2247,7 +2231,6 @@ fn housing_completion_system(
     ids: MacroComponentIds,
     messages: MacroMessageHandles,
     phases: PhaseKeys,
-    env_boundary: syren::BoundaryID,
     message_boundary: syren::BoundaryID,
 ) -> FnSystem<impl Fn(ECSReference<'_>) -> ECSResult<()> + Send + Sync + 'static> {
     let mut access = AccessSets::default();
@@ -2265,9 +2248,7 @@ fn housing_completion_system(
     access
         .produces
         .insert(messages.property_transfer.channel_id());
-    access
-        .produces
-        .insert(phases.housing_completion_done.channel_id());
+    phases.declare_end_of_phase(&mut access, phases.housing_completion_done);
     FnSystem::new(80, "macro::housing_completion", access, move |ecs| {
         let buffers = ecs.boundary::<MessageBufferSet>(message_boundary)?;
         let purchases: Vec<TentativePurchase> =
@@ -2275,7 +2256,7 @@ fn housing_completion_system(
         let rentals: Vec<TentativeRental> =
             buffers.brute_force(messages.tentative_rental)?.collect();
         let grants: Vec<CreditGrant> = buffers.brute_force(messages.credit_grant)?.collect();
-        let mut state = macro_state(ecs, env_boundary)?;
+        let mut state = macro_state(ecs, phases)?;
         let mut households = collect_rows_by(ecs, |row: &Household| row.id)?;
         let mut properties = collect_rows_by(ecs, |row: &Property| row.id)?;
 
@@ -2478,7 +2459,7 @@ fn housing_completion_system(
         write_rows(ecs, households, |household: &Household| household.id)?;
         write_rows(ecs, properties, |property: &Property| property.id)?;
         state.push_phase("housing_completion");
-        set_phase_and_state(ecs, env_boundary, phases.housing_completion_done, state)
+        set_phase_and_state(ecs, phases, phases.housing_completion_done, state)
     })
 }
 
@@ -2521,7 +2502,6 @@ fn goods_market_system(
     ids: MacroComponentIds,
     messages: MacroMessageHandles,
     phases: PhaseKeys,
-    env_boundary: syren::BoundaryID,
     message_boundary: syren::BoundaryID,
 ) -> FnSystem<impl Fn(ECSReference<'_>) -> ECSResult<()> + Send + Sync + 'static> {
     let mut access = AccessSets::default();
@@ -2537,14 +2517,14 @@ fn goods_market_system(
     access.consumes.insert(messages.goods_demand.channel_id());
     access.produces.insert(messages.goods_receipt.channel_id());
     access.produces.insert(messages.excess_demand.channel_id());
-    access.produces.insert(phases.goods_done.channel_id());
+    phases.declare_end_of_phase(&mut access, phases.goods_done);
     FnSystem::new(90, "macro::goods_market", access, move |ecs| {
         // Eq. A.140 / thesis Ch. 6 pp. 210-211, with the Poledna et al.
         // Online Appendix A.1.1 source algorithm for the inherited ABM
         // lineage: random seller search weighted by price and firm size.
         let buffers = ecs.boundary::<MessageBufferSet>(message_boundary)?;
         let raw_demands: Vec<GoodsDemand> = buffers.brute_force(messages.goods_demand)?.collect();
-        let mut state = macro_state(ecs, env_boundary)?;
+        let mut state = macro_state(ecs, phases)?;
         let mut rng = state.rng(ecs.run_context(), rng_salt::GOODS_MARKET);
         // A.10.2: "Firms are always prioritised as buyers." Demands are grouped
         // by buyer type and the firm block is matched to completion first;
@@ -2910,7 +2890,7 @@ fn goods_market_system(
         })?;
         write_rows(ecs, rows, |row: &RestOfWorld| row.id)?;
         state.push_phase("goods_market");
-        set_phase_and_state(ecs, env_boundary, phases.goods_done, state)
+        set_phase_and_state(ecs, phases, phases.goods_done, state)
     })
 }
 
@@ -2918,7 +2898,6 @@ fn realised_accounting_system(
     ids: MacroComponentIds,
     messages: MacroMessageHandles,
     phases: PhaseKeys,
-    env_boundary: syren::BoundaryID,
     message_boundary: syren::BoundaryID,
 ) -> FnSystem<impl Fn(ECSReference<'_>) -> ECSResult<()> + Send + Sync + 'static> {
     let mut access = AccessSets::default();
@@ -2943,7 +2922,7 @@ fn realised_accounting_system(
     access
         .consumes
         .insert(messages.property_transfer.channel_id());
-    access.produces.insert(phases.accounting_done.channel_id());
+    phases.declare_end_of_phase(&mut access, phases.accounting_done);
     FnSystem::new(100, "macro::realised_accounting", access, move |ecs| {
         // Eqs. A.40-A.44, A.85-A.100, and A.119-A.127: realised stock-flow accounting.
         let buffers = ecs.boundary::<MessageBufferSet>(message_boundary)?;
@@ -2961,7 +2940,7 @@ fn realised_accounting_system(
         // sellers. Nothing in this system reads it, so it is not collected --
         // materialising the whole buffer here allocated once per tick for a
         // value that was immediately dropped.
-        let mut state = macro_state(ecs, env_boundary)?;
+        let mut state = macro_state(ecs, phases)?;
         // A.92's instalments are settled against the collected rows, so this
         // one is mutable and written back before the in-place pass below reads
         // the columns again.
@@ -4237,7 +4216,7 @@ fn realised_accounting_system(
         write_rows(ecs, accounts, |account: &GovernmentAccount| account.id)?;
         write_rows(ecs, properties, |property: &Property| property.id)?;
         state.push_phase("realised_accounting");
-        set_phase_and_state(ecs, env_boundary, phases.accounting_done, state)
+        set_phase_and_state(ecs, phases, phases.accounting_done, state)
     })
 }
 
@@ -4544,10 +4523,7 @@ where
     T: Copy + Send + Sync + 'static,
     F: Fn(&T) -> u32 + Copy + Send + Sync + 'static,
 {
-    let _span = syren::span("collect_rows_by").arg(
-        "component",
-        syren::Arg::Str(std::any::type_name::<T>().to_owned()),
-    );
+    let _span = syren::span!("collect_rows_by", component = std::any::type_name::<T>());
     let stage: WorkerStage<T> = WorkerStage::new();
     let q = ecs.query()?.read::<T>()?.build()?;
     // `push` takes `&self` and writes only the calling worker's slot, so a
@@ -4583,10 +4559,7 @@ where
     T: Copy + Send + Sync + 'static,
     F: Fn(&T) -> u32 + Copy + Send + Sync + 'static,
 {
-    let _span = syren::span("write_rows").arg(
-        "component",
-        syren::Arg::Str(std::any::type_name::<T>().to_owned()),
-    );
+    let _span = syren::span!("write_rows", component = std::any::type_name::<T>());
     let capacity = rows
         .iter()
         .map(|row| id(row) as usize + 1)
@@ -4608,26 +4581,19 @@ where
     result
 }
 
-fn macro_state(
-    ecs: ECSReference<'_>,
-    env_boundary: syren::BoundaryID,
-) -> ECSResult<MacroEnvironment> {
-    ecs.boundary::<EnvironmentBoundary>(env_boundary)?
-        .environment()
-        .get(MACRO_ENV_KEY)
-        .map_err(Into::into)
+fn macro_state(ecs: ECSReference<'_>, phases: PhaseKeys) -> ECSResult<MacroEnvironment> {
+    Ok(ecs.env()?.get(phases.state)?)
 }
 
 fn set_phase_and_state(
     ecs: ECSReference<'_>,
-    env_boundary: syren::BoundaryID,
-    key: EnvKey<u64>,
+    phases: PhaseKeys,
+    phase: EnvKey<u64>,
     state: MacroEnvironment,
 ) -> ECSResult<()> {
-    let env = ecs.boundary::<EnvironmentBoundary>(env_boundary)?;
-    env.environment().set(MACRO_ENV_KEY, state)?;
-    let current = env.environment().get::<u64>(key.name()).unwrap_or(0);
-    env.environment().set(key.name(), current + 1)?;
+    let env = ecs.env()?;
+    env.set(phases.state, state)?;
+    env.update(phase, |count| *count += 1)?;
     Ok(())
 }
 

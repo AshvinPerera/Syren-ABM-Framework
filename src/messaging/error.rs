@@ -137,13 +137,21 @@ pub enum MessagingError {
         max: usize,
     },
 
-    /// GPU message finalisation reported invalid data.
+    /// A type with [`GpuEmissionMode::AppendUnordered`](super::GpuEmissionMode::AppendUnordered)
+    /// has no maximum capacity. Shaders append into a buffer of that size.
     #[cfg(feature = "messaging_gpu")]
-    #[error("gpu message finalise failed for {resource}: {reason}")]
-    GpuFinaliseFailed {
-        /// Resource name.
-        resource: String,
-        /// Human-readable failure reason.
-        reason: String,
+    #[error("gpu message {type_name} is appended and needs a maximum capacity")]
+    AppendNeedsCapacity {
+        /// Message type name.
+        type_name: &'static str,
+    },
+
+    /// A type with [`GpuFinalisePolicy::AlwaysGpu`](super::GpuFinalisePolicy::AlwaysGpu)
+    /// was registered without the place of its key.
+    #[cfg(feature = "messaging_gpu")]
+    #[error("gpu message {type_name} cannot be finalised on the GPU: its key is unknown")]
+    GpuFinaliseUnsupported {
+        /// Message type name.
+        type_name: &'static str,
     },
 }

@@ -18,9 +18,14 @@ AgentTemplate::builder("walker")
     .build()
 ```
 
-The capacity reserves storage for the expected population, so the columns are
-allocated once. A template is keyed by its name; populations and lifecycle
-operations refer to that name.
+Storage for the capacity is reserved when the first agent of the template is
+spawned. `ModelBuilder::build` checks every template against the component
+registry: each component id must be registered with the template's type, and a
+template must have at least one component.
+
+`ModelBuilder::register_agent_template` returns an [`AgentTemplateHandle`], which
+is cheap to clone and can be moved into systems to spawn and despawn agents during
+a tick. `with_agent_template` registers a template without returning the handle.
 
 ## Populations
 
@@ -29,21 +34,34 @@ For an initial population, use the bulk path:
 once rather than spawning agents individually. See [initialise and mutate
 populations](../how-to/populations.md).
 
-At runtime, a model spawns or despawns agents in batches keyed by template name.
-Batch spawn and despawn are atomic: a batch either applies in full or, on error,
-rolls back, so a failure leaves no half-created cohort.
+At runtime, systems spawn agents through a template handle, one at a time
+(`spawner`) or as a batch (`batch`). Code outside systems can also use
+`Model::spawn_agent_batch` and `Model::despawn_agent_batch`, which apply at once.
+A batch is atomic: it applies in full or, on error, not at all.
+
+`Model::agents` lists the live agents of each template. It is updated after every
+drain of deferred commands, whichever command created or removed the agent.
 
 ## Lifecycle hooks
 
 A template can carry **lifecycle hooks** that fire when agents of that kind are
 spawned or despawned. Hooks do not run inside a system; they fire at the
-**scheduler boundary**, after the stage that requested the structural change
-completes. Structural mutation therefore stays outside the parallel region and
-its timing is deterministic.
+**scheduler boundary**, after the drain of deferred commands that spawned or removed
+the agent. A despawn hook runs whichever command removed the agent.
+
+In a hook, `ecs.run_context()` holds the model's seed, the current tick, and a
+reserved system id (`SPAWN_HOOK_SYSTEM_ID` or `DESPAWN_HOOK_SYSTEM_ID`), so draws
+through `DetRng::from_context` depend on the model's seed. Commands deferred by a
+hook are applied by the next drain.
+
+To apply deferred commands between ticks, call `Model::apply_deferred_commands`.
+After `model.ecs().apply_deferred_commands()` the hooks run only at the model's
+next drain.
 
 ## Agents versus raw entities
 
 A model can also drop to the raw ECS and spawn entities directly. The agent layer
 is optional and does not change how storage or scheduling work.
 
+[`AgentTemplateHandle`]: https://docs.rs/syren/latest/syren/agents/struct.AgentTemplateHandle.html
 [`AgentTemplate`]: https://docs.rs/syren/latest/syren/agents/struct.AgentTemplate.html

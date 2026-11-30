@@ -56,6 +56,8 @@ jobs:
         run: cargo test --no-default-features
       - name: Model and messaging
         run: cargo test --features "model messaging"
+      - name: Profiling
+        run: cargo test --features "model messaging profiling" --test profiling
       - name: All features (library)
         run: cargo test --all-features --lib
       - name: Integration tests compile (all features)
@@ -74,7 +76,9 @@ jobs:
           - "messaging"
           - "model"
           - "model messaging"
+          - "profiling"
           - "gpu"
+          - "gpu_profiling"
           - "model messaging_gpu"
           - "all"
     steps:

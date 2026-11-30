@@ -22,8 +22,9 @@ documented as such.
 
 ## GPU API
 
-The GPU types (`GpuSystem`, `GPUPod`, `register_gpu_component`, and the GPU
-messaging surface) are functional but lower-level, and they depend on wgpu. They
+The GPU types (`GpuSystem`, `GPUPod`, `GPUResource`, `register_gpu_component`,
+`EnvUniformLayout`, the functions of `syren::gpu`, and the GPU messaging surface)
+are functional but lower-level, and they depend on wgpu. They
 are marked separately and may change with less notice than the CPU API, partly
 because they track an external dependency.
 

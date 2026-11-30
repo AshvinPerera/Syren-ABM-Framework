@@ -15,6 +15,8 @@
 //! | [`DuplicateSystemId`] | Scheduler was given multiple systems with the same ID |
 //! | [`UnknownSystemId`] | Scheduler ordering referenced an unregistered system ID |
 //! | [`SelfSystemOrdering`] | Scheduler ordering made a system depend on itself |
+//! | [`ReservedSystemId`] | A system uses an id reserved for the engine |
+//! | [`ReentrantTick`] | A bridge ticked the model that was running it |
 //! | [`SchedulerInvariantViolation`] | Scheduler broke its own declared access guarantees |
 //! | [`SchedulerCycle`] | Channel or explicit-ordering edges form a dependency cycle |
 //! | [`LockPoisoned`] | A thread panicked while holding a synchronisation primitive |
@@ -28,6 +30,8 @@
 //! [`DuplicateSystemId`]: ExecutionError::DuplicateSystemId
 //! [`UnknownSystemId`]: ExecutionError::UnknownSystemId
 //! [`SelfSystemOrdering`]: ExecutionError::SelfSystemOrdering
+//! [`ReservedSystemId`]: ExecutionError::ReservedSystemId
+//! [`ReentrantTick`]: ExecutionError::ReentrantTick
 //! [`SchedulerInvariantViolation`]: ExecutionError::SchedulerInvariantViolation
 //! [`SchedulerCycle`]: ExecutionError::SchedulerCycle
 //! [`LockPoisoned`]: ExecutionError::LockPoisoned
@@ -50,6 +54,40 @@ pub enum AccessKind {
     Read,
     /// Exclusive, mutable access to a component.
     Write,
+}
+
+/// A device limit that an operation exceeds.
+#[cfg(feature = "gpu")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuLimit {
+    /// What is limited.
+    pub what: &'static str,
+    /// Amount the operation needs.
+    pub needed: u64,
+    /// Amount the device supports.
+    pub limit: u64,
+    /// How to stay within the limit.
+    pub remedy: Option<Box<str>>,
+}
+
+#[cfg(feature = "gpu")]
+impl fmt::Display for GpuLimit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            what,
+            needed,
+            limit,
+            remedy,
+        } = self;
+        write!(
+            f,
+            "{what}: {needed} needed, but the device supports {limit}"
+        )?;
+        match remedy {
+            Some(remedy) => write!(f, "; {remedy}"),
+            None => Ok(()),
+        }
+    }
 }
 
 /// Reason why a query's declared component access was invalid.
@@ -245,6 +283,16 @@ pub enum ExecutionError {
         system_id: crate::engine::types::SystemID,
     },
 
+    /// A system has an id that is reserved for the engine.
+    ReservedSystemId {
+        /// The reserved id.
+        system_id: crate::engine::types::SystemID,
+    },
+
+    /// A model was ticked by a bridge of one of its nested models, during its
+    /// own tick.
+    ReentrantTick,
+
     /// Execution was aborted because the scheduler violated its declared access guarantees.
     SchedulerInvariantViolation,
 
@@ -287,6 +335,37 @@ pub enum ExecutionError {
     GpuDispatchFailed {
         /// dispatch failure reason.
         message: Box<str>,
+    },
+
+    /// The GPU device was lost, for example by a driver reset. The world cannot
+    /// use the GPU any more.
+    #[cfg(feature = "gpu")]
+    GpuDeviceLost {
+        /// Reason reported by the device.
+        message: Box<str>,
+    },
+
+    /// An operation needs more of something than the device supports.
+    #[cfg(feature = "gpu")]
+    GpuLimitExceeded {
+        /// The limit.
+        limit: Box<GpuLimit>,
+    },
+
+    /// A system's shader is invalid or does not fit the system's declaration.
+    #[cfg(feature = "gpu")]
+    GpuShaderMismatch {
+        /// Description of the mismatch.
+        message: Box<str>,
+    },
+
+    /// A component was accessed whose values a GPU system of the same run
+    /// wrote and that have not been copied back. The system did not declare the
+    /// access, or the code does not belong to a system.
+    #[cfg(feature = "gpu")]
+    GpuColumnNotSynced {
+        /// The component.
+        component_id: ComponentID,
     },
 
     /// A required GPU buffer was missing during dispatch.
@@ -383,6 +462,12 @@ impl fmt::Display for ExecutionError {
             ExecutionError::SelfSystemOrdering { system_id } =>
                 write!(f, "scheduler ordering cannot make system {} depend on itself", system_id),
 
+            ExecutionError::ReservedSystemId { system_id } =>
+                write!(f, "system id {system_id} is reserved"),
+
+            ExecutionError::ReentrantTick =>
+                f.write_str("a model was ticked by a bridge during its own tick"),
+
             ExecutionError::SchedulerInvariantViolation =>
                 f.write_str("scheduler violated declared access invariants"),
 
@@ -411,6 +496,22 @@ impl fmt::Display for ExecutionError {
             #[cfg(feature = "gpu")]
             ExecutionError::GpuDispatchFailed { message } =>
                 write!(f, "GPU dispatch failed: {}", message),
+
+            #[cfg(feature = "gpu")]
+            ExecutionError::GpuDeviceLost { message } =>
+                write!(f, "GPU device lost: {message}"),
+
+            #[cfg(feature = "gpu")]
+            ExecutionError::GpuLimitExceeded { limit } => limit.fmt(f),
+
+            #[cfg(feature = "gpu")]
+            ExecutionError::GpuShaderMismatch { message } =>
+                write!(f, "GPU shader does not fit its system: {message}"),
+
+            #[cfg(feature = "gpu")]
+            ExecutionError::GpuColumnNotSynced { component_id } =>
+                write!(f,
+                       "the values of component {component_id} are on the GPU: the access is not declared by the running system"),
 
             #[cfg(feature = "gpu")]
             ExecutionError::GpuMissingBuffer { archetype_id, component_id, access } =>

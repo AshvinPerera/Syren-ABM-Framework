@@ -21,6 +21,8 @@ For each reported run, record:
 - **Input data** — the identity (a content hash or a versioned path) of any
   external data the run read.
 - **Command** — the exact command line, including arguments.
+- **GPU adapter** — name, backend and driver (`syren::gpu::adapter_info`), if GPU
+  systems run.
 - **Thread count** — if reporting timing. Results should not depend on it, but a
   timing number does.
 

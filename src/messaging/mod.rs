@@ -19,10 +19,9 @@ pub use error::MessagingError;
 
 #[cfg(feature = "messaging_gpu")]
 pub use gpu::{
-    GpuBucketMessage, GpuEmissionMode, GpuFinalisePolicy, GpuMessage, GpuMessageBindings,
-    GpuMessageHandle, GpuMessageOptions, GpuMessageResource, GpuMessageResourceIds,
-    GpuSpatialMessage, GpuTargetKeyLayout, GpuTargetedMessage, WGSL_APPEND_HELPERS,
-    WGSL_FIXED_SLOT_HELPERS, WGSL_INDEXED_READ_HELPERS,
+    GpuBucketMessage, GpuEmissionMode, GpuFinalisePolicy, GpuMessage, GpuMessageHandle,
+    GpuMessageOptions, GpuRouteTable, GpuRouteThresholds, GpuSpatialMessage, GpuTargetKeyLayout,
+    GpuTargetedMessage, WGSL_APPEND_SLOT, WGSL_MESSAGE_CONTROL,
 };
 
 pub use message::{

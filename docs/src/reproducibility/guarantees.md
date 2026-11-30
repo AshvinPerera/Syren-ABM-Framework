@@ -37,11 +37,18 @@ Given the same crate version, feature set, seed, shard count, and initial state:
   otherwise. When a stage fails, the error of the lowest system id is reported
   and the commands its systems deferred are discarded. A panicking system
   discards them too, and the panic propagates.
+- **Deterministic environment values.** Systems that access the same
+  environment key run in system-id order when at least one of them writes it, and
+  a value can be written only from a system's own body, not from a query closure.
+  Writes are immediate and are kept when the stage fails, like component writes.
 - **Deterministic activation order.** `ShuffleChunks` and `ShuffleFull` draw a
   new visit order every tick from `(seed, tick, system, archetype, chunk)`, the
   same for a given tick in every run.
 - **Deterministic randomness.** Draws taken through `DetRng::from_context` depend
   only on `(seed, tick, system_id, salt)`.
+- **Deterministic lifecycle hooks and spaces.** Hooks run in the order in which
+  commands created and removed agents. Space queries return agents by cell and
+  within a cell by entity id.
 - **Deterministic errors.** A fallible query reports the error of the lowest
   failing block. Blocks that ran before or alongside it keep their writes.
 
@@ -84,8 +91,14 @@ results.
 - **Per-worker scratch state.** `worker_id()` selects a scratch slot; it is not
   an order. Combining per-worker partial results in worker order is not
   reproducible. Combine per-entity values in entity order, or use a reduction.
-- **GPU execution.** GPU results depend on the adapter and driver; see
-  [sources of nondeterminism](nondeterminism.md).
+- **GPU execution.** What a shader computes depends on the adapter and driver; see
+  [sources of nondeterminism](nondeterminism.md). Which systems are dispatched in
+  which order, and the order of the messages they emit into fixed slots, do not.
+  Where a channel is finalised affects timing only. Messages appended with
+  `AppendUnordered` have no defined order.
+- **Environment writes from tasks a system spawns.** `EnvView::set` called from
+  a `rayon` task or a thread of the system's own is not allowed and not always
+  detected.
 
 ## What the model must do
 

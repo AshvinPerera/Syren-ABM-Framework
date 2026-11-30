@@ -4,7 +4,6 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use syren::advanced::EntityShards;
 use syren::agents::AgentTemplate;
-use syren::environment::EnvironmentBoundary;
 use syren::messaging::{BruteForceMessage, BucketMessage, Capacity, Message, MessageBufferSet};
 use syren::model::ModelBuilder;
 use syren::{AccessSets, ComponentRegistry, Count, ECSResult, FnSystem, Read, Sum, Write};
@@ -143,15 +142,16 @@ fn build_closed_market_model() -> (syren::model::Model, EconomyIds) {
     market_access.consumes.insert(orders.channel_id());
     market_access.produces.insert(wages.channel_id());
     market_access.produces.insert(receipts.channel_id());
-    market_access.produces.insert(production_key.channel_id());
-    market_access.produces.insert(wages_key.channel_id());
-    market_access.produces.insert(sales_key.channel_id());
+    market_access.env_write.insert(production_key.channel_id());
+    market_access.env_write.insert(wages_key.channel_id());
+    market_access.env_write.insert(sales_key.channel_id());
 
     let mut settle_access = AccessSets::default();
     settle_access.write.set(ids.household);
     settle_access.consumes.insert(wages.channel_id());
     settle_access.consumes.insert(receipts.channel_id());
     settle_access.produces.insert(settled_key.channel_id());
+    settle_access.env_write.insert(settled_key.channel_id());
 
     let mut consume_access = AccessSets::default();
     consume_access.write.set(ids.household);
@@ -212,7 +212,7 @@ fn build_closed_market_model() -> (syren::model::Model, EconomyIds) {
                 let buffers = ecs.boundary::<MessageBufferSet>(message_boundary)?;
                 let labor_offers: Vec<_> = buffers.brute_force(labor)?.collect();
                 let goods_orders: Vec<_> = buffers.brute_force(orders)?.collect();
-                let env = ecs.boundary::<EnvironmentBoundary>(0)?;
+                let env = ecs.env()?;
 
                 let firm_state = Arc::new(Mutex::new(None::<Firm>));
                 let firm_for_query = Arc::clone(&firm_state);
@@ -268,9 +268,9 @@ fn build_closed_market_model() -> (syren::model::Model, EconomyIds) {
                     *slot.0 = firm;
                 })?;
 
-                env.environment().set(production_key.name(), production)?;
-                env.environment().set(wages_key.name(), total_wages)?;
-                env.environment().set(sales_key.name(), sales)?;
+                env.set(production_key, production)?;
+                env.set(wages_key, total_wages)?;
+                env.set(sales_key, sales)?;
                 Ok(())
             },
         ))
@@ -280,7 +280,7 @@ fn build_closed_market_model() -> (syren::model::Model, EconomyIds) {
             settle_access,
             move |ecs| {
                 let buffers = ecs.boundary::<MessageBufferSet>(message_boundary)?;
-                let env = ecs.boundary::<EnvironmentBoundary>(0)?;
+                let env = ecs.env()?;
                 let mut wage_income = vec![0u32; HOUSEHOLDS as usize];
                 let mut receipt_rows = vec![Vec::<TradeReceipt>::new(); HOUSEHOLDS as usize];
                 for id in 0..HOUSEHOLDS {
@@ -305,7 +305,7 @@ fn build_closed_market_model() -> (syren::model::Model, EconomyIds) {
                         state.0.goods += receipt.quantity;
                     }
                 })?;
-                env.environment().set(settled_key.name(), settled_goods)?;
+                env.set(settled_key, settled_goods)?;
                 Ok(())
             },
         ))
@@ -371,7 +371,7 @@ fn spawn_fixture(model: &mut syren::model::Model, ids: EconomyIds) {
         .spawn(world)
         .unwrap();
 
-    model.ecs().apply_deferred_commands().unwrap();
+    model.apply_deferred_commands().unwrap();
 }
 
 #[derive(Debug)]

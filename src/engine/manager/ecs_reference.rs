@@ -44,10 +44,10 @@ use parking_lot::RawRwLock;
 
 use crate::engine::activation::{
     current_activation_context, current_position, current_run_context, set_order_key,
-    ActivationOrder, OrderKey, Owner, RunContext, Scope, SystemContext, ThreadPosition,
+    ActivationOrder, OrderKey, Owner, RunContext, Scope, SystemContext, ThreadPosition, WorldId,
 };
 use crate::engine::borrow::BorrowGuard;
-use crate::engine::boundary::BoundaryResource;
+use crate::engine::boundary::{BoundaryHandleId, BoundaryResource};
 use crate::engine::commands::{Command, CommandEvents};
 use crate::engine::error::{AccessKind, ECSError, ECSResult, ExecutionError, InternalViolation};
 use crate::engine::query::{BuiltQuery, QueryBuilder};
@@ -74,13 +74,13 @@ use super::query_param::{EntityQueryParam, QueryParam, Read, Write};
 #[derive(Copy, Clone)]
 pub struct ECSReference<'a> {
     pub(super) manager: &'a ECSManager,
-    pub(super) context: Option<&'a SystemContext>,
+    pub(super) context: Option<&'a SystemContext<'a>>,
 }
 
 impl<'a> ECSReference<'a> {
     /// Returns a handle that carries `context` for the queries it issues.
     #[inline]
-    pub(crate) fn with_context<'b>(self, context: &'b SystemContext) -> ECSReference<'b>
+    pub(crate) fn with_context<'b>(self, context: &'b SystemContext<'b>) -> ECSReference<'b>
     where
         'a: 'b,
     {
@@ -98,6 +98,11 @@ impl<'a> ECSReference<'a> {
         self.manager.apply_deferred_commands_with_events()
     }
 
+    /// Keeps the events of a drain that no model observed.
+    pub(crate) fn keep_undelivered(&self, events: &CommandEvents) {
+        self.manager.keep_undelivered(events);
+    }
+
     /// Starts a run of a scheduler stage of `systems` systems.
     pub(crate) fn begin_stage_run(&self, systems: usize) -> Arc<StageRun> {
         self.manager.begin_stage_run(systems)
@@ -111,12 +116,28 @@ impl<'a> ECSReference<'a> {
 
     /// Executes a closure with **exclusive access** to the ECS world.
     ///
+    /// Component values that GPU systems wrote are copied back first.
+    ///
     /// # Errors
     /// [`ExecutionError::StructuralMutationDuringIteration`] if any query or
     /// read phase is active, including one held by the calling thread; the
     /// call never blocks waiting for readers.
     #[inline]
     pub fn with_exclusive<R>(&self, f: impl FnOnce(&mut ECSData) -> ECSResult<R>) -> ECSResult<R> {
+        self.with_exclusive_unsynced(|data| {
+            #[cfg(feature = "gpu")]
+            data.sync_columns(None)?;
+            f(data)
+        })
+    }
+
+    /// [`with_exclusive`](Self::with_exclusive), leaving on the device what is
+    /// newer there.
+    #[inline]
+    pub(crate) fn with_exclusive_unsynced<R>(
+        &self,
+        f: impl FnOnce(&mut ECSData) -> ECSResult<R>,
+    ) -> ECSResult<R> {
         if self.manager.active_iters.load(Ordering::Acquire) != 0 {
             return Err(ECSError::from(
                 ExecutionError::StructuralMutationDuringIteration,
@@ -126,6 +147,32 @@ impl<'a> ECSReference<'a> {
         // SAFETY: We hold the exclusive phase lock.
         let data = unsafe { self.manager.data_mut_unchecked(&_phase) };
         f(data)
+    }
+
+    /// Copies the columns that are newer on the device back: those of
+    /// `components`, or all of them.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn sync_columns(&self, components: Option<&crate::Signature>) -> ECSResult<()> {
+        let is_pending = {
+            let phase = self.manager.phase_read()?;
+            // SAFETY: shared phase lock held.
+            unsafe { self.manager.data_ref_unchecked(&phase) }.has_pending_columns()
+        };
+        if !is_pending {
+            return Ok(());
+        }
+        self.with_exclusive_unsynced(|data| data.sync_columns(components))
+    }
+
+    /// Gives up what is newer on the device.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn discard_pending_columns(&self) {
+        // While another thread reads the world, the columns stay on the device;
+        // the next drain or run copies them back.
+        let _ = self.with_exclusive_unsynced(|data| {
+            data.discard_pending_columns();
+            Ok(())
+        });
     }
 
     /// Position of the calling code, for ordering what it issues.
@@ -183,7 +230,7 @@ impl<'a> ECSReference<'a> {
     /// any thread count.
     ///
     /// The system is the one that received this handle. Keyed commands
-    /// deferred through a handle no system received (such as
+    /// deferred through a handle that carries no system (such as
     /// [`ECSManager::world_ref`]) belong to the code outside systems and are
     /// applied before every system's commands.
     ///
@@ -217,6 +264,33 @@ impl<'a> ECSReference<'a> {
         match self.context {
             Some(ctx) => ctx.run,
             None => current_run_context(),
+        }
+    }
+
+    /// Identity of this world.
+    pub(crate) fn world_id(&self) -> WorldId {
+        self.manager.world
+    }
+
+    /// Context of the system that received this handle.
+    #[cfg(feature = "environment")]
+    pub(crate) fn system_context(&self) -> Option<&'a SystemContext<'a>> {
+        self.context
+    }
+
+    /// Returns access to the environment attached to this world.
+    ///
+    /// A [`Model`](crate::model::Model) attaches its environment; a world
+    /// without a model attaches one with [`ECSManager::attach_environment`].
+    ///
+    /// # Errors
+    /// [`EnvironmentError::NotAttached`](crate::environment::EnvironmentError::NotAttached)
+    /// if the world has no environment.
+    #[cfg(feature = "environment")]
+    pub fn env(&self) -> ECSResult<crate::environment::EnvView<'a>> {
+        match self.manager.environment.get() {
+            Some(environment) => Ok(environment.view(*self)),
+            None => Err(crate::environment::EnvironmentError::NotAttached.into()),
         }
     }
 
@@ -281,18 +355,32 @@ impl<'a> ECSReference<'a> {
         })
     }
 
+    /// Returns a typed handle to a boundary resource identified by the typed id
+    /// that its registration returned; see [`boundary`](Self::boundary).
+    ///
+    /// # Errors
+    /// See [`boundary`](Self::boundary).
+    pub fn boundary_resource<R: BoundaryResource + 'static>(
+        &self,
+        id: BoundaryHandleId<R>,
+    ) -> ECSResult<BoundaryHandle<R>> {
+        self.boundary(id.id())
+    }
+
     /// Checks one component access against the running system's declaration.
-    fn check_component(&self, component_id: ComponentID, kind: AccessKind) -> ECSResult<()> {
+    pub(super) fn check_component(
+        &self,
+        component_id: ComponentID,
+        kind: AccessKind,
+    ) -> ECSResult<()> {
         let Some(ctx) = self.context else {
             return Ok(());
         };
-        let Some((read, write)) = &ctx.declared else {
+        let Some(declared) = ctx.declared else {
             return Ok(());
         };
-        let allowed = match kind {
-            AccessKind::Write => write.try_has(component_id)?,
-            AccessKind::Read => write.try_has(component_id)? || read.try_has(component_id)?,
-        };
+        let allowed = declared.write.try_has(component_id)?
+            || (kind == AccessKind::Read && declared.read.try_has(component_id)?);
         if allowed {
             Ok(())
         } else {
@@ -343,7 +431,7 @@ impl<'a> ECSReference<'a> {
             // also on threads the system spawned.
             Some(c) if !issued_at.key.in_block() => ThreadPosition {
                 key: OrderKey::system_body(c.run.system_id, c.next_query()),
-                owner: issued_at.owner,
+                ..issued_at
             },
             _ => issued_at,
         };

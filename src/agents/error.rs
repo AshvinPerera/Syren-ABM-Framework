@@ -7,11 +7,8 @@
 //! public module boundaries.
 //!
 //! When results must cross into scheduler or manager APIs that require
-//! [`crate::ECSResult`], callers can use the provided [`From<AgentError> for ECSError`]
-//! implementation, which maps agent errors into
-//! `ECSError::Execute(ExecutionError::SchedulerInvariantViolation)` - the
-//! closest existing unit-variant that signals a module-level invariant
-//! violation at runtime.
+//! [`crate::ECSResult`], the provided [`From<AgentError> for ECSError`]
+//! implementation converts them into `ECSError::Agent`.
 //!
 //! ## Error boundary rule
 //!
@@ -26,6 +23,7 @@ use crate::engine::error::ECSError;
 use crate::engine::types::{ComponentID, COMPONENT_CAP};
 
 /// Errors specific to the `agents` domain.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentError {
     /// A named template was requested but not found in the [`crate::agents::AgentRegistry`].
@@ -38,11 +36,33 @@ pub enum AgentError {
     /// declared [`crate::Signature`].
     MissingComponent(ComponentID),
 
-    /// An [`crate::agents::AgentHandle`] was used after the underlying entity was despawned.
-    StaleHandle,
-
-    /// The template already has a component registered under this [`ComponentID`].
+    /// A component was given twice: in a template, or as a column of a batch or
+    /// population.
     DuplicateComponent(ComponentID),
+
+    /// A template has a component id that is not registered.
+    UnregisteredComponent {
+        /// Name of the template.
+        template: String,
+        /// The unregistered id.
+        component_id: ComponentID,
+    },
+
+    /// A template uses another type for a component than the component
+    /// registry.
+    ComponentTypeMismatch {
+        /// Name of the template.
+        template: String,
+        /// The component.
+        component_id: ComponentID,
+        /// Type in the component registry.
+        registered: &'static str,
+        /// Type in the template.
+        found: &'static str,
+    },
+
+    /// A template has no components.
+    EmptyTemplate(String),
 
     /// A [`ComponentID`] is outside the supported component bitset range.
     InvalidComponentId {
@@ -52,7 +72,7 @@ pub enum AgentError {
         cap: usize,
     },
 
-    /// Batch spawning was requested from a template that has not been registered.
+    /// A template that has not been registered was used to spawn or despawn.
     UnregisteredTemplate(String),
 
     /// An attempt was made to register a template after the registry was sealed.
@@ -79,9 +99,25 @@ impl fmt::Display for AgentError {
             AgentError::MissingComponent(id) => {
                 write!(f, "component {id} is not in the template signature")
             }
-            AgentError::StaleHandle => write!(f, "stale agent handle: entity no longer exists"),
-            AgentError::DuplicateComponent(id) => {
-                write!(f, "component {id} is already registered in this template")
+            AgentError::DuplicateComponent(id) => write!(f, "component {id} was given twice"),
+            AgentError::UnregisteredComponent {
+                template,
+                component_id,
+            } => write!(
+                f,
+                "agent template '{template}' has component {component_id}, which is not registered"
+            ),
+            AgentError::ComponentTypeMismatch {
+                template,
+                component_id,
+                registered,
+                found,
+            } => write!(
+                f,
+                "agent template '{template}' has type {found} for component {component_id}, which is registered as {registered}"
+            ),
+            AgentError::EmptyTemplate(name) => {
+                write!(f, "agent template '{name}' has no components")
             }
             AgentError::InvalidComponentId { component_id, cap } => write!(
                 f,
@@ -141,12 +177,6 @@ mod tests {
     fn display_missing_component() {
         let e = AgentError::MissingComponent(42);
         assert!(e.to_string().contains("42"));
-    }
-
-    #[test]
-    fn display_stale_handle() {
-        let e = AgentError::StaleHandle;
-        assert!(e.to_string().contains("stale"));
     }
 
     #[test]

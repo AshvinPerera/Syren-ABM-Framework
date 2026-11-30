@@ -11,14 +11,20 @@
 //! converts the error into `ECSError::Environment`, preserving full
 //! diagnostic context.
 
+use crate::engine::error::AccessKind;
+use crate::engine::types::{ChannelID, SystemID};
+
 /// Errors that can arise when reading or writing the simulation environment.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum EnvironmentError {
     /// A key was requested that was never registered.
+    #[error("key not found: {0}")]
     KeyNotFound(String),
 
     /// The registered type for a key does not match the type requested by the
     /// caller.
+    #[error("type mismatch for key '{key}': expected {expected}, got {actual}")]
     TypeMismatch {
         /// The key whose type mismatched.
         key: String,
@@ -28,16 +34,63 @@ pub enum EnvironmentError {
         actual: &'static str,
     },
 
-    /// An environment lock was poisoned by a panic while held.
-    LockPoisoned {
-        /// Description of the poisoned lock.
-        what: &'static str,
-    },
-
     /// An environment key was declared with an empty name.
+    #[error("environment key must not be empty")]
     EmptyKey,
 
+    /// A handle of another environment was used.
+    #[error("key '{key}' belongs to another environment")]
+    ForeignKey {
+        /// Name of the key.
+        key: &'static str,
+    },
+
+    /// A system accessed a key that its `AccessSets` do not declare.
+    #[error(
+        "system {system_id} performed an undeclared {kind:?} of environment key '{key}' (channel {channel_id})"
+    )]
+    UndeclaredAccess {
+        /// The running system.
+        system_id: SystemID,
+        /// Name of the key.
+        key: &'static str,
+        /// Channel of the key.
+        channel_id: ChannelID,
+        /// Kind of access.
+        kind: AccessKind,
+    },
+
+    /// A value was written from a query closure, or from a task on another
+    /// thread than the system's.
+    #[error("environment key '{key}' was written outside the body of the system")]
+    WriteOutsideSystemBody {
+        /// Name of the key.
+        key: &'static str,
+    },
+
+    /// A value was accessed by name inside a system of the world the
+    /// environment is attached to.
+    #[error("environment key '{key}' was accessed by name inside a system; use `ecs.env()?`")]
+    UseEnvView {
+        /// Name of the key.
+        key: String,
+    },
+
+    /// The world has no environment.
+    #[error("no environment is attached to the world")]
+    NotAttached,
+
+    /// The world has another environment, or the environment belongs to
+    /// another world.
+    #[error("the world or the environment is already attached")]
+    AlreadyAttached,
+
+    /// A uniform buffer has no fields.
+    #[error("an environment uniform needs at least one field")]
+    EmptyUniform,
+
     /// A GPU uniform buffer's packed byte size did not match the expected WGSL layout.
+    #[error("uniform layout mismatch: packed {actual} bytes but expected {expected}")]
     UniformLayoutMismatch {
         /// Expected packed byte size.
         expected: usize,
@@ -45,32 +98,6 @@ pub enum EnvironmentError {
         actual: usize,
     },
 }
-
-impl std::fmt::Display for EnvironmentError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            EnvironmentError::KeyNotFound(k) => write!(f, "key not found: {k}"),
-            EnvironmentError::TypeMismatch {
-                key,
-                expected,
-                actual,
-            } => write!(
-                f,
-                "type mismatch for key '{key}': expected {expected}, got {actual}"
-            ),
-            EnvironmentError::LockPoisoned { what } => {
-                write!(f, "environment lock poisoned: {what}")
-            }
-            EnvironmentError::EmptyKey => f.write_str("environment key must not be empty"),
-            EnvironmentError::UniformLayoutMismatch { expected, actual } => write!(
-                f,
-                "uniform layout mismatch: packed {actual} bytes but expected {expected}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for EnvironmentError {}
 
 /// Convenience alias for environment-domain results.
 pub type EnvironmentResult<T> = Result<T, EnvironmentError>;

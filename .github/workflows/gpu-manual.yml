@@ -13,6 +13,10 @@ permissions:
 env:
   DEV_TOOLCHAIN: 1.91.1
   CARGO_TERM_COLOR: always
+  # A missing adapter is a failure, and every channel finalised on the GPU is
+  # compared with the CPU's result.
+  SYREN_REQUIRE_GPU: "1"
+  SYREN_VERIFY_ROUTES: "1"
 
 jobs:
   gpu:
@@ -27,6 +31,8 @@ jobs:
       - name: GPU library tests
         run: cargo test --all-features --lib
       - name: GPU dispatch and CPU/GPU equality
-        run: cargo test --all-features --test gpu_dispatch_params
+        run: cargo test --all-features --test gpu_dispatch_params --test gpu_behaviour --test gpu_options --test env_uniform
       - name: GPU messaging economy
-        run: cargo test --all-features --test economy_messaging_gpu
+        run: cargo test --all-features --test economy_messaging_gpu --test gpu_messages
+      - name: Examples with GPU systems
+        run: cargo test --all-features --test sugarscape_axtell
