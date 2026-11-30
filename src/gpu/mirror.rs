@@ -24,7 +24,7 @@ use crate::gpu::runtime::DeviceRuntime;
 const COPY_UNIT: u64 = wgpu::COPY_BUFFER_ALIGNMENT;
 
 /// Number of bytes from which a copy is worth waking other threads for.
-const PARALLEL_COPY_BYTES: usize = 1 << 20;
+const PARALLEL_COPY_BYTES: usize = 1 << 23;
 
 fn copy_size(rows: usize, row_size: usize) -> u64 {
     ((rows * row_size) as u64).next_multiple_of(COPY_UNIT)
