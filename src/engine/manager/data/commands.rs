@@ -81,7 +81,7 @@ impl ECSData {
                     value,
                 } => match self.require_component(component_id) {
                     Err(error) => Err(error),
-                    Ok(()) if !self.shards.is_alive(entity).unwrap_or(false) => {
+                    Ok(()) if !self.shards.is_alive(entity) => {
                         let mut adds = events.stale.adds;
                         let result = self.stale_command(&mut adds);
                         events.stale.adds = adds;
@@ -95,7 +95,7 @@ impl ECSData {
                     component_id,
                 } => match self.require_component(component_id) {
                     Err(error) => Err(error),
-                    Ok(()) if !self.shards.is_alive(entity).unwrap_or(false) => {
+                    Ok(()) if !self.shards.is_alive(entity) => {
                         let mut removes = events.stale.removes;
                         let result = self.stale_command(&mut removes);
                         events.stale.removes = removes;
@@ -130,7 +130,7 @@ impl ECSData {
                     value,
                 } => match self.require_component(component_id) {
                     Err(error) => Err(error),
-                    Ok(()) if !self.shards.is_alive(entity).unwrap_or(false) => {
+                    Ok(()) if !self.shards.is_alive(entity) => {
                         let mut sets = events.stale.sets;
                         let result = self.stale_command(&mut sets);
                         events.stale.sets = sets;
@@ -315,7 +315,7 @@ impl ECSData {
         component_id: ComponentID,
         add: bool,
     ) -> Option<EntityLocation> {
-        let location = self.shards.get_location(entity).ok()??;
+        let location = self.shards.get_location(entity)?;
         let signature = self.archetypes[location.archetype as usize].signature();
         let has = signature.try_has(component_id).ok()?;
         if add {
@@ -407,7 +407,7 @@ impl ECSData {
                 .collect();
             self.mark_new_rows(archetype_id, bundles.len())?;
             let entities = self.archetypes[archetype_id as usize].spawn_bundles(
-                &self.shards,
+                &mut self.shards,
                 &shard_ids,
                 bundles,
             )?;
@@ -441,7 +441,7 @@ impl ECSData {
         self.mark_new_rows(archetype_id, 1)?;
         let shard_id = self.pick_spawn_shard();
         let entity =
-            self.archetypes[archetype_id as usize].spawn_on(&self.shards, shard_id, bundle)?;
+            self.archetypes[archetype_id as usize].spawn_on(&mut self.shards, shard_id, bundle)?;
         events.spawned.push(SpawnEvent {
             entity,
             template_id,
@@ -469,14 +469,14 @@ impl ECSData {
 
     /// Applies one `Despawn`; a dead entity is a counted no-op.
     fn apply_despawn(&mut self, entity: Entity, events: &mut CommandEvents) -> ECSResult<()> {
-        let Some(location) = self.shards.get_location(entity)? else {
+        let Some(location) = self.shards.get_location(entity) else {
             let mut despawns = events.stale.despawns;
             let result = self.stale_command(&mut despawns);
             events.stale.despawns = despawns;
             return result;
         };
         self.mark_removed_rows(location.archetype, [(location.chunk, location.row)]);
-        self.archetypes[location.archetype as usize].despawn_on(&self.shards, entity)?;
+        self.archetypes[location.archetype as usize].despawn_on(&mut self.shards, entity)?;
         events.despawned.push(DespawnEvent { entity });
         Ok(())
     }
@@ -569,7 +569,7 @@ impl ECSData {
             std::collections::HashSet::with_capacity(entities.len());
         let mut stale = 0usize;
         for &entity in &entities {
-            match self.shards.get_location(entity)? {
+            match self.shards.get_location(entity) {
                 Some(location) if seen.insert(entity) => {
                     by_archetype.entry(location.archetype).or_default().push((
                         entity,
@@ -635,7 +635,7 @@ impl ECSData {
         let mut source_id: Option<ArchetypeID> = None;
         let mut stale = 0usize;
         for (input_index, &entity) in entities.iter().enumerate() {
-            let Some(location) = self.shards.get_location(entity)? else {
+            let Some(location) = self.shards.get_location(entity) else {
                 self.stale_command(&mut stale)?;
                 continue;
             };
@@ -725,7 +725,7 @@ impl ECSData {
         > = std::collections::BTreeMap::new();
         let mut stale = 0usize;
         for &entity in &entities {
-            let Some(location) = self.shards.get_location(entity)? else {
+            let Some(location) = self.shards.get_location(entity) else {
                 self.stale_command(&mut stale)?;
                 continue;
             };

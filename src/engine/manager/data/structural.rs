@@ -34,7 +34,7 @@ impl ECSData {
             registry.require_component_id(added_component_id)?;
         }
 
-        let Some(location) = self.shards.get_location(entity)? else {
+        let Some(location) = self.shards.get_location(entity) else {
             return Err(SpawnError::StaleEntity(StaleEntityError).into());
         };
         let source_id = location.archetype;
@@ -104,7 +104,7 @@ impl ECSData {
             registry.require_component_id(removed_component_id)?;
         }
 
-        let Some(location) = self.shards.get_location(entity)? else {
+        let Some(location) = self.shards.get_location(entity) else {
             return Err(SpawnError::StaleEntity(StaleEntityError).into());
         };
         let source_id = location.archetype;
@@ -121,7 +121,7 @@ impl ECSData {
 
         if new_signature.components.iter().all(|&bits| bits == 0) {
             self.mark_removed_rows(source_id, [(location.chunk, location.row)]);
-            self.archetypes[source_id as usize].despawn_on(&self.shards, entity)?;
+            self.archetypes[source_id as usize].despawn_on(&mut self.shards, entity)?;
             return Ok(RemoveOutcome::Despawned);
         }
 
@@ -174,7 +174,7 @@ impl ECSData {
         // 1. Resolve entity location.
         let location = self
             .shards
-            .get_location(entity)?
+            .get_location(entity)
             .ok_or(ECSError::from(SpawnError::StaleEntity(StaleEntityError)))?;
 
         // 2. Verify archetype contains the component.

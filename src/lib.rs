@@ -67,7 +67,8 @@ pub mod profiling;
 // Core ECS manager and world access
 
 pub use engine::manager::{
-    BoundaryHandle, ECSManager, ECSReference, EntityQueryParam, QueryParam, Read, Write,
+    BoundaryHandle, ComponentReader, ECSManager, ECSReference, EntityQueryParam, QueryParam, Read,
+    Write,
 };
 
 // Entity types

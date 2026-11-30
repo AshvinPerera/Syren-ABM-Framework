@@ -295,7 +295,7 @@ mod general {
 
         world
             .with_exclusive(|data| {
-                let location = data.shards.get_location(entities[0])?.unwrap();
+                let location = data.shards.get_location(entities[0]).unwrap();
                 assert_eq!(
                     data.archetypes[location.archetype as usize]
                         .length()
@@ -501,7 +501,7 @@ mod general {
 
         let before = world
             .with_exclusive(|data| {
-                let loc = data.shards.get_location(entity)?.unwrap();
+                let loc = data.shards.get_location(entity).unwrap();
                 let source_len = data.archetypes[loc.archetype as usize].length()?;
                 let marker_len = data.archetypes[loc.archetype as usize]
                     .component_locked(marker_id)
@@ -524,7 +524,7 @@ mod general {
 
         world
             .with_exclusive(|data| {
-                let loc = data.shards.get_location(entity)?.unwrap();
+                let loc = data.shards.get_location(entity).unwrap();
                 assert_eq!(loc.archetype, before.0.archetype);
                 assert_eq!(loc.chunk, before.0.chunk);
                 assert_eq!(loc.row, before.0.row);
@@ -582,14 +582,14 @@ mod general {
 
         let (source_id, destination_id) = world
             .with_exclusive(|data| {
-                let location = data.shards.get_location(entity)?.unwrap();
+                let location = data.shards.get_location(entity).unwrap();
                 let source_id = location.archetype;
 
                 let mut destination_signature = Signature::default();
                 destination_signature.set(extra_id);
                 let destination_id = data.get_or_create_archetype(&destination_signature)?;
 
-                let shards = &data.shards;
+                let shards = &mut data.shards;
                 let (source, destination) = ECSData::get_archetype_pair_mut(
                     &mut data.archetypes,
                     source_id,
@@ -610,7 +610,7 @@ mod general {
 
         world
             .with_exclusive(|data| {
-                let location = data.shards.get_location(entity)?.unwrap();
+                let location = data.shards.get_location(entity).unwrap();
                 assert_eq!(location.archetype, destination_id);
                 assert_eq!(data.archetypes[source_id as usize].length().unwrap(), 0);
                 assert_eq!(
@@ -659,7 +659,7 @@ mod general {
         entity: Entity,
         component_id: ComponentID,
     ) -> (ArchetypeID, usize) {
-        let loc = data.shards.get_location(entity).unwrap().unwrap();
+        let loc = data.shards.get_location(entity).unwrap();
         let chunk_count = data.archetypes[loc.archetype as usize]
             .chunk_count()
             .unwrap();

@@ -368,7 +368,11 @@ impl<'a> ECSReference<'a> {
     }
 
     /// Checks one component access against the running system's declaration.
-    fn check_component(&self, component_id: ComponentID, kind: AccessKind) -> ECSResult<()> {
+    pub(super) fn check_component(
+        &self,
+        component_id: ComponentID,
+        kind: AccessKind,
+    ) -> ECSResult<()> {
         let Some(ctx) = self.context else {
             return Ok(());
         };

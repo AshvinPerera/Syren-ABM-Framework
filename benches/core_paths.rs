@@ -257,6 +257,17 @@ fn entity_read_benchmark(c: &mut Criterion) {
             });
         },
     );
+    bench_threads(&mut group, "component_reader_400k", &thread_counts(), |b| {
+        let ecs = world.world_ref();
+        b.iter(|| {
+            ecs.with_component_reader::<Wealth, _>(wealth, |reader| {
+                ecs.for_each_entity::<(Read<Productivity>,), _>(query.clone(), |(entity, _)| {
+                    black_box(reader.get(entity).unwrap().value);
+                })
+            })
+            .unwrap();
+        });
+    });
     group.finish();
 }
 

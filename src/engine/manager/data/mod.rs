@@ -43,7 +43,6 @@
 //! (`ECSReference`) guarantee that no structural mutation runs while a plan is
 //! alive (the read phase is held) and that component borrows are tracked.
 
-use std::any::TypeId;
 use std::ops::Range;
 use std::sync::{Arc, RwLock};
 
@@ -58,6 +57,7 @@ use crate::engine::error::{
     RegistryError, SpawnError, StaleEntityError,
 };
 use crate::engine::query::BuiltQuery;
+use crate::engine::storage::{Attribute, TypeErasedAttribute};
 use crate::engine::types::{
     ArchetypeID, ChunkID, ComponentID, RowID, ShardID, CHUNK_CAP, SIGNATURE_SIZE,
 };
@@ -73,6 +73,8 @@ use crate::gpu::{GPUResource, GPUResourceRegistry, GpuWorldState};
 
 use crate::engine::types::WordMap;
 
+use super::component_reader::ComponentReader;
+
 mod commands;
 #[cfg(feature = "gpu")]
 mod device;
@@ -83,6 +85,25 @@ pub(crate) use device::DeviceParts;
 
 /// Cached archetype-graph edge: `(component, added?, destination)`.
 type Edge = (ComponentID, bool, ArchetypeID);
+
+/// The column as one of values of type `T`.
+fn typed_column<T: 'static>(
+    column: &dyn TypeErasedAttribute,
+    component_id: ComponentID,
+) -> ECSResult<&Attribute<T>> {
+    column.as_any().downcast_ref().ok_or_else(|| {
+        ECSError::from(ExecutionError::from(
+            crate::engine::error::QueryTypeMismatchError {
+                method: "component read",
+                access: AccessKind::Read,
+                index: 0,
+                component_id,
+                expected: column.element_type_name(),
+                actual: std::any::type_name::<T>(),
+            },
+        ))
+    })
+}
 
 /// Core ECS storage and orchestration structure.
 pub struct ECSData {
@@ -285,7 +306,7 @@ impl ECSData {
     ) -> ECSResult<()> {
         self.mark_removed_rows(source, targets.iter().map(|&(_, chunk, row)| (chunk, row)));
         self.mark_new_rows(destination, targets.len())?;
-        let shards = &self.shards;
+        let shards = &mut self.shards;
         let (from, to) = Self::get_archetype_pair_mut(&mut self.archetypes, source, destination)?;
         from.migrate_rows_batch(to, shards, targets, added)
     }
@@ -300,7 +321,7 @@ impl ECSData {
             archetype,
             targets.iter().map(|&(_, chunk, row)| (chunk, row)),
         );
-        self.archetypes[archetype as usize].despawn_rows_batch(&self.shards, targets)
+        self.archetypes[archetype as usize].despawn_rows_batch(&mut self.shards, targets)
     }
 
     fn get_or_create_archetype(&mut self, signature: &Signature) -> ECSResult<ArchetypeID> {
@@ -456,7 +477,7 @@ impl ECSData {
     ) -> ECSResult<T> {
         let loc = self
             .shards
-            .get_location(entity)?
+            .get_location(entity)
             .ok_or(ECSError::from(SpawnError::StaleEntity(StaleEntityError)))?;
 
         #[cfg(feature = "gpu")]
@@ -479,35 +500,47 @@ impl ECSData {
                 requested: AccessKind::Read,
             }))?;
 
-        if col.element_type_id() != TypeId::of::<T>() {
-            return Err(ECSError::from(ExecutionError::from(
-                crate::engine::error::QueryTypeMismatchError {
-                    method: "read_component",
-                    access: AccessKind::Read,
-                    index: 0,
-                    component_id,
-                    expected: col.element_type_name(),
-                    actual: std::any::type_name::<T>(),
-                },
-            )));
-        }
-
-        let chunk_len = arch.chunk_valid_length(loc.chunk as usize)?;
-        let (ptr, bytes) = col
-            .chunk_bytes(loc.chunk, chunk_len)
-            .ok_or(ECSError::from(ExecutionError::InternalExecutionError))?;
-
-        // SAFETY: the column stores `T` (checked above) and `bytes` covers
-        // its initialised rows of this chunk; the read lock is held.
-        let slice: &[T] = unsafe { crate::engine::storage::cast_slice::<T>(ptr, bytes) };
-
-        slice
-            .get(loc.row as usize)
+        typed_column::<T>(&**col, component_id)?
+            .get(loc.chunk, loc.row)
             .cloned()
             .ok_or(ECSError::from(ExecutionError::RowOutOfRange {
                 chunk: loc.chunk,
                 row: loc.row,
             }))
+    }
+
+    /// Calls `f` with a reader of a component. The component's columns are locked
+    /// meanwhile.
+    pub(super) fn with_component_reader<T: 'static, R>(
+        &self,
+        component_id: ComponentID,
+        f: impl FnOnce(&ComponentReader<'_, T>) -> ECSResult<R>,
+    ) -> ECSResult<R> {
+        let mut guards = Vec::with_capacity(self.archetypes.len());
+        for archetype in &self.archetypes {
+            let column = archetype.component_locked(component_id);
+            #[cfg(feature = "gpu")]
+            if column.is_some() {
+                self.check_synced(&[archetype.archetype_id()], component_id)?;
+            }
+            guards.push(match column {
+                Some(column) => Some(column.read().map_err(|_| {
+                    ECSError::from(ExecutionError::LockPoisoned {
+                        what: "component column (read)",
+                    })
+                })?),
+                None => None,
+            });
+        }
+        let columns = guards
+            .iter()
+            .map(|guard| match guard {
+                Some(column) => typed_column(&***column, component_id).map(Some),
+                None => Ok(None),
+            })
+            .collect::<ECSResult<Vec<_>>>()?;
+        let reader = ComponentReader::new(&self.shards, columns.into_iter());
+        f(&reader)
     }
 
     /// Locks and plans `query` for execution.

@@ -598,7 +598,7 @@ fn run_gpu_jobs(
         Some(Err(error)) if needs_device => Err(error),
         Some(Ok((runtime, resources, entities))) => {
             jobs.iter_mut().for_each(|job| job.job.drain(staged));
-            let bounds = entities.key_bounds()?;
+            let bounds = entities.key_bounds();
             finalise_channels(finaliser, &runtime, resources, bounds, &mut jobs)
         }
         // No GPU system takes part, so the CPU has everything it needs.

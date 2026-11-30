@@ -153,9 +153,6 @@ pub enum SpawnError {
         component_id: ComponentID,
     },
 
-    /// A shard mutex was poisoned (panic occurred while holding it).
-    ShardLockPoisoned,
-
     /// An invalid or unregistered component ID was encountered.
     InvalidComponentId,
 
@@ -203,7 +200,6 @@ impl fmt::Display for SpawnError {
                 f,
                 "batch columns do not match the batch signature (component {component_id})"
             ),
-            SpawnError::ShardLockPoisoned => write!(f, "shard lock poisoned"),
             SpawnError::InvalidComponentId => write!(f, "invalid component id"),
             SpawnError::Registry(e) => write!(f, "registry error: {e}"),
         }

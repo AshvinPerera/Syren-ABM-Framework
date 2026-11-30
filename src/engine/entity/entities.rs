@@ -75,6 +75,14 @@ pub struct Entities {
 }
 
 impl Entities {
+    /// Largest number of live entities.
+    pub(super) const CAPACITY: usize = INDEX_CAP as usize + 1;
+
+    /// Number of entities that can be spawned.
+    pub(super) fn room(&self) -> usize {
+        self.free_store.len() + (Self::CAPACITY - self.versions.len())
+    }
+
     fn ensure_capacity(&mut self, additional_entities: EntityCount) -> Result<(), CapacityError> {
         if additional_entities == 0 {
             return Ok(());

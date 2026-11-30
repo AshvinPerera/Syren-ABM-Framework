@@ -46,6 +46,21 @@ read phase is re-entrant on the thread that holds it, so a nested read can never
 deadlock behind a pending writer. The active-iteration counter is raised before
 the read phase is taken, so no structural change can start in between.
 
+## Entity locations
+
+Where the components of an entity are is looked up without a lock
+(`read_entity_component`, `with_component_reader`). This is safe code; it stays
+correct under these conditions:
+
+- `&ECSData` exists only under the read phase and `&mut ECSData` only under the
+  exclusive phase. A thread counts as being in the read phase only while the query
+  it belongs to holds it.
+- `EntityShards` has no interior mutability: everything that changes an entity
+  takes `&mut EntityShards`. `ECSData` owns its `EntityShards` and lends no `&mut`
+  to it or shared ownership of it.
+- A lookup checks the archetype, the chunk and the row, and a `ComponentReader` is
+  lent to a closure only, so it cannot outlive the phase.
+
 ## Runtime borrow checking
 
 Because the compiler cannot see which components a query touches, aliasing is
