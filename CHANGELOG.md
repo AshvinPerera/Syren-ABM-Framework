@@ -318,8 +318,9 @@ Laptop GPU (Vulkan, driver 621.40).
   (`core_paths component_of_entity`).
 - Spawning 1M agents as a batch through `Model`: 367 → 15 ms; removing 1,000 of
   200,000 agents: 169 → 0.36 ms (`model_agent`).
-- Building a space index of 1M agents at 24 threads: 73 → 14 ms (continuous), 23
-  → 7.8 ms (grid); 1,000 agents on a grid of 1M cells: 5 → 0.08 ms (`space`).
+- Building a space index of 1M agents on 1M cells: 101 → 8.5 ms (continuous) and
+  34 → 3.7 ms (grid) at 24 threads, 87 → 38 ms and 23 → 17 ms at 1 thread; 1,000
+  agents on a grid of 1M cells: 5 → 0.08 ms (`space`).
 - Ticks of GPU systems on 1M agents: four systems on one component 7.6 → 1.3 ms,
   one changed value 3.7 → 1.0 ms, one spawned agent 5.4 → 1.0 ms
   (`gpu gpu_tick`, `gpu_tick_1M_rows_after`).
