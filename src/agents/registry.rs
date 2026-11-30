@@ -8,11 +8,15 @@
 //! # Populations
 //!
 //! Agents are found through a slot table indexed by entity shard and index, so
-//! recording an event costs constant time. A slot holds the position of the
-//! agent in its population, which holds the entity with its version. A removed agent leaves a placeholder
-//! in its population; a population with more placeholders than agents is
-//! compacted. The order of a population is the order in which its agents were
-//! recorded.
+//! recording an event costs constant time. A slot holds the template of its
+//! agent and the agent's position in the population of that template. The
+//! population holds the entities, with their versions, in the order in which
+//! they were recorded.
+//!
+//! A removed agent leaves a placeholder in its population, so that the positions
+//! of the other agents stay valid while a drain is recorded. A population with
+//! more placeholders than agents is compacted at the end of
+//! [`AgentRegistry::record`]; compaction keeps the order.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -56,8 +60,16 @@ struct Population {
     live: usize,
 }
 
+impl Population {
+    /// Whether most entries are placeholders, so that it is compacted.
+    fn is_sparse(&self) -> bool {
+        let len = self.entities.len();
+        len >= MIN_COMPACTED_LEN && self.live < len / 2
+    }
+}
+
 /// Lifecycle hook of a template.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum HookKind {
     SpawnBatch,
     Spawn,
@@ -274,10 +286,17 @@ impl AgentRegistry {
         let entities = events.despawned.iter().map(|event| event.entity);
         let singles = self.remove_agents(entities, &mut displaced);
         self.queue_despawn_hooks(batches, singles);
+
+        for population in &mut self.populations {
+            if population.is_sparse() {
+                compact(population, &mut self.slots);
+            }
+        }
         result
     }
 
-    /// Adds agents to the population of `template`.
+    /// Adds agents to the population of `template`. Their positions, and those
+    /// of all other agents, stay the same until the whole drain is recorded.
     ///
     /// Entity slots are reused within one drain. An agent whose slot holds an
     /// older agent replaces it; the older one died in the same drain, and its
@@ -325,8 +344,6 @@ impl AgentRegistry {
         let is_newer = (version.wrapping_sub(old.version()) as i32) > 0;
         if is_newer {
             *slot = recorded;
-            let old =
-                self.populations[previous.template as usize].entities[previous.position as usize];
             displaced.insert(old, AgentTemplateId(previous.template));
             self.remove_from_population(previous);
         } else {
@@ -389,10 +406,6 @@ impl AgentRegistry {
         let population = &mut self.populations[slot.template as usize];
         population.entities[slot.position as usize] = Entity::PLACEHOLDER;
         population.live -= 1;
-        let len = population.entities.len();
-        if len >= MIN_COMPACTED_LEN && population.live < len / 2 {
-            compact(population, &mut self.slots);
-        }
     }
 
     fn queue_spawn_hooks(&mut self, events: &CommandEvents) {
@@ -635,6 +648,8 @@ impl std::iter::FusedIterator for AgentEntities<'_> {}
 mod tests {
     use super::*;
     use crate::engine::commands::{DespawnEvent, SpawnEvent, TemplateLifecycleBatch};
+    use crate::engine::types::INDEX_BITS;
+    use crate::DetRng;
 
     fn registry_with(names: &[&str]) -> AgentRegistry {
         let mut registry = AgentRegistry::new();
@@ -811,5 +826,217 @@ mod tests {
         assert_eq!(population(&registry, 0), [entity(2, 0)]);
         assert_eq!(registry.entity_template(entity(1, 0)), None);
         assert_eq!(registry.entities(AgentTemplateId(9)).len(), 0);
+    }
+
+    /// A registry next to plain lists of what its populations must be.
+    /// Freed slots are reused, the one freed last before the others.
+    struct Checked {
+        registry: AgentRegistry,
+        rng: DetRng,
+        /// Dead entities whose slots are free.
+        free: Vec<Entity>,
+        /// Number of slots used in each shard.
+        used: [u64; 3],
+        populations: [Vec<Entity>; 3],
+        /// Living entities with their templates; an entity that is not an
+        /// agent has none.
+        live: HashMap<Entity, Option<usize>>,
+        /// Keys of `live`, to choose from.
+        entities: Vec<Entity>,
+        /// Entities of the expected hook calls.
+        hooks: HashMap<(HookKind, usize), Vec<Entity>>,
+    }
+
+    /// Commands of one drain.
+    #[derive(Default)]
+    struct Drain {
+        events: CommandEvents,
+        born_in_batches: [Vec<Entity>; 3],
+        born_singly: [Vec<Entity>; 3],
+        dead: Vec<Entity>,
+        has_unknown_template: bool,
+    }
+
+    impl Checked {
+        fn new(seed: u64) -> Self {
+            let mut registry = AgentRegistry::new();
+            for name in ["ant", "bee", "cat"] {
+                let template = AgentTemplate::builder(name)
+                    .on_spawn(Box::new(|_, _| ()))
+                    .on_spawn_batch(Box::new(|_, _| ()))
+                    .on_despawn(Box::new(|_, _| ()))
+                    .on_despawn_batch(Box::new(|_, _| ()));
+                registry.register(template.build()).unwrap();
+            }
+            Self {
+                registry,
+                rng: DetRng::from_seed(seed),
+                free: Vec::new(),
+                used: [0; 3],
+                populations: Default::default(),
+                live: HashMap::new(),
+                entities: Vec::new(),
+                hooks: HashMap::new(),
+            }
+        }
+
+        /// New entities, grouped by shard.
+        fn allocate(&mut self, template: Option<usize>, count: usize) -> Vec<Entity> {
+            let mut new = Vec::with_capacity(count);
+            for _ in 0..count {
+                new.push(match self.free.pop() {
+                    Some(old) => Entity::from_raw(old.to_raw() + (1 << 32)),
+                    None => {
+                        let shard = self.rng.next_index(3);
+                        self.used[shard] += 1;
+                        Entity::from_raw((shard as u64) << INDEX_BITS | (self.used[shard] - 1))
+                    }
+                });
+            }
+            new.sort_by_key(|entity| entity.shard());
+            self.live
+                .extend(new.iter().map(|&entity| (entity, template)));
+            self.entities.extend(&new);
+            new
+        }
+
+        fn spawn(&mut self, drain: &mut Drain, template: usize, count: usize, as_batch: bool) {
+            let new = self.allocate(Some(template), count);
+            if as_batch {
+                drain.born_in_batches[template].extend(&new);
+                drain.events.spawned_batches.push(TemplateLifecycleBatch {
+                    template_id: AgentTemplateId(template as u32),
+                    entities: new,
+                });
+            } else {
+                let spawned = spawns(template as u32, &new).spawned;
+                drain.events.spawned.extend(spawned);
+                drain.born_singly[template].extend(new);
+            }
+        }
+
+        /// Spawns entities without a template or with an unknown one.
+        fn spawn_others(&mut self, drain: &mut Drain, count: usize) {
+            let template_id = [None, Some(AgentTemplateId(9))][self.rng.next_index(2)];
+            drain.has_unknown_template |= template_id.is_some() && count > 0;
+            for entity in self.allocate(None, count) {
+                drain.events.spawned.push(SpawnEvent {
+                    entity,
+                    template_id,
+                });
+            }
+        }
+
+        /// Kills random entities, including those born in the same drain.
+        fn kill(&mut self, drain: &mut Drain, count: usize, as_batch: bool) {
+            let mut dead = Vec::new();
+            for _ in 0..count.min(self.entities.len()) {
+                let victim = self.rng.next_index(self.entities.len());
+                dead.push(self.entities.swap_remove(victim));
+            }
+            self.free.extend(&dead);
+            drain.dead.extend(&dead);
+            if as_batch {
+                drain.events.despawned_batches.push(dead);
+            } else {
+                drain.events.despawned.extend(despawns(&dead).despawned);
+            }
+        }
+
+        fn expect_calls(&mut self, kind: HookKind, entities: impl IntoIterator<Item = Entity>) {
+            for entity in entities {
+                if let Some(template) = self.live[&entity] {
+                    self.hooks.entry((kind, template)).or_default().push(entity);
+                }
+            }
+        }
+
+        fn record(&mut self, drain: Drain) {
+            let recorded = self.registry.record(&drain.events);
+            assert_eq!(recorded.is_err(), drain.has_unknown_template);
+
+            for template in 0..3 {
+                let in_batches = &drain.born_in_batches[template];
+                let singly = &drain.born_singly[template];
+                self.populations[template].extend(in_batches.iter().chain(singly));
+                self.expect_calls(HookKind::SpawnBatch, in_batches.iter().copied());
+                self.expect_calls(HookKind::Spawn, in_batches.iter().chain(singly).copied());
+            }
+            let in_batches = drain.events.despawned_batches.iter().flatten().copied();
+            let singly = drain.events.despawned.iter().map(|event| event.entity);
+            self.expect_calls(HookKind::DespawnBatch, in_batches.clone());
+            self.expect_calls(HookKind::Despawn, in_batches.chain(singly));
+
+            for entity in &drain.dead {
+                self.live.remove(entity);
+                assert_eq!(self.registry.entity_template(*entity), None);
+            }
+            for population in &mut self.populations {
+                population.retain(|entity| self.live.contains_key(entity));
+            }
+        }
+
+        fn check(&mut self) {
+            for (template, expected) in self.populations.iter().enumerate() {
+                let found = population(&self.registry, template as u32);
+                assert!(found == *expected, "population {template}");
+            }
+            for (&entity, template) in &self.live {
+                let found = self.registry.entity_template(entity);
+                assert_eq!(found.map(|id| id.0 as usize), *template);
+            }
+            let mut calls: HashMap<(HookKind, usize), Vec<Entity>> = HashMap::new();
+            while let Some(call) = self.registry.next_hook_call() {
+                let template = call.template.id().0 as usize;
+                let entities = calls.entry((call.kind, template)).or_default();
+                entities.extend(call.entities);
+            }
+            assert!(calls == std::mem::take(&mut self.hooks), "hook calls");
+        }
+    }
+
+    /// Slots pass through several agents, also of several templates, within
+    /// one drain.
+    #[test]
+    fn random_drains_give_the_expected_populations() {
+        let (seeds, steps) = if cfg!(miri) { (2, 5) } else { (100, 30) };
+        for seed in 0..seeds {
+            let mut checked = Checked::new(seed);
+            for _ in 0..steps {
+                for _ in 0..1 + checked.rng.next_index(3) {
+                    let mut drain = Drain::default();
+                    for _ in 0..1 + checked.rng.next_index(8) {
+                        let template = checked.rng.next_index(3);
+                        let count = checked.rng.next_index(200);
+                        let as_batch = checked.rng.next_index(2) == 0;
+                        match checked.rng.next_index(5) {
+                            0 | 1 => checked.spawn(&mut drain, template, count, as_batch),
+                            2 => checked.spawn_others(&mut drain, count / 10),
+                            _ => checked.kill(&mut drain, count, as_batch),
+                        }
+                    }
+                    checked.record(drain);
+                }
+                checked.check();
+            }
+        }
+    }
+
+    /// Batches that are recorded in parallel reuse slots of the same drain.
+    #[test]
+    #[cfg_attr(miri, ignore = "too slow: 65,536 agents or more per batch")]
+    fn parallel_batches_reuse_slots_of_their_drain() {
+        let mut checked = Checked::new(3);
+        for step in 0..6 {
+            let mut drain = Drain::default();
+            let deaths = checked.entities.len();
+            checked.kill(&mut drain, deaths - deaths / 16, step % 2 == 0);
+            checked.spawn(&mut drain, 0, PARALLEL_BATCH + 5_000, true);
+            checked.kill(&mut drain, 1_000, step % 3 == 0);
+            checked.spawn(&mut drain, 1, 5_000, true);
+            checked.spawn(&mut drain, step % 3, 100, false);
+            checked.record(drain);
+            checked.check();
+        }
     }
 }
