@@ -55,6 +55,8 @@ struct Run<'a> {
     ecs: ECSReference<'a>,
     simulation_seed: u64,
     tick: u64,
+    #[cfg(feature = "gpu")]
+    has_gpu_stages: bool,
 }
 
 /// The columns that are newer on the device while a schedule runs. None is once
@@ -1032,9 +1034,11 @@ impl Scheduler {
             ecs,
             simulation_seed,
             tick,
+            #[cfg(feature = "gpu")]
+            has_gpu_stages: self.plan.iter().any(|s| s.stage_type == StageType::Gpu),
         };
         #[cfg(feature = "gpu")]
-        if self.plan.iter().any(|s| s.stage_type == StageType::Gpu) {
+        if run.has_gpu_stages {
             let columns = DeviceColumns(ecs);
             let result = self.run_stages(run, &mut on_lifecycle_events);
             return columns.settle(result);
@@ -1093,7 +1097,7 @@ impl Scheduler {
         let ecs = run.ecs;
 
         #[cfg(feature = "gpu")]
-        {
+        if run.has_gpu_stages {
             let mut declared = stage.aggregate_access.read;
             or_signature_in_place(&mut declared, &stage.aggregate_access.write);
             ecs.sync_columns((!self.allow_undeclared_access).then_some(&declared))?;
